@@ -33,6 +33,10 @@ var iOSRuntimeExcludedSources = map[string]bool{
 	"modules/libScePad/ps4_pad.m":                                         true,
 	"modules/libSceSaveDataDialog/ps4_savedata_dialog.m":                  true,
 	"modules/libSceSystemService/ps4_settings.m":                          true,
+	// The Android fork's portable event queue uses pthread_condattr_setclock, which Darwin does
+	// not have, and both queue implementations export the same kernel API. Mach-O targets compile
+	// the macOS kqueue implementation ps4_equeue.c instead (the P1 workflow patched Darwin this way).
+	"kernel/equeue/ps4_equeue_android.c":                                 true,
 }
 
 // isRuntimeSourceForTarget reports whether a copied runtime source belongs to the selected
