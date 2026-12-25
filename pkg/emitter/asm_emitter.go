@@ -747,13 +747,9 @@ func (e *AsmEmitter) EmitMainRunner(path string) error {
 		return err
 	}
 
-	// Android/ELF builds never bake a host path into main.c: android_entry.c sets PS4_APP_DIR
-	// at runtime and ps4_vfs.c's discover_app_root() prefers it (a hardcoded macOS path would
-	// leak the developer's layout and simply not exist on-device).
-	vfsInitArg := "NULL"
-	if e.AppDir != "" && !e.Target.IsELF() {
-		vfsInitArg = fmt.Sprintf("%q", e.AppDir)
-	}
+	// Never bake the developer's app directory into main.c: the recompiler may run on another
+	// machine than the game. PS4_APP_DIR, PS4_GUEST_IMAGE and PS4RECOMP_DATA_DIR are read at
+	// run time instead (ps4_vfs.c's discover_app_root prefers PS4_APP_DIR as well).
 	forceHint := !e.CopyResources
 
 	content := fmt.Sprintf(`#include "recomp_runtime.h"
@@ -768,6 +764,26 @@ typedef struct {
     char **argv;
 } GuestMainArgs;
 
+// Host paths are resolved at run time: the generated source never bakes in the directory of
+// the machine that ran the recompiler. PS4_APP_DIR overrides the /app0 root (otherwise the
+// bundle/executable discovery applies), PS4_GUEST_IMAGE the guest image file, and
+// PS4RECOMP_DATA_DIR the writable data directory.
+static void print_runtime_roots(void) {
+    const char *app = getenv("PS4_APP_DIR");
+    const char *image = getenv("PS4_GUEST_IMAGE");
+    const char *data = getenv("PS4RECOMP_DATA_DIR");
+    const char *home = getenv("HOME");
+    fprintf(stderr, "[ps4-recomp] Runtime roots: PS4_APP_DIR=%%s PS4_GUEST_IMAGE=%%s PS4RECOMP_DATA_DIR=%%s\n",
+            app && *app ? app : "(unset)", image && *image ? image : "(unset)",
+            data && *data ? data : "(unset)");
+    if (data && *data) {
+        fprintf(stderr, "[ps4-recomp] Data root: %%s\n", data);
+    } else {
+        fprintf(stderr, "[ps4-recomp] Data root: %%s/Library/Application Support/PS4Recomp (HOME fallback)\n",
+                home && *home ? home : ".");
+    }
+}
+
 // Guest code runs on a secondary host thread so the host main thread stays free
 // for AppKit (window creation, event pumping, dialogs).
 static void *guest_main(void *p) {
@@ -775,12 +791,14 @@ static void *guest_main(void *p) {
     int argc = a->argc;
     char **argv = a->argv;
     printf("[ps4-recomp] Initializing runtime (ARM64 Assembly Backend)...\n");
-    ps4_vfs_init(%s, %t);
+    ps4_vfs_init(getenv("PS4_APP_DIR"), %t);
     recomp_init_dispatch_table();
     recomp_register_guest_modules();
 
     const char *prog_name = (argc > 0 && argv[0]) ? argv[0] : "/app0/eboot.bin";
-    GuestContext *ctx = recomp_init_runtime_file("guest_image.bin", 0, prog_name);
+    const char *guest_image = getenv("PS4_GUEST_IMAGE");
+    if (!guest_image || !*guest_image) guest_image = "guest_image.bin";
+    GuestContext *ctx = recomp_init_runtime_file(guest_image, 0, prog_name);
     if (!ctx) {
         fprintf(stderr, "[ps4-recomp] Failed to allocate guest memory or load guest_image.bin\n");
         exit(1);
@@ -818,7 +836,8 @@ int main(int argc, char **argv) {
     pthread_attr_setstacksize(&attr, 64 * 1024 * 1024);
     // Startup settings (language, PS4 Pro mode, upscaling, FPS HUD) are resolved before the
     // guest starts; the dialog needs the application directory for the language list.
-    ps4_vfs_init(%s, %t);
+    print_runtime_roots();
+    ps4_vfs_init(getenv("PS4_APP_DIR"), %t);
     ps4_host_settings_init();
     pthread_t guest_thread;
     if (pthread_create(&guest_thread, &attr, guest_main, &args) != 0) {
@@ -829,7 +848,7 @@ int main(int argc, char **argv) {
     ps4_host_run_main_loop();
     return 0;
 }
-`, vfsInitArg, forceHint, tlsInitSource(e.elf.TLSModules), e.elf.ProcParamAddr, hostDataInitSource(e.elf), entryAddr, entryName, entryAddr, entryAddr, entryAddr, vfsInitArg, forceHint)
+`, forceHint, tlsInitSource(e.elf.TLSModules), e.elf.ProcParamAddr, hostDataInitSource(e.elf), entryAddr, entryName, entryAddr, entryAddr, entryAddr, forceHint)
 
 	return writeFileIfChanged(path, []byte(content))
 }

@@ -14,6 +14,14 @@
 #include <errno.h>
 #include <sys/mman.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+/*
+ * The 128 GiB physical alias below is a macOS-only backend (mach_vm_remap of shared pages).
+ * iOS uses the same no-alias behaviour as Android/Linux until the iOS memory backend is
+ * designed and measured; TARGET_OS_OSX keeps the macOS path unchanged.
+ */
+#if defined(__APPLE__) && TARGET_OS_OSX
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
@@ -52,7 +60,7 @@ static size_t g_phys_size = 0;
 void ps4_gnm_guest_remapped(uint64_t addr, uint64_t size) __attribute__((weak));
 
 static void dm_phys_init(void) {
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) || !TARGET_OS_OSX
     // Only the macOS backend uses the 128 GiB physical alias via mach_vm_remap; on Android/Linux
     // the alias is a no-op, so reserving that VA would consume address space for nothing.
     return;
@@ -70,7 +78,7 @@ static void dm_phys_init(void) {
 
 // Map guest [vaddr, vaddr+len) onto physical [phys, phys+len). Caller holds g_direct_mutex.
 static int dm_alias(GuestContext *ctx, uint64_t vaddr, uint64_t phys, size_t len) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && TARGET_OS_OSX
     GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
     if (!g_phys_base || ((vaddr | phys | len) & 0x3fffULL) || phys + len > g_phys_size ||
         vaddr + len > proc->mem_size)

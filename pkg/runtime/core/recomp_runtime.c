@@ -316,8 +316,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
     fprintf(stderr, "Call stack (%d frames):\n", frames);
 #if !defined(__ANDROID__)
     backtrace_symbols_fd(callstack, frames, 2);
-#endif
-    // M1c: mirror the stack to logcat (see Cause-line note).
+#else
+    // M1c: mirror the stack to logcat (see Cause-line note). This loop is Android-only:
+    // __android_log_print is not declared in the Apple SDK.
     for (int fi = 0; fi < frames && fi < 32; fi++) {
       Dl_info fd_ = {0};
       const char *nm = (dladdr(callstack[fi], &fd_) && fd_.dli_sname) ? fd_.dli_sname : "-";
@@ -327,6 +328,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
                                                              (uintptr_t)fd_.dli_saddr)
                                        : 0ULL);
     }
+#endif
 #endif
   } else {
     fprintf(stderr,
@@ -340,8 +342,9 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
     fprintf(stderr, "Call stack (%d frames):\n", frames);
 #if !defined(__ANDROID__)
     backtrace_symbols_fd(callstack, frames, 2);
-#endif
-    // M1c: mirror the stack to logcat (see Cause-line note).
+#else
+    // M1c: mirror the stack to logcat (see Cause-line note). This loop is Android-only:
+    // __android_log_print is not declared in the Apple SDK.
     for (int fi = 0; fi < frames && fi < 32; fi++) {
       Dl_info fd_ = {0};
       const char *nm = (dladdr(callstack[fi], &fd_) && fd_.dli_sname) ? fd_.dli_sname : "-";
@@ -351,6 +354,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
                                                              (uintptr_t)fd_.dli_saddr)
                                        : 0ULL);
     }
+#endif
 #endif
   }
   fflush(stderr);
@@ -828,6 +832,12 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
   fseek(fp, 0, SEEK_END);
   long sz = ftell(fp);
   fseek(fp, 0, SEEK_SET);
+
+  {
+    char resolved[4096];
+    const char *shown = realpath(path, resolved) ? resolved : path;
+    fprintf(stderr, "[ps4-recomp] Guest image: %s (%ld bytes)\n", shown, sz);
+  }
 
   size_t image_sz = (sz > 0) ? (size_t)sz : 0;
   GuestContext *ctx =

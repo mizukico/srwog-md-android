@@ -20,6 +20,9 @@ const (
 	DarwinARM64 ABI = iota
 	// AndroidARM64 is ELF for aarch64-linux-android (Android NDK, API 26+).
 	AndroidARM64
+	// IOSARM64 is Apple Mach-O for iOS devices. It has the same section, symbol and
+	// relocation rules as DarwinARM64; only the platform toolchain and bundle differ.
+	IOSARM64
 )
 
 func (a ABI) String() string {
@@ -28,6 +31,8 @@ func (a ABI) String() string {
 		return "darwin"
 	case AndroidARM64:
 		return "android"
+	case IOSARM64:
+		return "ios"
 	default:
 		return fmt.Sprintf("target(%d)", uint8(a))
 	}
@@ -36,16 +41,25 @@ func (a ABI) String() string {
 // IsELF reports whether a uses ELF object files and assembler syntax.
 func (a ABI) IsELF() bool { return a == AndroidARM64 }
 
+// IsIOS reports whether a is the iOS device target.
+func (a ABI) IsIOS() bool { return a == IOSARM64 }
+
+// IsMachO reports whether a uses Mach-O object files and assembler syntax.
+func (a ABI) IsMachO() bool { return a == DarwinARM64 || a == IOSARM64 }
+
 // ParseABI resolves the CLI spelling of a target. "macos", "darwin" and "macho" select the
-// original Mach-O mode; "android", "elf" and "aarch64-linux-android" select Android ELF.
+// original macOS Mach-O mode; "ios" selects the iOS device Mach-O mode; "android", "elf"
+// and "aarch64-linux-android" select Android ELF.
 func ParseABI(s string) (ABI, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "", "macos", "darwin", "macho", "mach-o":
 		return DarwinARM64, nil
+	case "ios", "ios-arm64", "iphoneos":
+		return IOSARM64, nil
 	case "android", "android-arm64", "elf", "linux", "aarch64-linux-android":
 		return AndroidARM64, nil
 	}
-	return DarwinARM64, fmt.Errorf("unknown target %q (want darwin or android)", s)
+	return DarwinARM64, fmt.Errorf("unknown target %q (want darwin, ios or android)", s)
 }
 
 // Symbol maps a C identifier to the assembler name of that global symbol. Mach-O prefixes

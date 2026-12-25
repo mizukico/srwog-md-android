@@ -365,6 +365,14 @@ func TestParseArgsTarget(t *testing.T) {
 		t.Fatalf("-android = %s", cfg.Target)
 	}
 
+	cfg, err = ParseArgs([]string{"eboot.bin", "-target", "ios"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Target != target.IOSARM64 {
+		t.Fatalf("-target ios = %s", cfg.Target)
+	}
+
 	if _, err := ParseArgs([]string{"eboot.bin", "-target", "windows"}); err == nil {
 		t.Fatal("accepted an unknown target")
 	}

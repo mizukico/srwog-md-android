@@ -3,6 +3,7 @@
 package emitter
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,14 +12,13 @@ import (
 	"ps4-recomp/pkg/elfloader"
 )
 
-func TestEmitMainRunnerPassesResourceCopyPreference(t *testing.T) {
+func TestEmitMainRunnerResolvesPathsAtRuntime(t *testing.T) {
 	tests := []struct {
 		name          string
 		copyResources bool
-		want          string
 	}{
-		{name: "resources not copied", want: `ps4_vfs_init("/game", true);`},
-		{name: "resources copied", copyResources: true, want: `ps4_vfs_init("/game", false);`},
+		{name: "resources not copied"},
+		{name: "resources copied", copyResources: true},
 	}
 
 	for _, tt := range tests {
@@ -36,8 +36,26 @@ func TestEmitMainRunnerPassesResourceCopyPreference(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Count(string(source), tt.want); got != 2 {
-				t.Fatalf("generated main.c contains %d calls matching %q, want 2", got, tt.want)
+			text := string(source)
+
+			// The build host's app directory must not leak into the generated source; both the
+			// guest thread and main resolve the /app0 root from PS4_APP_DIR at run time.
+			if strings.Contains(text, "/game") {
+				t.Fatalf("generated main.c bakes the build host's app directory:\n%s", text)
+			}
+			want := fmt.Sprintf("ps4_vfs_init(getenv(\"PS4_APP_DIR\"), %t);", !tt.copyResources)
+			if got := strings.Count(text, want); got != 2 {
+				t.Fatalf("generated main.c contains %d calls matching %q, want 2", got, want)
+			}
+			for _, also := range []string{
+				`getenv("PS4_GUEST_IMAGE")`,
+				`getenv("PS4RECOMP_DATA_DIR")`,
+				`[ps4-recomp] Data root: `,
+				`print_runtime_roots();`,
+			} {
+				if !strings.Contains(text, also) {
+					t.Errorf("generated main.c lacks %q:\n%s", also, text)
+				}
 			}
 		})
 	}

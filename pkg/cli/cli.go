@@ -92,7 +92,8 @@ Options:
   -o, -out <dir>          Output directory for generated code and binaries (default: "build")
   -e, -elf <file>         Path to input PS4 ELF or game directory
   -c, -compile            Compile generated code to native ARM64 binary with clang (default: true)
-      -target <abi>       Assembly ABI: darwin (Mach-O, default) or android (ELF, aarch64-linux-android)
+      -target <abi>       Assembly ABI: darwin (macOS Mach-O, default), ios (iOS Mach-O) or
+                          android (ELF, aarch64-linux-android)
       -android            Shorthand for -target android (generate sources for the android/ build)
   -j, -jobs <num>         Number of parallel workers for emission and clang (default: NumCPU)
   -O, -opt <level>        Clang optimization level (0, 1, 2, 3, s, z) (default: "2")
@@ -100,7 +101,8 @@ Options:
   -t, -timeout <sec>      Watchdog timeout in seconds when running binary (0 = no timeout) (default: 0)
       -standalone         Create self-contained macOS .app bundle with all assets and dylibs
       -copy-resources     Alias for -standalone: copy game resources into .app bundle SharedSupport/
-      -app-dir <dir>      Host directory mapping to /app0 for game assets (auto-detected if omitted)
+      -app-dir <dir>      Host directory mapping to /app0 for game assets (auto-detected if omitted;
+                          used at build time; set PS4_APP_DIR at run time)
   -a, -all-symbols        Recompile all symbols in symbol table even if unreachable (default: false)
   -k, -chunk-size <num>   Number of functions per emitted assembly chunk file (default: 250)
   -v, -verbose            Enable verbose output and detailed timing breakdown (default: false)
@@ -111,6 +113,11 @@ Options:
       -patches <xml>      shadPS4-format patch XML to apply to the executable before analysis
       -patch <name>       Name of a patch set in -patches to apply (repeatable)
   -h, -help               Show this help message
+
+Environment read at run time by the generated main (never baked into its source):
+  PS4_APP_DIR         host directory mapped to /app0 (default: discover beside the executable)
+  PS4_GUEST_IMAGE     guest image path (default: guest_image.bin)
+  PS4RECOMP_DATA_DIR  writable data directory (default: ~/Library/Application Support/PS4Recomp)
 `
 
 func normalizeArgs(args []string) ([]string, []string) {
@@ -165,7 +172,7 @@ func ParseArgs(args []string) (*Config, error) {
 	var targetName string
 	var androidTarget bool
 
-	fs.StringVar(&targetName, "target", "darwin", "Assembly ABI: darwin (Mach-O) or android (ELF)")
+	fs.StringVar(&targetName, "target", "darwin", "Assembly ABI: darwin (macOS Mach-O), ios (iOS Mach-O) or android (ELF)")
 	fs.BoolVar(&androidTarget, "android", false, "Shorthand for -target android")
 
 	fs.StringVar(&cfg.ElfPath, "elf", "", "Path to input PS4 ELF binary")
@@ -669,7 +676,7 @@ func Execute(args []string) (err error) {
 			cfg.OptLevel, debugNote, cfg.Jobs)
 		if err := compileParallel(ctx, cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.Jobs, cfg.OptLevel, cfg.Asan, cfg.Debug, func(done, total int64) {
 			ev.Progress("compile", done, total, "files", "compiling")
-		}); err != nil {
+		}, cfg.Target); err != nil {
 			return fmt.Errorf("compilation failed: %w", err)
 		}
 		logf("             Compiled binary: %s | Time: %v\n",
@@ -679,7 +686,14 @@ func Execute(args []string) (err error) {
 		if appName == "" || appName == "." {
 			appName = "ps4_app"
 		}
-		if runtime.GOOS == "darwin" {
+		if cfg.Target.IsIOS() {
+			return fmt.Errorf("iOS app bundling is not implemented yet: -target ios selects the iOS toolchain, " +
+				"but the UIKit platform layer still has to be ported and linked")
+		}
+		if cfg.Target == target.DarwinARM64 {
+			if runtime.GOOS != "darwin" {
+				return fmt.Errorf("packaging a macOS .app requires a macOS host, not %s", runtime.GOOS)
+			}
 			bundleDir, err := packageAppBundle(cfg, appName, targetBin)
 			if err != nil {
 				return fmt.Errorf("failed to package macOS app bundle: %w", err)
@@ -687,13 +701,13 @@ func Execute(args []string) (err error) {
 			targetBin = filepath.Join(bundleDir, "Contents", "MacOS", appName)
 			logf("             Packaged macOS App Bundle: %s\n", bundleDir)
 			appBundle = bundleDir
-		}
-		if cfg.Debug && runtime.GOOS == "darwin" {
-			writeDsym(ctx, targetBin, appBundle)
+			if cfg.Debug {
+				writeDsym(ctx, targetBin, appBundle)
+			}
 		}
 	} else {
 		logln("[ps4-recomp] [4/4] Clang compilation skipped (--compile=false). Generating build.ninja...")
-		if err := generateNinjaBuild(cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.OptLevel, cfg.Asan, cfg.Debug); err != nil {
+		if err := generateNinjaBuild(cFiles, cfg.OutDir, runtimeIncludeDirs, targetBin, cfg.OptLevel, cfg.Asan, cfg.Debug, cfg.Target); err != nil {
 			logf("             Warning: failed to generate build.ninja: %v\n", err)
 		} else {
 			logf("             Generated %s\n", filepath.Join(cfg.OutDir, "build.ninja"))
@@ -725,7 +739,7 @@ func finishBuild(ctx context.Context, ev *events.Writer, cfg *Config, targetBin,
 	return nil
 }
 
-func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, optLevel string, asan, debug bool) error {
+func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, targetBin string, optLevel string, asan, debug bool, abi target.ABI) error {
 	ftCflags, ftLibs := findFreeType()
 	ffCflags, ffLibs := findFFmpeg()
 
@@ -745,29 +759,19 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 	incFlags = append(incFlags, ftCflags...)
 	incFlags = append(incFlags, ffCflags...)
 
-	hasAsm := false
-	for _, f := range cFiles {
-		if filepath.Ext(f) == ".s" {
-			hasAsm = true
-			break
-		}
-	}
+	hasAsm := hasAssemblySource(cFiles)
 
 	// -ffp-contract=off: keep clang from fusing a*b+c into an arm64 FMA in C runtime code
 	// (x86 SSE/AVX without FMA never fuses, and runtime helpers emulate guest float math).
-	cflags := []string{"-O" + optLevel, "-ffp-contract=off", "-fvisibility=hidden", "-Wno-parentheses-equality"}
+	// The platform-selecting flags come from the selected target, not from the host OS:
+	// a build.ninja generated on Windows for -target darwin is still a macOS build file.
+	cflags := targetCompileFlags(abi, hasAsm)
+	cflags = append(cflags, "-O"+optLevel, "-ffp-contract=off", "-fvisibility=hidden", "-Wno-parentheses-equality")
 	if asan {
 		cflags = append(cflags, "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
 	}
 	if debug {
 		cflags = append(cflags, debugCFlags...)
-	}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-		darwinFlags := []string{"-target", "arm64-apple-darwin", "-mcpu=apple-m1"}
-		if hasAsm {
-			darwinFlags = append(darwinFlags, "-DRECOMP_ARM64_ASM=1")
-		}
-		cflags = append(darwinFlags, cflags...)
 	}
 
 	fmt.Fprintf(&sb, "cflags = %s\n\n", ninjaShellArgs(append(cflags, incFlags...)))
@@ -806,13 +810,8 @@ func generateNinjaBuild(cFiles []string, outDir string, includeDirs []string, ta
 	if asan {
 		ldflags = append(ldflags, "-fsanitize=address,undefined")
 	}
-	if runtime.GOOS == "darwin" {
-		ldflags = append(ldflags, "-target", "arm64-apple-darwin", "-Wl,-dead_strip")
-		if !debug {
-			ldflags = append(ldflags, "-Wl,-x")
-		}
-		ldflags = append(ldflags,
-			"-framework", "Metal", "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "GameController", "-framework", "CoreHaptics", "-framework", "AudioToolbox", "-framework", "ImageIO", "-framework", "MetalFX", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "AVFoundation", "-lz", "-lcurl")
+	if appleFlags := targetLinkFlags(abi, debug); appleFlags != nil {
+		ldflags = append(ldflags, appleFlags...)
 	} else {
 		ldflags = append(ldflags, "-Wl,--gc-sections")
 		if !debug {
@@ -979,7 +978,9 @@ func ninjaLinkBuild(target string, objs, libs []string) string {
 // compileParallel compiles cFiles and links targetBin. progress, when non-nil, is called with
 // the number of files compiled so far and the total, as files complete. When ctx ends, the
 // running ninja or clang process groups are stopped and errBuildCancelled is returned.
-func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, numWorkers int, optLevel string, asan, debug bool, progress func(done, total int64)) error {
+func compileParallel(ctx context.Context, cFiles []string, outDir string, includeDirs []string, targetBin string, numWorkers int, optLevel string, asan, debug bool, progress func(done, total int64), abi target.ABI) error {
+	hasAsm := hasAssemblySource(cFiles)
+	compileFlags := targetCompileFlags(abi, hasAsm)
 	ftCflags, ftLibs := findFreeType()
 	if len(ftCflags)+len(ftLibs) == 0 {
 		logln("             FreeType: not found")
@@ -995,7 +996,7 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	// Try building with Ninja first if available
 	if ninjaPath := findNinja(); ninjaPath != "" {
 		logf("             ninja: %s\n", ninjaPath)
-		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, optLevel, asan, debug); err != nil {
+		if err := generateNinjaBuild(cFiles, outDir, includeDirs, targetBin, optLevel, asan, debug, abi); err != nil {
 			logf("             ninja: cannot write build.ninja (%v); compiling with clang directly\n", err)
 		} else {
 			err := runNinja(ctx, ninjaPath, outDir, numWorkers, progress)
@@ -1018,6 +1019,10 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	// Build a flags fingerprint: any flag change (opt level, asan, includes)
 	// must invalidate all cached object files.
 	var flagsKey strings.Builder
+	for _, f := range compileFlags {
+		flagsKey.WriteString(f)
+		flagsKey.WriteByte(' ')
+	}
 	flagsKey.WriteString("-O")
 	flagsKey.WriteString(optLevel)
 	if asan {
@@ -1072,13 +1077,14 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 					continue
 				}
 
-				clangArgs := []string{
-					"-O" + optLevel,
+				clangArgs := append([]string{}, compileFlags...)
+				clangArgs = append(clangArgs,
+					"-O"+optLevel,
 					"-ffp-contract=off",
 					"-fvisibility=hidden",
 					"-Wno-parentheses-equality",
-					"-I" + outDir,
-				}
+					"-I"+outDir,
+				)
 				for _, inc := range includeDirs {
 					clangArgs = append(clangArgs, "-I"+inc)
 				}
@@ -1102,9 +1108,6 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 					compilerBin = "clang++"
 				}
 				clangArgs = append(clangArgs, "-c", cFile, "-o", objFile)
-				if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-					clangArgs = append([]string{"-target", "arm64-apple-darwin", "-mcpu=apple-m1", "-DRECOMP_ARM64_ASM=1"}, clangArgs...)
-				}
 
 				cmd := groupCommand(ctx, compilerBin, clangArgs...)
 				if out, err := cmd.CombinedOutput(); err != nil {
@@ -1140,13 +1143,8 @@ func compileParallel(ctx context.Context, cFiles []string, outDir string, includ
 	if asan {
 		linkArgs = append(linkArgs, "-fsanitize=address,undefined")
 	}
-	if runtime.GOOS == "darwin" {
-		linkArgs = append(linkArgs, "-target", "arm64-apple-darwin", "-Wl,-dead_strip")
-		if !debug {
-			linkArgs = append(linkArgs, "-Wl,-x")
-		}
-		linkArgs = append(linkArgs,
-			"-framework", "Metal", "-framework", "Cocoa", "-framework", "QuartzCore", "-framework", "GameController", "-framework", "CoreHaptics", "-framework", "AudioToolbox", "-framework", "ImageIO", "-framework", "MetalFX", "-framework", "VideoToolbox", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "AVFoundation", "-lz", "-lcurl")
+	if appleFlags := targetLinkFlags(abi, debug); appleFlags != nil {
+		linkArgs = append(linkArgs, appleFlags...)
 	} else {
 		linkArgs = append(linkArgs, "-Wl,--gc-sections")
 		if !debug {
