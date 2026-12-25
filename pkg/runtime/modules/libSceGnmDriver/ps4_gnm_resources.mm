@@ -16,8 +16,7 @@
 
 #include <dispatch/dispatch.h>
 #if defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "ps4_apple_vm_compat.h"
 #endif
 #include "ps4_gnm_resources.h"
 #include "ps4_hitch.h"

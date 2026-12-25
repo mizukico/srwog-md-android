@@ -1478,7 +1478,7 @@ void shim_sceKernelIsStack(GuestContext *ctx) {
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#include <mach/mach_vm.h>
+#include "ps4_apple_vm_compat.h"
 
 static StallProfile *g_stall_prof;
 static uint64_t g_prof_for;

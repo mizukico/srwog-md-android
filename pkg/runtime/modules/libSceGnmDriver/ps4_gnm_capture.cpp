@@ -9,8 +9,7 @@
 #include <sys/stat.h>
 #include <zlib.h>
 #if defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "ps4_apple_vm_compat.h"
 #endif
 
 #include <algorithm>
