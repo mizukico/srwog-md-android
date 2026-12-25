@@ -47,6 +47,17 @@ func TestRuntimeSourceSelectionByTarget(t *testing.T) {
 	if isRuntimeSourceForTarget("ps4_log.c", "platform/ios/notes.c", target.AndroidARM64) {
 		t.Error("only iOS may compile platform/ios sources")
 	}
+
+	// The Android-fork event queue is never compiled for a Mach-O target (macOS or iOS):
+	// ps4_equeue_android.c needs pthread_condattr_setclock and duplicates ps4_equeue.c's API.
+	for _, abi := range []target.ABI{target.DarwinARM64, target.IOSARM64} {
+		if isRuntimeSourceForTarget("ps4_equeue_android.c", "kernel/equeue/ps4_equeue_android.c", abi) {
+			t.Errorf("%s must not compile the Android event queue", abi)
+		}
+	}
+	if !isRuntimeSourceForTarget("ps4_equeue_android.c", "kernel/equeue/ps4_equeue_android.c", target.AndroidARM64) {
+		t.Error("Android must keep compiling its own event queue")
+	}
 }
 
 func TestIOSInfoPlist(t *testing.T) {

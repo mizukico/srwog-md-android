@@ -90,6 +90,10 @@ func appleFrameworks(abi target.ABI) []string {
 		return []string{
 			"Metal", "UIKit", "QuartzCore", "GameController", "CoreHaptics", "AudioToolbox",
 			"ImageIO", "MetalFX", "VideoToolbox", "CoreMedia", "CoreVideo", "AVFoundation", "AVFAudio",
+			// clang does not autolink frameworks here: the runtime's NS* (NSBundle, NSFileManager,
+			// NSProcessInfo, NSThread, NSString) and CG* (CGBitmapContextCreate, CGColorSpace*,
+			// CGImage*, CGContext*) references need these two linked explicitly on iOS.
+			"Foundation", "CoreGraphics",
 		}
 	case target.DarwinARM64:
 		return []string{
