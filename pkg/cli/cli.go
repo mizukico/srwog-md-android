@@ -118,6 +118,12 @@ Environment read at run time by the generated main (never baked into its source)
   PS4_APP_DIR         host directory mapped to /app0 (default: discover beside the executable)
   PS4_GUEST_IMAGE     guest image path (default: guest_image.bin)
   PS4RECOMP_DATA_DIR  writable data directory (default: ~/Library/Application Support/PS4Recomp)
+
+iOS build environment (-target ios):
+  IPHONEOS_SDKROOT          iPhoneOS SDK path (default: xcrun --sdk iphoneos --show-sdk-path)
+  PS4RECOMP_IOS_INCLUDES    extra include dirs for the static third-party libraries
+  PS4RECOMP_IOS_LIBDIR      extra library dirs (static libzstd and friends)
+  PS4RECOMP_IOS_BUNDLE_ID   override CFBundleIdentifier (must match the signing profile)
 `
 
 func normalizeArgs(args []string) ([]string, []string) {
@@ -523,7 +529,8 @@ func Execute(args []string) (err error) {
 			}
 			return nil
 		}
-		if isRuntimeSource(info.Name()) {
+		rel, relErr := filepath.Rel(runtimeOutDir, path)
+		if relErr == nil && isRuntimeSourceForTarget(info.Name(), rel, cfg.Target) {
 			runtimeCFiles = append(runtimeCFiles, path)
 		}
 		return nil
@@ -687,10 +694,18 @@ func Execute(args []string) (err error) {
 			appName = "ps4_app"
 		}
 		if cfg.Target.IsIOS() {
-			return fmt.Errorf("iOS app bundling is not implemented yet: -target ios selects the iOS toolchain, " +
-				"but the UIKit platform layer still has to be ported and linked")
-		}
-		if cfg.Target == target.DarwinARM64 {
+			bundleDir, err := packageIOSApp(cfg, appName, targetBin)
+			if err != nil {
+				return fmt.Errorf("failed to package iOS app bundle: %w", err)
+			}
+			targetBin = filepath.Join(bundleDir, appName)
+			logf("             Packaged iOS App Bundle: %s (flat .app; unsigned — sign before install)\n", bundleDir)
+			logf("             iOS bundle: %s (executable), Info.plist, guest_image.bin; app0 data belongs in Documents/app0\n", bundleDir)
+			appBundle = bundleDir
+			if cfg.Debug {
+				writeDsym(ctx, targetBin, appBundle)
+			}
+		} else if cfg.Target == target.DarwinARM64 {
 			if runtime.GOOS != "darwin" {
 				return fmt.Errorf("packaging a macOS .app requires a macOS host, not %s", runtime.GOOS)
 			}
@@ -726,6 +741,9 @@ func Execute(args []string) (err error) {
 // --json the last event of the stream is "done" only if the whole command succeeded.
 func finishBuild(ctx context.Context, ev *events.Writer, cfg *Config, targetBin, appBundle string, patches []string) error {
 	if cfg.Run && cfg.Compile {
+		if cfg.Target.IsIOS() {
+			return fmt.Errorf("-run is not supported for -target ios: install the signed .app on an iPhone")
+		}
 		logln("===================================================================")
 		if err := runBinary(ctx, targetBin, cfg.TimeoutSec, cfg.AppDir); err != nil {
 			return fmt.Errorf("execution failed: %w", cancelledOr(ctx, err))

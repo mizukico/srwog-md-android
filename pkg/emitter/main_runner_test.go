@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"ps4-recomp/pkg/elfloader"
+	"ps4-recomp/pkg/target"
 )
 
 func TestEmitMainRunnerResolvesPathsAtRuntime(t *testing.T) {
@@ -58,5 +59,41 @@ func TestEmitMainRunnerResolvesPathsAtRuntime(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// On iOS UIApplicationMain owns main(); the generated source exposes a boot function that the
+// UIKit scene delegate calls after it has created the window.
+func TestEmitMainRunnerIOSBootEntry(t *testing.T) {
+	e := &AsmEmitter{
+		elf:           &elfloader.LoadedELF{EntryPoint: 0x1000},
+		AppDir:        "/game",
+		CopyResources: true,
+		Target:        target.IOSARM64,
+	}
+	path := filepath.Join(t.TempDir(), "main.c")
+	if err := e.EmitMainRunner(path); err != nil {
+		t.Fatal(err)
+	}
+	source, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(source)
+	if !strings.Contains(text, "void ps4_ios_boot_guest(int argc, char **argv)") {
+		t.Errorf("iOS main.c has no ps4_ios_boot_guest entry:\n%s", text)
+	}
+	if strings.Contains(text, "\nint main(") {
+		t.Errorf("iOS main.c must not define main (UIApplicationMain does):\n%s", text)
+	}
+	if strings.Contains(text, "ps4_host_run_main_loop();") {
+		t.Errorf("iOS main.c calls the desktop host run loop:\n%s", text)
+	}
+	if strings.Contains(text, "/game") {
+		t.Errorf("iOS main.c bakes the app dir:\n%s", text)
+	}
+	want := `ps4_vfs_init(getenv("PS4_APP_DIR"), false);`
+	if got := strings.Count(text, want); got != 2 {
+		t.Errorf("iOS main.c contains %d calls matching %q, want 2", got, want)
 	}
 }

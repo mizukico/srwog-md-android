@@ -1,5 +1,11 @@
 #include <stdatomic.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <Cocoa/Cocoa.h>
+#else
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#endif
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <ImageIO/ImageIO.h>
@@ -23,7 +29,9 @@
 #include "ps4_settings_text.h"
 
 static void metal_screen_open_settings(void);
+static void query_display_main(void);
 
+#if TARGET_OS_OSX
 @interface PS4ScreenDelegate : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @end
 
@@ -88,6 +96,24 @@ static void window_place_check(void) {
             f.size.width, f.size.height, g_window_want.origin.x, g_window_want.origin.y);
     [g_window setFrame:g_window_want display:YES];
 }
+#else
+// iOS: the host is a UIKit UIWindow + root UIViewController created by ps4_ios_app.m.
+// PS4MetalView's layer is a CAMetalLayer (UIView owns it); CADisplayLink keeps the display
+// refresh hint current. Touch input is intentionally not wired in this I1 shell.
+@interface PS4MetalView : UIView
+- (void)displayLinkTick:(CADisplayLink *)link;
+@end
+
+@implementation PS4MetalView
++ (Class)layerClass { return [CAMetalLayer class]; }
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)displayLinkTick:(CADisplayLink *)link { (void)link; query_display_main(); }
+@end
+
+static UIWindow *g_window = nil;
+#endif
+
+// The Metal screen state shared by the macOS and iOS hosts.
 static PS4MetalView *g_view = nil;
 static CAMetalLayer *g_metalLayer = nil;
 static id<MTLDevice> g_device = nil;
@@ -97,8 +123,12 @@ static int g_width = 1920;
 static int g_height = 1080;
 static BOOL g_inited = NO;
 
-// AppKit must be driven from the host main thread. Guest code runs on other
-// host threads (see ps4_host_run_main_loop), so marshal AppKit work there.
+#if !TARGET_OS_OSX
+static CADisplayLink *g_displayLink = nil;
+#endif
+
+// The host UI must be driven from the main thread. Guest code runs on other host threads
+// (ps4_host_run_main_loop on macOS; UIApplicationMain's run loop on iOS).
 static void run_on_main(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
         block();
@@ -109,6 +139,7 @@ static void run_on_main(dispatch_block_t block) {
 
 static void metal_screen_pump_events_main(void);
 
+#if TARGET_OS_OSX
 void ps4_host_run_main_loop(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -139,6 +170,13 @@ void ps4_host_run_main_loop(void) {
     }
 }
 
+#else
+// UIApplicationMain owns the main run loop on iOS and UIKit delivers touch/keyboard events.
+// The generated iOS main never calls this; it exists so the shared runtime keeps one symbol.
+void ps4_host_run_main_loop(void) {}
+static void metal_screen_pump_events_main(void) {}
+#endif
+
 static int metal_screen_init_main(int width, int height, const char *title);
 
 int ps4_metal_screen_init(int width, int height, const char *title) {
@@ -150,6 +188,7 @@ int ps4_metal_screen_init(int width, int height, const char *title) {
     return ret;
 }
 
+#if TARGET_OS_OSX
 static int metal_screen_init_main(int width, int height, const char *title) {
     if (g_inited) return 0;
     if (width <= 0) width = 1920;
@@ -338,6 +377,121 @@ static int metal_screen_init_main(int width, int height, const char *title) {
     ps4_metal_screen_pump_events();
     return 0;
 }
+
+#else
+// Find the UIWindow the scene delegate created (main thread only). The scene delegate makes it
+// key and visible before it calls ps4_ios_boot_guest, so this normally finds it at once.
+static UIWindow *ios_metal_screen_window(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        for (UIWindow *window in windowScene.windows) {
+            if (window.isKeyWindow) return window;
+            if (!fallback) fallback = window;
+        }
+    }
+    return fallback;
+}
+
+static int metal_screen_init_main(int width, int height, const char *title) {
+    if (g_inited) return 0;
+    if (width <= 0) width = 1920;
+    if (height <= 0) height = 1080;
+    g_width = width;
+    g_height = height;
+    (void)title;
+
+    @autoreleasepool {
+        g_device = MTLCreateSystemDefaultDevice();
+        if (!g_device) {
+            fprintf(stderr, "[ps4-metal] Error: Metal is not supported on this device\n");
+            return -1;
+        }
+        g_commandQueue = [g_device newCommandQueue];
+
+        UIWindow *window = ios_metal_screen_window();
+        if (!window) {
+            // Scene still connecting: create the window from the first UIWindowScene.
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if ([scene isKindOfClass:[UIWindowScene class]]) {
+                    UIWindowScene *windowScene = (UIWindowScene *)scene;
+                    window = [[UIWindow alloc] initWithWindowScene:windowScene];
+                    window.backgroundColor = [UIColor blackColor];
+                    UIViewController *root = [[UIViewController alloc] init];
+                    root.view.backgroundColor = [UIColor blackColor];
+                    window.rootViewController = root;
+                    [window makeKeyAndVisible];
+                    break;
+                }
+            }
+        }
+        if (!window) {
+            fprintf(stderr, "[ps4-metal] Error: no UIWindowScene is connected\n");
+            return -1;
+        }
+        g_window = window;
+        UIViewController *root = window.rootViewController;
+        if (!root) {
+            root = [[UIViewController alloc] init];
+            root.view.backgroundColor = [UIColor blackColor];
+            window.rootViewController = root;
+        }
+        UIView *host = root.view;
+        host.backgroundColor = [UIColor blackColor];
+
+        PS4MetalView *view = [[PS4MetalView alloc] initWithFrame:host.bounds];
+        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        view.backgroundColor = [UIColor blackColor];
+        view.opaque = YES;
+        view.multipleTouchEnabled = YES;
+        view.contentScaleFactor = UIScreen.mainScreen.scale;
+        g_view = view;
+
+        // -[PS4MetalView layerClass] returns CAMetalLayer; UIKit owns this layer.
+        g_metalLayer = (CAMetalLayer *)view.layer;
+        g_metalLayer.device = g_device;
+        g_metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        g_metalLayer.framebufferOnly = YES;
+        g_metalLayer.contentsGravity = kCAGravityResizeAspect;
+        g_metalLayer.backgroundColor = [UIColor blackColor].CGColor;
+        const char *cs_env = getenv("PS4_COLORSPACE");
+        if (!(cs_env && strcmp(cs_env, "native") == 0)) {
+            CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            g_metalLayer.colorspace = srgb;
+            CGColorSpaceRelease(srgb);
+        }
+        g_metalLayer.drawableSize = CGSizeMake(g_width, g_height);
+        g_metalLayer.maximumDrawableCount = 3;
+        g_metalLayer.displaySyncEnabled = YES;
+
+        [host addSubview:view];
+        [host layoutIfNeeded];
+        [window makeKeyAndVisible];
+
+        // CADisplayLink keeps the display refresh hint fresh (ProMotion). Frames are still
+        // paced by CAMetalLayer's drawables and ps4_vblank_clock, not by this link.
+        g_displayLink = [CADisplayLink displayLinkWithTarget:view selector:@selector(displayLinkTick:)];
+        if (g_displayLink) {
+            g_displayLink.preferredFramesPerSecond = 60;
+            [g_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+        query_display_main();
+
+        // Create the backing 2D screen texture (same as the macOS path).
+        MTLTextureDescriptor *texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                           width:g_width
+                                                                                          height:g_height
+                                                                                       mipmapped:NO];
+        texDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        texDesc.storageMode = MTLStorageModeShared;
+        g_screenTexture = [g_device newTextureWithDescriptor:texDesc];
+
+        g_inited = YES;
+    }
+    return 0;
+}
+#endif
 
 // Present statistics: drawable waits, submission spacing and the real on-screen times from the
 // drawables' presented handlers; one "[metal-screen] present:" line per window of frames.
@@ -714,8 +868,13 @@ static void upscale_init(void) {
 }
 
 static uint64_t query_backing_main(void) {
+#if TARGET_OS_OSX
     NSRect b = g_view ? [g_view bounds] : NSMakeRect(0, 0, g_width, g_height);
     const CGFloat scale = g_window ? [g_window backingScaleFactor] : 1.0;
+#else
+    CGRect b = g_view ? g_view.bounds : CGRectMake(0, 0, g_width, g_height);
+    const CGFloat scale = g_view ? g_view.contentScaleFactor : UIScreen.mainScreen.scale;
+#endif
     const uint64_t w = (uint64_t)llround(b.size.width * scale), h = (uint64_t)llround(b.size.height * scale);
     return (w ? w : 1) | ((h ? h : 1) << 32);
 }
@@ -950,6 +1109,12 @@ static void hud_tick(NSUInteger src_w, NSUInteger src_h, NSUInteger out_w, NSUIn
 // Renders the text into the next shared texture slot (slots rotate, so the GPU never reads
 // a texture that is being rewritten); returns the texture to copy into the drawable.
 static id<MTLTexture> hud_texture(NSUInteger target_h) {
+#if !TARGET_OS_OSX
+    // The AppKit text renderer below does not exist on iOS. Drawing the HUD with UIKit or
+    // CoreText is a later task; keep the HUD disabled rather than reference NSFont/NSColor.
+    (void)target_h;
+    return nil;
+#else
     if (!g_hud.text[0]) return nil;
     const NSUInteger font_px = MAX((NSUInteger)14, target_h / 48);
     if (font_px != g_hud.font_px) {
@@ -1001,6 +1166,7 @@ static id<MTLTexture> hud_texture(NSUInteger target_h) {
     CGContextRelease(ctx);
     free(pixels);
     return tex;
+#endif
 }
 
 // PS4_SCREENSHOT_STAGE=output saves screenshots after the output gamma pass (what the window
@@ -1191,11 +1357,20 @@ void ps4_metal_screen_set_guest_flip_mode(int flip_mode) {
 
 // Main thread: the refresh of the window's screen, into g_pr.
 static void query_display_main(void) {
+#if TARGET_OS_OSX
     NSScreen *scr = g_window.screen ? g_window.screen : [NSScreen mainScreen];
     const NSInteger fps = scr ? scr.maximumFramesPerSecond : 0;
     atomic_store(&g_pr.display_hz, fps > 0 ? (uint64_t)fps : 0);
     // a fixed-rate screen has one refresh interval; an adaptive one accepts longer ones
     atomic_store(&g_pr.display_variable, scr && scr.maximumRefreshInterval > scr.minimumRefreshInterval * 1.01);
+#else
+    UIScreen *scr = UIScreen.mainScreen;
+    const NSInteger fps = scr ? (NSInteger)scr.maximumFramesPerSecond : 0;
+    atomic_store(&g_pr.display_hz, fps > 0 ? (uint64_t)fps : 0);
+    // UIKit does not expose the adaptive refresh interval range. A maximum above 60Hz is the
+    // ProMotion-capable case, where the pacer lets the guest's vblank timeline lead.
+    atomic_store(&g_pr.display_variable, fps > 60);
+#endif
 }
 
 static double pace_vblank(void);
@@ -1377,10 +1552,14 @@ static void title_stats_frame(void) {
     const bool ready = ps4_title_stats_present(&stats, CACurrentMediaTime(), text, sizeof(text));
     pthread_mutex_unlock(&lock);
     if (!ready) return;
+#if TARGET_OS_OSX
     NSString *suffix = @(text);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_window && g_window_title) [g_window setTitle:[NSString stringWithFormat:@"%@  -  %@", suffix, g_window_title]]; // the numbers first: a small window cuts the end
     });
+#else
+    (void)text; // iOS has no window title bar; the FPS HUD texture is not drawn yet.
+#endif
 }
 
 static void presented_one(void) {
@@ -1947,6 +2126,7 @@ void ps4_metal_screen_pump_events(void) {
     });
 }
 
+#if TARGET_OS_OSX
 // Hides the cursor and stops it from following the mouse, so motion arrives only as relative
 // deltas inside the game window (shadPS4 enables SDL relative mouse mode in sceMouseInit).
 static void metal_screen_capture_pointer(void) {
@@ -2118,6 +2298,11 @@ static void metal_screen_pump_events_main(void) {
     }
 }
 
+#else
+// iOS uses UIKit for touch/pointer input; physical pads/keyboard are not wired in I1.
+// There is no AppKit pointer capture, menu settings sheet or NSEvent pump here.
+#endif
+
 void *ps4_metal_screen_get_device(void) {
     if (!g_inited) ps4_metal_screen_init(1920, 1080, "PS4Recomp - Native Metal Display");
     return (__bridge void *)g_device;
@@ -2150,6 +2335,7 @@ void ps4_metal_screen_destroy(void) {
         ps4_pq_stop(&g_pr.q);
     }
     @autoreleasepool {
+#if TARGET_OS_OSX
         if (g_window) {
             NSWindow *w = g_window;
             g_window = nil;
@@ -2157,6 +2343,20 @@ void ps4_metal_screen_destroy(void) {
                 [w close];
             });
         }
+#else
+        if (g_displayLink) {
+            [g_displayLink invalidate];
+            g_displayLink = nil;
+        }
+        if (g_view) {
+            PS4MetalView *v = g_view;
+            g_view = nil;
+            run_on_main(^{
+                [v removeFromSuperview];
+            });
+        }
+        g_window = nil;
+#endif
         g_screenTexture = nil;
         g_commandQueue = nil;
         g_metalLayer = nil;
@@ -2167,6 +2367,7 @@ void ps4_metal_screen_destroy(void) {
 
 // Debug hooks for exit tests (PS4_PAD_CTL "close" / "terminate"): the same paths as a click on
 // the window's close button and Cmd+Q / the app menu's Quit.
+#if TARGET_OS_OSX
 void ps4_metal_screen_request_close(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_window) [g_window performClose:nil];
@@ -2178,3 +2379,17 @@ void ps4_metal_screen_request_terminate(void) {
         [NSApp terminate:nil];
     });
 }
+#else
+// iOS apps cannot close themselves or terminate the process; the host decides. These hooks are
+// kept as no-ops for the shared header.
+void ps4_metal_screen_request_close(void) {}
+void ps4_metal_screen_request_terminate(void) {}
+
+// Called by ps4_ios_app.m on scene activation changes. UIKit's run loop is always live; we
+// pause the display-link hint while inactive and refresh the display metrics when active.
+void ps4_metal_screen_set_active(int active) {
+    if (g_displayLink) g_displayLink.paused = (active == 0);
+    if (active) query_display_main();
+    fprintf(stderr, "[metal-screen] iOS app active=%d\n", active ? 1 : 0);
+}
+#endif

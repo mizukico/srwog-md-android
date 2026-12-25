@@ -67,6 +67,13 @@ func targetCompileFlags(abi target.ABI, hasAsm bool) []string {
 	flags := []string{"-target", triple, "-mcpu=apple-m1"}
 	if abi.IsIOS() {
 		flags = append(flags, iosSDKFlags()...)
+		// Optional -I directories for the static iOS third-party libraries (the CLI has no
+		// iPhoneOS pkg-config on a Windows host). Empty values are ignored.
+		for _, dir := range filepath.SplitList(os.Getenv("PS4RECOMP_IOS_INCLUDES")) {
+			if dir = strings.TrimSpace(dir); dir != "" {
+				flags = append(flags, "-I"+dir)
+			}
+		}
 	}
 	if hasAsm {
 		flags = append(flags, "-DRECOMP_ARM64_ASM=1")
@@ -82,7 +89,7 @@ func appleFrameworks(abi target.ABI) []string {
 	case target.IOSARM64:
 		return []string{
 			"Metal", "UIKit", "QuartzCore", "GameController", "CoreHaptics", "AudioToolbox",
-			"ImageIO", "MetalFX", "VideoToolbox", "CoreMedia", "CoreVideo", "AVFoundation",
+			"ImageIO", "MetalFX", "VideoToolbox", "CoreMedia", "CoreVideo", "AVFoundation", "AVFAudio",
 		}
 	case target.DarwinARM64:
 		return []string{
@@ -104,6 +111,11 @@ func targetLinkFlags(abi target.ABI, debug bool) []string {
 	flags := []string{"-target", triple}
 	if abi.IsIOS() {
 		flags = append(flags, iosSDKFlags()...)
+		for _, dir := range filepath.SplitList(os.Getenv("PS4RECOMP_IOS_LIBDIR")) {
+			if dir = strings.TrimSpace(dir); dir != "" {
+				flags = append(flags, "-L"+dir)
+			}
+		}
 	}
 	flags = append(flags, "-Wl,-dead_strip")
 	if !debug {
@@ -112,7 +124,13 @@ func targetLinkFlags(abi target.ABI, debug bool) []string {
 	for _, framework := range appleFrameworks(abi) {
 		flags = append(flags, "-framework", framework)
 	}
-	return append(flags, "-lz", "-lcurl")
+	flags = append(flags, "-lz", "-lcurl")
+	if abi.IsIOS() {
+		// The .zpsarc VFS needs Zstandard. iOS links the static iOS build of libzstd; the
+		// Homebrew/darwin pkg-config flags are not usable for a device binary.
+		flags = append(flags, "-lzstd")
+	}
+	return flags
 }
 
 // hasAssemblySource reports whether any input is an assembly source. The Mach-O trampoline

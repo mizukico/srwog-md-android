@@ -86,6 +86,12 @@ func TestTargetLinkFlagsByTarget(t *testing.T) {
 	if !containsFlag(iosFlags, "-Wl,-dead_strip") || !containsFlag(iosFlags, "-lz") || !containsFlag(iosFlags, "-lcurl") {
 		t.Errorf("ios link flags lack expected libraries: %q", iosFlags)
 	}
+	if !containsFlag(iosFlags, "-lzstd") || !containsFlag(iosFlags, "AVFAudio") {
+		t.Errorf("ios link flags lack the iOS zstd/AVFAudio pieces: %q", iosFlags)
+	}
+	if containsFlag(darwin, "-lzstd") {
+		t.Errorf("darwin link flags changed unexpectedly: %q", darwin)
+	}
 	if got := targetLinkFlags(target.AndroidARM64, true); got != nil {
 		t.Errorf("Android link flags should be left to its CMake project, got %q", got)
 	}

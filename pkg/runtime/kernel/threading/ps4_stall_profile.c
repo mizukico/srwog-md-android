@@ -3,11 +3,14 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 #endif
 
 #define STALL_PROFILE_MAX_FUNCS 128
@@ -107,7 +110,7 @@ static void set_process_cpu(StallProfile *p, double process_ms, double others_ms
   snprintf(p->top_name, sizeof p->top_name, "%s", top_name ? top_name : "");
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_OSX
 uint64_t stall_profile_thread_cpu_us(pthread_t th) {
   const mach_port_t port = pthread_mach_thread_np(th);
   thread_basic_info_data_t bi;

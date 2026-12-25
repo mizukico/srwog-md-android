@@ -850,6 +850,26 @@ int main(int argc, char **argv) {
 }
 `, forceHint, tlsInitSource(e.elf.TLSModules), e.elf.ProcParamAddr, hostDataInitSource(e.elf), entryAddr, entryName, entryAddr, entryAddr, entryAddr, forceHint)
 
+	if e.Target.IsIOS() {
+		// UIApplicationMain (pkg/runtime/platform/ios/ps4_ios_app.m) owns main on iOS. The
+		// scene delegate calls this function once the UIWindow/root view controller exists.
+		// Keep the generated guest bootstrap identical to the desktop path apart from the
+		// entry point and the absent blocking host run loop.
+		content = strings.Replace(content,
+			"int main(int argc, char **argv) {",
+			"// Called by ps4_ios_app.m after the scene has created the UIWindow and root view.\nvoid ps4_ios_boot_guest(int argc, char **argv) {", 1)
+		oldFail := "    if (pthread_create(&guest_thread, &attr, guest_main, &args) != 0) {\n        fprintf(stderr, \"[ps4-recomp] Failed to start guest thread\\n\");\n        return 1;\n    }\n"
+		newFail := "    if (pthread_create(&guest_thread, &attr, guest_main, &args) != 0) {\n        fprintf(stderr, \"[ps4-recomp] Failed to start guest thread\\n\");\n        exit(1);\n    }\n"
+		oldLoop := "    pthread_attr_destroy(&attr);\n    ps4_host_run_main_loop();\n    return 0;\n}"
+		newLoop := "    pthread_attr_destroy(&attr);\n    // UIApplicationMain owns the main run loop on iOS.\n}"
+		if !strings.Contains(content, oldFail) || !strings.Contains(content, oldLoop) ||
+			!strings.Contains(content, "void ps4_ios_boot_guest") {
+			return fmt.Errorf("iOS main runner template changed without updating EmitMainRunner")
+		}
+		content = strings.Replace(content, oldFail, newFail, 1)
+		content = strings.Replace(content, oldLoop, newLoop, 1)
+	}
+
 	return writeFileIfChanged(path, []byte(content))
 }
 

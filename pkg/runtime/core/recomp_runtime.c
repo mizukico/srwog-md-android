@@ -23,12 +23,15 @@
 #include <sys/ucontext.h>
 #endif
 #if defined(__APPLE__)
-#include <crt_externs.h>
+#include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <libgen.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#if TARGET_OS_OSX
+#include <crt_externs.h>
 #include <spawn.h>
+#endif
 #endif
 #if defined(__APPLE__) || (defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 33)
 #include <execinfo.h>
@@ -2358,7 +2361,7 @@ void ps4_host_quit_user(int code) {
 }
 
 int ps4_host_restart(void) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && TARGET_OS_OSX
   char path[4096];
   uint32_t size = sizeof(path);
   if (_NSGetExecutablePath(path, &size) != 0) return ENAMETOOLONG;

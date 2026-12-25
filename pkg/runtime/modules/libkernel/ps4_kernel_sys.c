@@ -16,10 +16,11 @@
 #include <sys/time.h>
 #include <errno.h>
 #if defined(__APPLE__)
-#include <uuid/uuid.h>
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
-#else
+#endif
+#if !defined(__APPLE__) || !TARGET_OS_OSX
 // Android/Linux has no libuuid in the NDK. sceKernelUuidCreate only needs 16 random bytes.
 #include <fcntl.h>
 #include <stdint.h>
@@ -34,6 +35,9 @@ static void uuid_generate(uuid_t out) {
     }
     for (int i = 0; i < 16; i++) out[i] = (unsigned char)(i * 17 + 3);
 }
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <uuid/uuid.h>
 #endif
 
 int32_t sceKernelGetCurrentCpu(void) {

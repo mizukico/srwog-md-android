@@ -5,6 +5,7 @@
 #include "ps4_music_player_audio.h"
 
 #include <AudioToolbox/AudioToolbox.h>
+#include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -185,11 +186,23 @@ static AudioComponentInstance unit_open(Ps4MpsStream *s) {
     AudioComponentDescription desc;
     memset(&desc, 0, sizeof(desc));
     desc.componentType = kAudioUnitType_Output;
+#if TARGET_OS_IPHONE
+    desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
     desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+#endif
     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
     AudioComponentInstance unit = NULL;
     if (!comp || AudioComponentInstanceNew(comp, &unit) != noErr) return NULL;
+#if TARGET_OS_IPHONE
+    UInt32 enable_output = 1;
+    if (AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                             &enable_output, sizeof(enable_output)) != noErr) {
+        AudioComponentInstanceDispose(unit);
+        return NULL;
+    }
+#endif
     // Float input: the gain is applied while converting, the unit resamples to the device.
     AudioStreamBasicDescription asbd;
     memset(&asbd, 0, sizeof(asbd));

@@ -65,6 +65,7 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <mach/mach_time.h>
 #endif
@@ -862,7 +863,12 @@ static void audio_host_start(AudioLogBuf *b) {
   AudioComponentDescription desc;
   memset(&desc, 0, sizeof(desc));
   desc.componentType = kAudioUnitType_Output;
+#if TARGET_OS_IPHONE
+  // iOS output is RemoteIO (kAudioUnitSubType_DefaultOutput is a macOS output unit).
+  desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
   desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+#endif
   desc.componentManufacturer = kAudioUnitManufacturer_Apple;
   AudioComponent comp = AudioComponentFindNext(NULL, &desc);
   if (!comp) {
@@ -875,6 +881,16 @@ static void audio_host_start(AudioLogBuf *b) {
     g_unit = NULL;
     return;
   }
+#if TARGET_OS_IPHONE
+  // RemoteIO's output (speaker) bus is 0; enable it for playback-only use. The actual device
+  // route / interruption handling is driven by AVAudioSession (ps4_ios_app.m).
+  UInt32 enable_output = 1;
+  st = AudioUnitSetProperty(g_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0,
+                            &enable_output, sizeof(enable_output));
+  if (st != noErr) {
+    logbuf_add(b, "[AudioOut] RemoteIO EnableIO failed: %d\n", (int)st);
+  }
+#endif
   AudioStreamBasicDescription asbd;
   memset(&asbd, 0, sizeof(asbd));
   asbd.mSampleRate = AUDIO_RATE;
@@ -919,10 +935,14 @@ static void audio_host_start(AudioLogBuf *b) {
   g_last_render_us = get_time_micros();
   // The device's period: what each render callback takes from the rings at most.
   UInt32 period = 0, size = sizeof(period);
+#if TARGET_OS_IPHONE
+  period = 0; // kAudioDevicePropertyBufferFrameSize is a macOS HAL property
+#else
   if (AudioUnitGetProperty(g_unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
                            &period, &size) != noErr) {
     period = 0;
   }
+#endif
   logbuf_add(b, "[AudioOut] host output started (default device, float32 stereo 48 kHz, %u-frame "
                 "device period)\n",
              (unsigned)period);
