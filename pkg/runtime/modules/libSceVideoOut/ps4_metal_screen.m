@@ -463,7 +463,8 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         }
         g_metalLayer.drawableSize = CGSizeMake(g_width, g_height);
         g_metalLayer.maximumDrawableCount = 3;
-        g_metalLayer.displaySyncEnabled = YES;
+        // displaySyncEnabled is macOS/MacCatalyst-only (not declared by the iPhoneOS SDK);
+        // iOS CAMetalLayer presents in sync with the display by default.
 
         [host addSubview:view];
         [host layoutIfNeeded];

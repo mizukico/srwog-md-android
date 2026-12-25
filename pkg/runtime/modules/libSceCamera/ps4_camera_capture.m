@@ -62,6 +62,7 @@ static dispatch_queue_t g_queue;
 // The video capture devices in a stable order (built-in first, then external).
 static NSArray<AVCaptureDevice *> *capture_devices(void) {
     NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+#if TARGET_OS_OSX
     if (@available(macOS 14.0, *)) {
         [types addObject:AVCaptureDeviceTypeExternal];
     } else {
@@ -70,6 +71,11 @@ static NSArray<AVCaptureDevice *> *capture_devices(void) {
         [types addObject:AVCaptureDeviceTypeExternalUnknown];
 #pragma clang diagnostic pop
     }
+#else
+    // iOS 17+: external cameras are AVCaptureDeviceTypeExternal. AVCaptureDeviceTypeExternalUnknown is
+    // macOS-only (unavailable on iOS), so the macOS legacy fallback is not compiled here.
+    [types addObject:AVCaptureDeviceTypeExternal];
+#endif
     AVCaptureDeviceDiscoverySession *ds =
         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
                                                                mediaType:AVMediaTypeVideo

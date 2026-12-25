@@ -15,11 +15,16 @@
 
 #include "ps4_netctl.h"
 #include "ps4_hle_stub.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#if !defined(__APPLE__) || TARGET_OS_OSX
 #include <net/route.h>
+#endif
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -110,6 +115,12 @@ static bool interface_of(struct in_addr ip, struct in_addr *netmask, uint8_t mac
 // The IPv4 default gateway, asked from the routing socket (shadPS4 RetrieveDefaultGateway on
 // macOS: RTM_GET for 0.0.0.0/0, the RTA_GATEWAY address of the answer).
 static bool default_gateway(struct in_addr *out) {
+#if defined(__APPLE__) && !TARGET_OS_OSX
+    // iPhoneOS has no <net/route.h>, and the routing socket is not usable from an app sandbox.
+    // Report "gateway unavailable" (the caller logs it and leaves the field empty).
+    (void)out;
+    return false;
+#else
     const int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
     if (fd < 0) return false;
     const struct timeval timeout = {1, 0};
@@ -158,6 +169,7 @@ static bool default_gateway(struct in_addr *out) {
         p += sa->sa_len ? (size_t)((sa->sa_len + 3) & ~3) : sizeof(uint32_t);
     }
     return false;
+#endif
 }
 
 static void put_addr(char dst[ORBIS_NET_CTL_IPV4_ADDR_STR_LEN], struct in_addr a) {
