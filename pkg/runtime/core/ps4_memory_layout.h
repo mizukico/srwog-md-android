@@ -14,16 +14,24 @@
 // address the guest can name and keeps host pointers above the guest range.
 //
 // Android 4 KB-page arm64 kernels use a 39-bit user VA (512 GB), which cannot hold that arena.
-// iOS apps also get a much smaller user VA than the desktop macOS process, and the first iOS
-// target is validated with the same compact layout as Android. For both, the guest arena is
-// the PS4's 8 GiB GDDR5 and the PRTA aperture is relocated into the upper half of it.
+// iOS apps get a much smaller user VA than a desktop macOS process: without the extended-
+// virtual-addressing entitlement an iOS 27 process has only about 7.375 GiB usable above the
+// shared region [0x180000000, 0x280000000), so a single 8 GiB mmap fails with ENOMEM. The iOS
+// default is therefore 7 GiB and recomp_init_runtime tries a descending list from there down
+// to 4.5 GiB (see the iOS mmap chain). The PRTA aperture sits in the upper part of the chosen
+// arena; at runtime its size is arena - PS4_GUEST_PRTA_BASE (and a 8 GiB Android arena still
+// yields the old 4 GiB aperture).
 // Guest code sees whatever address the HLE returns; the only requirement is that every guest
-// address stays inside the arena.
+// address stays inside the chosen arena.
 
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#if defined(__ANDROID__)
 #define PS4_GUEST_ARENA_SIZE (8ULL * 1024 * 1024 * 1024) // 8 GiB, the PS4's GDDR5 size
 #define PS4_GUEST_PRTA_BASE 0x100000000ULL               // 4 GiB
 #define PS4_GUEST_PRTA_SIZE 0x100000000ULL               // 4 GiB, ends at 8 GiB
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#define PS4_GUEST_ARENA_SIZE (7ULL * 1024 * 1024 * 1024) // iOS 27 default, before the fallback chain
+#define PS4_GUEST_PRTA_BASE 0x100000000ULL               // 4 GiB
+#define PS4_GUEST_PRTA_SIZE (PS4_GUEST_ARENA_SIZE - PS4_GUEST_PRTA_BASE) // 3 GiB at the default
 #else
 #define PS4_GUEST_ARENA_SIZE 0x20000000000ULL // 2 TB virtual reservation
 #define PS4_GUEST_PRTA_BASE 0x1000000000ULL   // 64 GiB

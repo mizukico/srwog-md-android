@@ -125,7 +125,18 @@ enum { MAX_PRT_APERTURES = 3 };
 #include "ps4_memory_layout.h"
 
 static const uint64_t PRT_AREA_START_ADDR = PS4_GUEST_PRTA_BASE;
-static const uint64_t PRT_AREA_SIZE = PS4_GUEST_PRTA_SIZE;
+
+// On iOS the guest arena is chosen at runtime (7 GiB start + mmap fallback chain), so the PRTA
+// aperture is whatever lies above PRT_AREA_START_ADDR inside that arena. Android and macOS keep
+// the compile-time PRTA size unchanged.
+static uint64_t ps4_prt_area_size(void) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  const uint64_t arena = recomp_guest_arena_size();
+  return arena > PRT_AREA_START_ADDR ? arena - PRT_AREA_START_ADDR : 0;
+#else
+  return PS4_GUEST_PRTA_SIZE;
+#endif
+}
 
 typedef struct {
     uint64_t address;
@@ -135,14 +146,16 @@ typedef struct {
 static PrtAperture PrtApertures[MAX_PRT_APERTURES] = {0};
 
 int32_t sceKernelSetPrtAperture(int32_t id,uint64_t address, size_t size) {
+    const uint64_t prt_size = ps4_prt_area_size();
+    const uint64_t prt_end = PRT_AREA_START_ADDR + prt_size;
     PS4M0LOG("sceKernelSetPrtAperture id=%d addr=0x%llx size=0x%zx (range 0x%llx..0x%llx)",
-             id, (unsigned long long)address, size, (unsigned long long)PS4_GUEST_PRTA_BASE,
-             (unsigned long long)(PS4_GUEST_PRTA_BASE + PS4_GUEST_PRTA_SIZE));
+             id, (unsigned long long)address, size, (unsigned long long)PRT_AREA_START_ADDR,
+             (unsigned long long)prt_end);
     if (id < 0 || id >= MAX_PRT_APERTURES) {
         return -1;
     }
 
-    if (address < PRT_AREA_START_ADDR || address + size > PRT_AREA_START_ADDR + PRT_AREA_SIZE) {
+    if (address < PRT_AREA_START_ADDR || address > prt_end || size > prt_end - address) {
         return -1;
     }
 

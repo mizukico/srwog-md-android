@@ -76,7 +76,7 @@ static const char *const kIOSProbeKeyFiles[] = {
     "archive/general2d#1.zpsarc",
     "archive/general3d#1.zpsarc",
     "archive/archive#1.zpsarc",
-    "PATCH/patch0101.zpsarc",
+    "PATCH/Patch0101.zpsarc",
 };
 
 static uint64_t ps4_ios_monotonic_ms(void) {
@@ -699,6 +699,30 @@ static NSString *ps4_ios_guest_image_path(void) {
     return [[NSBundle mainBundle] pathForResource:@"guest_image" ofType:@"bin"];
 }
 
+// Probe-only case-insensitive resolver: walk each path component with caseInsensitiveCompare.
+// iOS APFS is case-sensitive, so a canonical key list cannot assume the on-disk spelling.
+// (The VFS has its own case_insensitive_lookup; this only keeps the inventory probe honest.)
+static NSString *ps4_ios_probe_resolve_ci(NSString *root, NSString *relative) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *parts = [relative componentsSeparatedByString:@"/"];
+    NSString *current = root;
+    for (NSString *part in parts) {
+        if (part.length == 0) continue;
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:current error:NULL];
+        if (!entries) return nil;
+        NSString *match = nil;
+        for (NSString *entry in entries) {
+            if ([entry caseInsensitiveCompare:part] == NSOrderedSame) {
+                match = entry;
+                break;
+            }
+        }
+        if (!match) return nil;
+        current = [current stringByAppendingPathComponent:match];
+    }
+    return current;
+}
+
 // Data-root inventory: app0 present? file count? the files P1 mounted? guest_image size/sha256?
 // Missing pieces are ERROR lines, never silent.
 static void ps4_ios_log_data_probe(void) {
@@ -743,10 +767,22 @@ static void ps4_ios_log_data_probe(void) {
             NSString *relative = [NSString stringWithUTF8String:kIOSProbeKeyFiles[i]];
             NSString *full = [app0 stringByAppendingPathComponent:relative];
             BOOL key_is_dir = NO;
-            if ([fm fileExistsAtPath:full isDirectory:&key_is_dir] && !key_is_dir) {
+            BOOL found = [fm fileExistsAtPath:full isDirectory:&key_is_dir] && !key_is_dir;
+            int case_insensitive = 0;
+            if (!found) {
+                NSString *alternate = ps4_ios_probe_resolve_ci(app0, relative);
+                BOOL alt_is_dir = NO;
+                if (alternate && [fm fileExistsAtPath:alternate isDirectory:&alt_is_dir] && !alt_is_dir) {
+                    full = alternate;
+                    found = YES;
+                    case_insensitive = 1;
+                }
+            }
+            if (found) {
                 NSDictionary<NSFileAttributeKey, id> *attr = [fm attributesOfItemAtPath:full error:NULL];
-                ps4_ios_probe_log("data key=%s exists=1 size=%llu", kIOSProbeKeyFiles[i],
-                                  [attr[NSFileSize] unsignedLongLongValue]);
+                ps4_ios_probe_log("data key=%s exists=1 size=%llu resolved=%s caseInsensitive=%d",
+                                  kIOSProbeKeyFiles[i], [attr[NSFileSize] unsignedLongLongValue],
+                                  full.UTF8String, case_insensitive);
             } else {
                 missing++;
                 ps4_ios_probe_error("data key=%s missing path=%s", kIOSProbeKeyFiles[i], full.UTF8String);

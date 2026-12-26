@@ -81,6 +81,13 @@ void recomp_set_current_ctx(GuestContext *ctx) {
   g_current_ctx = ctx;
 }
 
+// Locally mapped guest arena bytes (set after mmap succeeds). See recomp_guest_arena_size().
+static _Atomic uint64_t g_guest_arena_size = 0;
+
+uint64_t recomp_guest_arena_size(void) {
+  return (uint64_t)atomic_load(&g_guest_arena_size);
+}
+
 static _Atomic int g_crashing = 0;
 
 int ps4_host_crashing(void) { return g_crashing; }
@@ -700,10 +707,12 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
   ps4_quit_on_term(ps4_host_quit_user);
 
   // Dynamic memory size calculation without hardcoded limits
+  int explicit_mem_size = guest_mem_sz != 0;
   if (guest_mem_sz == 0) {
     const char *env_mem = getenv("PS4_RECOMP_MEM");
     if (env_mem) {
       guest_mem_sz = parse_mem_size_str(env_mem);
+      if (guest_mem_sz != 0) explicit_mem_size = 1;
     }
   }
 
@@ -718,7 +727,7 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     // Allocate a 2048 GB (2 TB = 0x20000000000ULL) virtual address space.
     // On modern 64-bit OS (macOS/Linux), demand paging ensures uncommitted
     // address space consumes zero physical RAM until pages are touched.
-    guest_mem_sz = PS4_GUEST_ARENA_SIZE; // 2 TB on desktop, 8 GiB on Android (39-bit VA)
+    guest_mem_sz = PS4_GUEST_ARENA_SIZE; // 2 TB desktop, 8 GiB Android, 7 GiB iOS start
   }
 
   if (image_size > 0 && guest_mem_sz < image_size + 0x20000ULL) {
@@ -730,22 +739,72 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
   // MAP_NORESERVE: the arena is sparse, so Linux/Android must not account its full size
   // against overcommit (macOS ignores the flag and demand-pages anyway).
 #if defined(__APPLE__) && TARGET_OS_IOS
-  ps4_ios_probe_log("stage=guest_arena_mmap_begin requestedBytes=%llu requestedGiB=%.2f",
-                    (unsigned long long)guest_mem_sz,
-                    (double)guest_mem_sz / (1024.0 * 1024.0 * 1024.0));
-#endif
+  // iOS has no 8 GiB single mapping without the extended-virtual-addressing entitlement:
+  // the usable hole above the shared region is ~7.375 GiB. Try descending sizes. The address
+  // argument is only a hint (never MAP_FIXED); if the kernel returns a mapping below
+  // guest_mem_sz it would overlap guest addresses, so that attempt is rejected and unmapped.
+  uint64_t ios_candidates[6] = {
+      7ULL * 1024 * 1024 * 1024,       // 7.00 GiB: below the ~7.375 GiB usable VA ceiling
+      13ULL * 1024 * 1024 * 1024 / 2,   // 6.50 GiB
+      6ULL * 1024 * 1024 * 1024,       // 6.00 GiB
+      11ULL * 1024 * 1024 * 1024 / 2,   // 5.50 GiB
+      5ULL * 1024 * 1024 * 1024,       // 5.00 GiB
+      9ULL * 1024 * 1024 * 1024 / 2,    // 4.50 GiB: P1 high-water 3.33 GiB + 1.17 GiB margin
+  };
+  int ios_candidates_n = explicit_mem_size ? 1 : 6;
+  if (explicit_mem_size) ios_candidates[0] = (uint64_t)guest_mem_sz;
+  const uint64_t ios_min_required = (image_size > 0) ? (uint64_t)image_size + 0x20000ULL : 0;
+  ps4_ios_probe_log("stage=guest_arena_mmap_begin requestedBytes=%llu requestedGiB=%.2f attempts=%d",
+                    (unsigned long long)ios_candidates[0],
+                    (double)ios_candidates[0] / (1024.0 * 1024.0 * 1024.0), ios_candidates_n);
+  uint8_t *mem = NULL;
+  int ios_last_errno = 0;
+  int ios_tried = 0;
+  for (int i = 0; i < ios_candidates_n; i++) {
+    const uint64_t cand = ios_candidates[i];
+    if (cand < ios_min_required) continue;
+    ios_tried++;
+    errno = 0;
+    uint8_t *try_mem = (uint8_t *)mmap((void *)(uintptr_t)cand, (size_t)cand, PROT_READ | PROT_WRITE,
+                                       MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+    if (try_mem == MAP_FAILED) {
+      ios_last_errno = errno;
+      ps4_ios_probe_log("stage=guest_arena_mmap_try bytes=%llu GiB=%.2f result=fail errno=%d",
+                        (unsigned long long)cand,
+                        (double)cand / (1024.0 * 1024.0 * 1024.0), ios_last_errno);
+      continue;
+    }
+    if ((uintptr_t)try_mem < cand) {
+      ps4_ios_probe_log("stage=guest_arena_mmap_try bytes=%llu GiB=%.2f result=fail errno=0 "
+                        "reason=host_below_size host=0x%llx",
+                        (unsigned long long)cand,
+                        (double)cand / (1024.0 * 1024.0 * 1024.0),
+                        (unsigned long long)(uintptr_t)try_mem);
+      munmap(try_mem, (size_t)cand);
+      continue;
+    }
+    mem = try_mem;
+    guest_mem_sz = (size_t)cand;
+    ps4_ios_probe_log("stage=guest_arena_mmap_try bytes=%llu GiB=%.2f result=ok errno=0 "
+                      "host=0x%llx",
+                      (unsigned long long)cand,
+                      (double)cand / (1024.0 * 1024.0 * 1024.0),
+                      (unsigned long long)(uintptr_t)mem);
+    break;
+  }
+  if (mem == NULL) {
+    ps4_ios_probe_error("stage=guest_arena_mmap_failed attempts=%d lastErrno=%d (%s)",
+                        ios_tried, ios_last_errno,
+                        ios_last_errno ? strerror(ios_last_errno) : "no candidate fit");
+    free(ctx);
+    return NULL;
+  }
+#else
   uint8_t *mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
                                  MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
   if (mem == MAP_FAILED) {
-#if defined(__APPLE__) && TARGET_OS_IOS
-    const int mmap_errno = errno;
-#endif
     perror("mmap guest memory");
     PS4M0_MMAP("mmap guest arena failed: size=0x%llx errno=%d", (unsigned long long)guest_mem_sz, errno);
-#if defined(__APPLE__) && TARGET_OS_IOS
-    ps4_ios_probe_error("stage=guest_arena_mmap_failed requestedBytes=%llu errno=%d (%s)",
-                        (unsigned long long)guest_mem_sz, mmap_errno, strerror(mmap_errno));
-#endif
     free(ctx);
     return NULL;
   }
@@ -753,24 +812,22 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     PS4M0_MMAP("guest arena host %p < arena size 0x%llx", (void *)mem, (unsigned long long)guest_mem_sz);
     fprintf(stderr, "[ps4-recomp] guest memory at host %p overlaps guest addresses below 0x%llx\n",
             (void *)mem, (unsigned long long)guest_mem_sz);
-#if defined(__APPLE__) && TARGET_OS_IOS
-    ps4_ios_probe_error("stage=guest_arena_mmap_failed reason=host_below_size requestedBytes=%llu "
-                        "host=0x%llx",
-                        (unsigned long long)guest_mem_sz, (unsigned long long)(uintptr_t)mem);
-#endif
     munmap(mem, guest_mem_sz);
     free(ctx);
     return NULL;
   }
+#endif
 
   ctx->mem_base = mem;
   ctx->mem_size = guest_mem_sz;
+  atomic_store(&g_guest_arena_size, (uint64_t)guest_mem_sz);
   PS4M0_MMAP("guest arena host=%p size=0x%llx", (void *)mem, (unsigned long long)guest_mem_sz);
   fprintf(stderr, "[ps4-recomp] guest memory at host %p (0x%llx bytes)\n", (void *)mem,
           (unsigned long long)guest_mem_sz);
 #if defined(__APPLE__) && TARGET_OS_IOS
-  ps4_ios_probe_log("stage=guest_arena_mmap_ok host=0x%llx size=%llu sizeGiB=%.2f",
+  ps4_ios_probe_log("stage=guest_arena_mmap_ok host=0x%llx size=%llu sizeGiB=%.2f chosenGiB=%.2f",
                     (unsigned long long)(uintptr_t)mem, (unsigned long long)guest_mem_sz,
+                    (double)guest_mem_sz / (1024.0 * 1024.0 * 1024.0),
                     (double)guest_mem_sz / (1024.0 * 1024.0 * 1024.0));
   ps4_ios_probe_mem("guest_arena_mapped");
 #endif
