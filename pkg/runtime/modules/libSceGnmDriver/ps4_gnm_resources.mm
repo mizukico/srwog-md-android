@@ -19,6 +19,7 @@
 #include "ps4_apple_vm_compat.h"
 #endif
 #include "ps4_gnm_resources.h"
+#include "ps4_gnm_raster_map.h"
 #include "ps4_gnm_texcheck.h"
 #include "ps4_hitch.h"
 
@@ -28,6 +29,12 @@
 #include <algorithm>
 
 namespace ps4gnm {
+
+static_assert(kMetalCullNone == (uint32_t)MTLCullModeNone, "MTLCullMode numbering");
+static_assert(kMetalCullFront == (uint32_t)MTLCullModeFront, "MTLCullMode numbering");
+static_assert(kMetalCullBack == (uint32_t)MTLCullModeBack, "MTLCullMode numbering");
+static_assert(kMetalWindingClockwise == (uint32_t)MTLWindingClockwise, "MTLWinding numbering");
+static_assert(kMetalWindingCounterClockwise == (uint32_t)MTLWindingCounterClockwise, "MTLWinding numbering");
 
 namespace {
 // The texture cache lock; time spent waiting for it goes to the long-frame breakdown (texlock).
@@ -2495,12 +2502,13 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
     const bool zn_dis = Bits(clip, 26, 1), zf_dis = Bits(clip, 27, 1);
     r.depth_clip = (zn_dis == zf_dis) ? !zn_dis : false; // ClipperControl::ZclipEnable
     if (IsPrimitiveCulled(r.prim)) {
-        r.cull_mode = cull == 1 ? MTLCullModeFront : cull == 2 ? MTLCullModeBack : MTLCullModeNone;
+        r.cull_mode = MetalCullModeFromGuest(cull);
         r.cull_front_and_back = cull == 3;
     }
-    // FACE: 0 = CCW front, 1 = CW front, in screen space (y down) - same convention as Metal
-    // window coordinates with the (unflipped) viewport computed below.
-    r.winding = Bits(pc, 2, 1) ? MTLWindingClockwise : MTLWindingCounterClockwise;
+    // FACE: 0 = CCW front, 1 = CW front, in guest framebuffer coordinates after the viewport.
+    // Metal judges winding in the same place (after its viewport transform); the negative
+    // heights below reproduce guest y_w and are not a mirror, so no FACE flip belongs here.
+    r.winding = MetalWindingFromGuest(Bits(pc, 2, 1) != 0);
     const bool poly_mode_en = Bits(pc, 3, 2) != 0;
     const uint32_t poly_front = Bits(pc, 5, 3);
     r.fill_mode = (poly_mode_en && poly_front != 2) ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
@@ -2600,10 +2608,6 @@ void DecodeRenderState(const uint32_t* regs, RenderState* rs) {
             v.height = -2.0 * yscale;
             v.origin_y = yoffset + yscale;
             v.flip_y = false;
-            if (yscale > 0.f) {
-                // Inverting viewport Y inverts the screen-space polygon winding
-                r.winding = (r.winding == MTLWindingClockwise) ? MTLWindingCounterClockwise : MTLWindingClockwise;
-            }
         }
         ScissorRect s = rs->scissor;
         if (vport_scissor) {
