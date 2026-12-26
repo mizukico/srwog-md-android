@@ -1,4 +1,4 @@
-// Host-only test of the sampled-T# / cached Color-target layout compatibility helper (W3123).
+// Host-only test of the sampled-T# / cached Color-target layout compatibility helper (W3123/W3126).
 // Pure header: no Metal device, no Objective-C++.
 //
 // Build: clang++ -std=c++17 -O2 -Wall -Wextra tests/gnm_texalias_test.cpp -o texalias_test
@@ -8,61 +8,91 @@
 
 using ps4gnm_texalias::Compatible;
 using ps4gnm_texalias::Layout;
+using ps4gnm_texalias::Pow2PadIsNoOp;
 
 static int failures = 0;
 #define CHECK(expr) do { if (!(expr)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); ++failures; } } while (0)
 
-// A cached GPU Color target: 2560x1440 (CB pitch 2560), RGBA8, display-tiled (tile 14).
-static Layout Color2560x1440() { return Layout{14, 2560, 0, false, false, false}; }
+// A cached GPU Color target: display-tiled (tile 14), RGBA8, one layer. The Color side now
+// carries its real alt_tile/bank_swizzle (CB_COLOR_INFO bit 31 + base-address bits) just like a
+// T# does, so alt/bank comparisons below are between two real descriptions.
+static Layout Color(uint32_t tile, uint32_t pitch, uint32_t height, bool alt = false, uint32_t bank = 0) {
+    return Layout{tile, pitch, height, 1, bank, alt, false, false, 1, 1};
+}
+// A sampled T#; `pow2` is T#.POW2PAD, `layers` the layout slice count after POW2PAD padding.
+static Layout Sampled(uint32_t tile, uint32_t pitch, uint32_t height, bool pow2 = false, bool alt = false,
+                      uint32_t bank = 0, bool block = false, uint32_t layers = 1, uint32_t logical = 1) {
+    return Layout{tile, pitch, height, 1, bank, alt, pow2, block, layers, logical};
+}
 
 int main() {
-    // The W3122 false alias: a CPU-uploaded 1024x1024 Thin-tiled texture (tile 13) reuses the
-    // address of an older 2560x1440 display-tiled Color target (tile 14). The old checks only
-    // looked at bytes/element, samples and the byte size, so this was accepted and an alias copy
-    // of the target's top-left corner was sampled instead of the sprite atlas. Must be rejected.
-    CHECK(!Compatible(Layout{13, 1024, 0, false, false, false}, Color2560x1440()));
+    // ---- The W3122 false alias -----------------------------------------------------------
+    // A CPU-uploaded 1024x1024 Thin-tiled texture (tile 13) reuses the address of an older
+    // 2560x1440 display-tiled Color target (tile 14). The old checks only looked at
+    // bytes/element, samples and the byte size, so the target "covered" the T# and an alias
+    // copy of its top-left corner was sampled instead of the sprite atlas. Must be rejected.
+    CHECK(!Compatible(Sampled(13, 1024, 1024), Color(14, 2560, 1440)));
 
-    // Legitimate GPU-owned target read with a smaller T#: same tile and same row pitch as the
-    // target (the T# describes a sub-region of the target's rows). Must still be accepted.
-    CHECK(Compatible(Layout{14, 2560, 0, false, false, false}, Color2560x1440()));
-
-    // Same size, same tile: the existing view path (identity-style layout). Accepted.
-    CHECK(Compatible(Layout{14, 2560, 0, false, false, false}, Color2560x1440()));
-
+    // ---- Legitimate GPU-owned target reads stay accepted ---------------------------------
+    // Same tile and same row pitch, smaller T#: a sub-region of the target's rows
+    // (the existing different-size alias-copy path). Must still be accepted.
+    CHECK(Compatible(Sampled(14, 2560, 1024), Color(14, 2560, 1440)));
+    CHECK(Compatible(Sampled(14, 2560, 256), Color(14, 2560, 1440)));
+    // Same dimensions, same tile: the existing view path.
+    CHECK(Compatible(Sampled(14, 2560, 1440), Color(14, 2560, 1440)));
     // Same tile but a different row pitch is a different surface: the alias copy would not be
-    // the T# texel grid. Reject even when tile and dimensions match.
-    CHECK(!Compatible(Layout{14, 1024, 0, false, false, false}, Color2560x1440()));
+    // the T# texel grid. Reject even when the tile matches.
+    CHECK(!Compatible(Sampled(14, 1024, 1024), Color(14, 2560, 1440)));
 
-    // Weird / other tile values: equality only, never a blanket accept. A linear T# (tile 8 or
-    // 31) over a display-tiled target and out-of-table values are different surfaces.
-    CHECK(!Compatible(Layout{8, 2560, 0, false, false, false}, Color2560x1440()));
-    CHECK(!Compatible(Layout{31, 2560, 0, false, false, false}, Color2560x1440()));
-    CHECK(!Compatible(Layout{99, 2560, 0, false, false, false}, Color2560x1440()));
-    CHECK(Compatible(Layout{31, 2560, 0, false, false, false}, Layout{31, 2560, 0, false, false, false}));
-    CHECK(Compatible(Layout{8, 2560, 0, false, false, false}, Layout{8, 2560, 0, false, false, false}));
+    // ---- POW2PAD: only a mismatch when it actually changes the layout --------------------
+    // 1024x1024 pitch/height are already powers of two. ComputeSurfaceLayout's BitCeil on
+    // every mip is a no-op, so a pow2pad T# is the same surface as the 1024x1024 target.
+    CHECK(Pow2PadIsNoOp(Sampled(14, 1024, 1024, /*pow2=*/true)));
+    CHECK(Compatible(Sampled(14, 1024, 1024, /*pow2=*/true), Color(14, 1024, 1024)));
+    // The unpadded form still matches too.
+    CHECK(Compatible(Sampled(14, 1024, 1024, false), Color(14, 1024, 1024)));
+    // 2560 and 1440 are not powers of two: POW2PAD really pads (BitCeil -> 4096 x 2048) and
+    // the layout is no longer the 2560x1440 target's. Reject.
+    CHECK(!Pow2PadIsNoOp(Sampled(14, 2560, 1440, /*pow2=*/true)));
+    CHECK(!Compatible(Sampled(14, 2560, 1440, /*pow2=*/true), Color(14, 2560, 1440)));
+    // One padded dimension is enough: pitch 1000 -> 1024, height 768 -> 1024.
+    CHECK(!Compatible(Sampled(14, 1000, 1024, /*pow2=*/true), Color(14, 1000, 1024)));
+    CHECK(!Compatible(Sampled(14, 1024, 768, /*pow2=*/true), Color(14, 1024, 768)));
+    // POW2PAD also pads the array slice count (layout_layers = BitCeil(layers)); when that
+    // padding changes the count (3 -> 4) the layout differs and the T# must not alias.
+    CHECK(!Pow2PadIsNoOp(Sampled(14, 1024, 1024, true, false, 0, false, /*layers=*/4, /*logical=*/3)));
+    CHECK(!Compatible(Sampled(14, 1024, 1024, true, false, 0, false, 4, 3), Color(14, 1024, 1024)));
+    // With a power-of-two layer count the padding is a no-op again.
+    CHECK(Pow2PadIsNoOp(Sampled(14, 1024, 1024, true, false, 0, false, 2, 2)));
+    // A pow2pad flag never turns a tile/pitch mismatch into a match.
+    CHECK(!Compatible(Sampled(13, 1024, 1024, /*pow2=*/true), Color(14, 1024, 1024)));
+    CHECK(!Compatible(Sampled(14, 512, 512, /*pow2=*/true), Color(14, 1024, 1024)));
 
-    // Tile family must match as a whole: Thin1DThin / Thin2DThin / Display2DThin differ.
-    CHECK(!Compatible(Layout{13, 2560, 0, false, false, false}, Layout{14, 2560, 0, false, false, false}));
-    CHECK(!Compatible(Layout{14, 2560, 0, false, false, false}, Layout{10, 2560, 0, false, false, false}));
+    // ---- Neo alternate tile / bank swizzle: both sides carry real values -----------------
+    // A matching alt-tile target and its T# view (same alt bit, same address-derived bank
+    // swizzle) are accepted, including the different-size sub-region case.
+    CHECK(Compatible(Sampled(14, 2560, 1440, false, /*alt=*/true, /*bank=*/5), Color(14, 2560, 1440, true, 5)));
+    CHECK(Compatible(Sampled(14, 2560, 1024, false, true, 5), Color(14, 2560, 1440, true, 5)));
+    // Tile mode alone is not enough: a base-PS4 (alt=false, bank=0) target does NOT match an
+    // alt-tile T#, and two alt-tile surfaces with different bank swizzles differ.
+    CHECK(!Compatible(Sampled(14, 2560, 1440, false, true, 0), Color(14, 2560, 1440, false, 0)));
+    CHECK(!Compatible(Sampled(14, 2560, 1440, false, true, 5), Color(14, 2560, 1440, false, 0)));
+    CHECK(!Compatible(Sampled(14, 2560, 1440, false, true, 5), Color(14, 2560, 1440, true, 0)));
+    CHECK(!Compatible(Sampled(14, 2560, 1440, false, false, 0), Color(14, 2560, 1440, true, 5)));
+    CHECK(!Compatible(Sampled(14, 2560, 1440, false, true, 5), Color(14, 2560, 1440, true, 7)));
 
-    // Neo alternate macro tiling / bank swizzle: the Color side carries alt=false / banks=0, so
-    // an alternate-tiled T# is not the same surface.
-    CHECK(!Compatible(Layout{14, 2560, 0, true, false, false}, Color2560x1440()));
-    CHECK(!Compatible(Layout{14, 2560, 3, false, false, false}, Color2560x1440()));
-    CHECK(Compatible(Layout{14, 2560, 3, true, false, false}, Layout{14, 2560, 3, true, false, false}));
-
-    // POW2PAD changes the layout of the levels after the first (and of padded array layers);
-    // the Color target is never POW2PAD, so such a T# is not the target's view.
-    CHECK(!Compatible(Layout{14, 2560, 0, false, true, false}, Color2560x1440()));
-    // Block-coded sampled images do not take the Color path at all (compressed guard in
-    // GetTextureImpl); the helper still refuses a block/linear mismatch on its own.
-    CHECK(!Compatible(Layout{14, 2560, 0, false, false, true}, Color2560x1440()));
-
-    // Both sides of the same real target read (1280x720 color, tile 14, pitch 1280) accept,
-    // and a Thin-tiled 1280x720 CPU texture at the same address is refused.
-    const Layout c720{14, 1280, 0, false, false, false};
-    CHECK(Compatible(Layout{14, 1280, 0, false, false, false}, c720));
-    CHECK(!Compatible(Layout{13, 1280, 0, false, false, false}, c720));
+    // ---- tile / block families and odd values --------------------------------------------
+    CHECK(!Compatible(Sampled(8, 2560, 1440), Color(14, 2560, 1440)));
+    CHECK(!Compatible(Sampled(31, 2560, 1440), Color(14, 2560, 1440)));
+    CHECK(!Compatible(Sampled(99, 2560, 1440), Color(14, 2560, 1440)));
+    CHECK(Compatible(Sampled(31, 2560, 1440), Color(31, 2560, 1440)));
+    CHECK(Compatible(Sampled(8, 2560, 1440), Color(8, 2560, 1440)));
+    CHECK(!Compatible(Sampled(13, 2560, 1440), Color(14, 2560, 1440)));
+    CHECK(!Compatible(Sampled(14, 2560, 1440), Color(10, 2560, 1440)));
+    // Block-coded samples never take the Color path (the compressed guard in GetTextureImpl),
+    // but the helper still refuses a block/linear mismatch by itself. (A Color target is never
+    // block coded, so only the mismatch direction is a reachable check.)
+    CHECK(!Compatible(Sampled(14, 2560, 1440, false, false, 0, /*block=*/true), Color(14, 2560, 1440)));
 
     if (failures) {
         std::printf("gnm_texalias_test: %d FAILED\n", failures);

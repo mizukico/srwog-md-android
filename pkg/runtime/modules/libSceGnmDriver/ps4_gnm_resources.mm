@@ -2180,7 +2180,19 @@ SurfaceDesc ColorTarget::ToSurfaceDesc() const {
     s.pitch = pitch;
     s.levels = 1;
     s.layers = num_slices;
-    s.bank_swizzle = 0;
+    // Neo alternate tile mode: CB_COLOR_INFO bit 31, plus the bank swizzle its views carry.
+    // Same base-address bits a T# uses (shadPS4 Image::GetBankSwizzle), so a T# that views this
+    // target sees the same alt_tile/bank_swizzle as the target itself. A base-PS4 target (no
+    // alt bit) keeps false / 0 and still rejects an alt-tile T#.
+    s.alt_tile = alt_tile_mode && sceKernelIsNeoMode() != 0;
+    if (alt_tile_mode && bpp >= 8 && IsValidTileMode((uint32_t)tile_mode) &&
+        IsMacroTiled(GetArrayMode(tile_mode))) {
+        const MacroTileMode m = CalculateMacrotileMode(tile_mode, bpp, num_samples);
+        const uint32_t banks = GetAltNumBanks(m);
+        s.bank_swizzle = (uint32_t)((((banks - 1) << 4) & (address >> 8)) >> 4);
+    } else {
+        s.bank_swizzle = 0;
+    }
     return s;
 }
 
@@ -4069,7 +4081,8 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     // Thin-tiled CPU texture can land on the address of an older display-tiled render target.
     // tile mode / pitch / alt tile / bank swizzle / POW2PAD / block coding tell them apart.
     const ps4gnm_texalias::Layout sampled_alias_layout{
-        (uint32_t)sd.tile_mode, sd.pitch, sd.bank_swizzle, sd.alt_tile, sd.is_pow2, sd.is_block};
+        (uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile, sd.is_pow2,
+        sd.is_block, sd.layers, img.num_layers};
     const Entry* layout_reject = nullptr; // covering Color entry refused only by its layout
     const auto texel_fits = [&](const Entry* c) {
         // A cached surface owns only its recorded byte range. The same base can later be
@@ -4091,8 +4104,8 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         if (levels == 1 && img.layout_layers > img.num_layers) bytes = bytes / img.layout_layers * img.num_layers;
         if (c->size < bytes) return false;
         const ps4gnm_texalias::Layout color_alias_layout{
-            (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.bank_swizzle, c->surf.alt_tile,
-            c->surf.is_pow2, c->surf.is_block};
+            (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth, c->surf.bank_swizzle,
+            c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block, c->surf.layers, c->surf.layers};
         if (!ps4gnm_texalias::Compatible(sampled_alias_layout, color_alias_layout)) {
             if (!layout_reject && c->width >= width && c->height >= height) layout_reject = c;
             return false;

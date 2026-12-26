@@ -20,16 +20,31 @@
 namespace ps4gnm_texalias {
 
 // The layout fields of a T# / Color surface that have to agree before one may alias the other.
-// Dimensions are deliberately not here: they decide between a view and an alias copy and are
-// compared by the caller. `bpp` and sample count are compared separately by the caller too.
+// Dimensions (width/height of the visible region) are deliberately not here: they decide
+// between a view and an alias copy and are compared by the caller. `bpp` and the sample count
+// are compared separately by the caller too.
 struct Layout {
     uint32_t tile_mode = 0;    // GNM tile mode index (TileMode value)
     uint32_t pitch = 0;        // elements (texels, or 4x4 blocks) per row
-    uint32_t bank_swizzle = 0; // Neo bank swizzle of the T#; 0 on base PS4
-    bool alt_tile = false;     // Neo alternate macro tile mode
-    bool is_pow2 = false;      // T#.POW2PAD
+    uint32_t height = 0;       // elements per column, as described (before any power-of-two pad)
+    uint32_t depth = 1;        // elements per slice (3D), 1 otherwise
+    uint32_t bank_swizzle = 0; // Neo bank swizzle (derived from the base address bits)
+    bool alt_tile = false;     // Neo alternate macro tile mode (CB_COLOR_INFO bit 31 / T# alt bit)
+    bool is_pow2 = false;      // T#.POW2PAD; only a mismatch when it actually changes the layout
     bool is_block = false;     // BCn (4x4 block elements)
+    uint32_t layers = 1;       // layout slice count (after POW2PAD padding, if any)
+    uint32_t logical_layers = 1; // slice count the image actually has
 };
+
+// POW2PAD makes ComputeSurfaceLayout round every mip level's pitch, height and depth up to a
+// power of two (and ImageDesc::ToSurfaceDesc pads layout_layers). When those values already
+// are powers of two, rounding is a no-op and the padded layout is identical to the unpadded
+// one: a pow2pad T# may then view the same Color target (e.g. 1024x1024 pitch/height, one
+// layer, level 0, tile 14). Only when POW2PAD changes the layout is the T# another surface.
+static inline bool Pow2PadIsNoOp(const Layout& l) {
+    const auto pow2 = [](uint32_t v) { return v != 0 && (v & (v - 1)) == 0; };
+    return pow2(l.pitch) && pow2(l.height) && pow2(l.depth) && l.layers == l.logical_layers;
+}
 
 // True when the sampled image may read a cached Color target's texels at the same address.
 //
@@ -37,13 +52,18 @@ struct Layout {
 // a display-tiled render target is a different surface. pitch has to match as well: the
 // different-size path copies the target's top-left w x h texels, which are the T#'s texel
 // grid only when its rows use the target's row stride (this is also what the existing
-// "prefix" surface merge already requires). alt_tile and bank_swizzle change the macro-tile
-// addressing on Neo, POW2PAD changes the layout of the levels after the first, and block
-// coding changes the elements themselves; all of them are equal for a view of one surface.
+// "prefix" surface merge already requires). alt_tile and bank_swizzle describe the Neo
+// macro-tile addressing and are carried by both sides (the Color side derives them from
+// CB_COLOR_INFO bit 31 and the same base-address bits a T# uses). POW2PAD and block coding
+// change the element layout; block-coded images never take the Color path (compressed guard).
 static inline bool Compatible(const Layout& sampled, const Layout& color) {
-    return sampled.tile_mode == color.tile_mode && sampled.pitch == color.pitch &&
-           sampled.bank_swizzle == color.bank_swizzle && sampled.alt_tile == color.alt_tile &&
-           sampled.is_pow2 == color.is_pow2 && sampled.is_block == color.is_block;
+    if (sampled.tile_mode != color.tile_mode) return false;
+    if (sampled.pitch != color.pitch) return false;
+    if (sampled.is_block != color.is_block) return false;
+    if (sampled.is_pow2 && !Pow2PadIsNoOp(sampled)) return false;
+    if (sampled.alt_tile != color.alt_tile) return false;
+    if (sampled.bank_swizzle != color.bank_swizzle) return false;
+    return true;
 }
 
 } // namespace ps4gnm_texalias
