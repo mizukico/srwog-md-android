@@ -106,3 +106,40 @@ iPhoneOS 27.1 SDK, upstream clang 23.1.4); the host C tests under
 `iOS-touch/TouchLayer/Tests/` pass (805 checks, 0 failures; includes the
 Android classifier thresholds and the whole-surface sample mapping).  No Go
 toolchain or ld64 link was available locally.
+
+W3086 (first long device log: `scene 0 -> 1 (draws=503 dd=0 md=0 bps=0)` once,
+never 2; map tap does not move the cursor):
+
+- the classifier counters now use the Android definitions exactly.
+  `ps4_gnm_draw.mm`'s `SceneNoteDraw` gets `SceneDepthWrite(regs[0xA200],
+  key.depth != nil)` (raw `DB_DEPTH_CONTROL` depth-enable + depth-write bits and
+  a bound depth attachment, as `vk_rasterizer_android.cpp:1225`) and
+  `SceneMrtCount(ps->info.mrt_mask)` (`std::bit_width`, as
+  `vk_rasterizer_android.cpp:3354`), not the render-state `rs.ds.depth_write`
+  (which is cleared on depth clears) or a count of bound textures.  The battle
+  PS hash test is unchanged (same `bininfo.shader_hash` both backends).
+- default-on scene meters (stderr, no env): every 300 flips
+  `[ios-touch] scene window: flips=300 state=.. draws(max)=.. dd(max)=.. md(max)=..
+  bps(max)=.. enterHits=.. stayHits=.. vdecHits=..`; and for a battle-like frame
+  (dd/md >= 20) at most once per 300 flips
+  `[ios-touch] scene probe: draws=.. dd=.. md=.. bps=.. vdec=.. state=.. topPS=<low32>:<n>,...`
+  so the next log shows whether the three Android battle-PS hashes ever appear.
+  State transitions keep the existing `[ios-touch] scene x -> y (...)` line.
+- default-on single-tap diagnostics (`host.diag` is always installed now):
+  after the pixel classifier: `[ios-touch] tap tile=(x,y) menu=.. on_map=..
+  action=.. scene=.. dx=.. dy=.. radar=.. best=.. finger=(..) bounds=..
+  vp=(left,top,right,bottom WxH)`; for the map-confirm resample a
+  `tap confirm-recheck ... reached=..` line; at the direct-tap call
+  `[ios-touch] direct_on_tap ret=.. norm=(..) bounds=.. win=.. rev=..`; and a
+  `tap PASS -> CIRCLE fallback` line when the guest-memory resolver rejected.
+  `ogmd_direct_touch.c` logs every rejection of `on_tap`/`consume`/`resolve_tap`
+  with a reason (`safe_zone`, `scene`, `suppressed`, `background`,
+  `surface_stale`, `unproject`, `expired`, `revision`, `MAP_SAFEZONE`,
+  `MAP_CURSOR_HALF`, `MAP_VP_DET`, `MAP_SAME_TILE`, `MAP_TELEPORT`,
+  `MAP_CAS_FAIL`, `INTERMISSION_*`, `CMD7_MISS`, `UNIT_CMD_MISS`, ...).
+- map BLOCK fallback: when the picture classifier detects the radar
+  (`on_map`) but its cursor scan scores `best < 16` (BLOCK) even after its two
+  resamples, the overlay now tries the guest-memory `direct_on_tap` path
+  (Android just forgets).  If the tap was classified PASS, the existing
+  direct-tap path is unchanged.  `OgmdTouchTarget.map_best` keeps the scan
+  score for the diagnostic line.

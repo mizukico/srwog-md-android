@@ -51,6 +51,36 @@ enum {
     OGMD_SPEED_2X = 2
 };
 
+// Names for the default-on per-tap diagnostic line (W3086).
+static const char *OGMDMenuName(OgmdTouchMenu m) {
+    switch (m) {
+    case OGMD_MENU_ACTION: return "ACTION";
+    case OGMD_MENU_FORECAST: return "FORECAST";
+    case OGMD_MENU_WEAPON: return "WEAPON";
+    case OGMD_MENU_STATUS_WEAPON: return "STATUS_WEAPON";
+    case OGMD_MENU_UNIT: return "UNIT";
+    case OGMD_MENU_COMMAND: return "COMMAND";
+    case OGMD_MENU_MAP: return "MAP";
+    case OGMD_MENU_SCENARIO: return "SCENARIO";
+    case OGMD_MENU_DIFFICULTY: return "DIFFICULTY";
+    case OGMD_MENU_TITLE: return "TITLE";
+    case OGMD_MENU_INTERMISSION: return "INTERMISSION";
+    case OGMD_MENU_QUESTION: return "QUESTION";
+    default: return "NONE";
+    }
+}
+static const char *OGMDActionName(int action) {
+    switch (action) {
+    case OGMD_HIT_PASS: return "PASS";
+    case OGMD_HIT_BLOCK: return "BLOCK";
+    case OGMD_HIT_CONFIRM: return "CONFIRM";
+    case OGMD_HIT_MOVE: return "MOVE";
+    case OGMD_HIT_BACK: return "BACK";
+    case OGMD_HIT_DETAILS: return "DETAILS";
+    default: return "?";
+    }
+}
+
 static inline CGFloat OGMDClamp(CGFloat v, CGFloat lo, CGFloat hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static inline CFTimeInterval OGMDNowMs(void) { return CACurrentMediaTime() * 1000.0; }
 static inline uint32_t OGMDSCREEN_UI32(uint32_t v) { return (uint32_t)v; }
@@ -271,7 +301,9 @@ static int ogmd_h_fresh(void *user) {
 }
 static void ogmd_h_diag(void *user, const char *line) {
     (void)user;
-    NSLog(@"[OGMDTouch] %s", line);
+    // Default-on tap diagnostics (W3086): stderr is what the device's runtime.log
+    // captures, so no env variable is needed on iOS.
+    fprintf(stderr, "[ios-touch] %s\n", line);
 }
 
 @implementation OGMDTouchOverlayView
@@ -346,7 +378,9 @@ static void ogmd_h_diag(void *user, const char *line) {
     host.surface_fresh = ogmd_h_fresh;
     host.read_presented = NULL; // use ogmd_viewport_publish / ogmd_viewport_invalidate store
     host.now_us = NULL;         // ogmd_now_us()
-    host.diag = getenv("OGMD_TOUCH_DIAG") && strcmp(getenv("OGMD_TOUCH_DIAG"), "1") == 0 ? ogmd_h_diag : NULL;
+    // Concise, default-on per-tap diagnostics (W3086).  One or two lines per tap
+    // (tap result + direct_on_tap reason); nothing is logged without a tap.
+    host.diag = ogmd_h_diag;
     ogmd_direct_touch_configure(&host);
 
     _gamepad = [[OGMDGamepadBridge alloc] init];
@@ -1748,6 +1782,7 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     if ([self callDirectTouchOnTapAtPoint:_upPoint]) {
         // queued for the root guest pad read
     } else {
+        fprintf(stderr, "[ios-touch] tap PASS -> CIRCLE fallback (direct_on_tap rejected)\n");
         [self pressTacticalMask:OGMD_PAD_CIRCLE];
     }
 }
@@ -1792,7 +1827,11 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         pw = (int)lround(size.width * self.contentScaleFactor);
         ph = (int)lround(size.height * self.contentScaleFactor);
     }
-    return ogmd_direct_touch_on_tap((float)(p.x / size.width), (float)(p.y / size.height), pw, ph);
+    const BOOL queued = ogmd_direct_touch_on_tap((float)(p.x / size.width), (float)(p.y / size.height), pw, ph);
+    fprintf(stderr, "[ios-touch] direct_on_tap ret=%d norm=(%.3f,%.3f) bounds=%.0fx%.0f win=%dx%d rev=%llu\n",
+            queued ? 1 : 0, (double)(p.x / size.width), (double)(p.y / size.height), (double)size.width,
+            (double)size.height, pw, ph, (unsigned long long)presented.revision);
+    return queued;
 }
 
 - (void)scheduleResampleAfterMs:(double)ms epoch:(NSInteger)epoch queueGen:(NSInteger)queueGen {
@@ -1887,6 +1926,11 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         const int tileAction = ogmd_touch_target_tap(_target, _tileX, _tileY, false);
         const BOOL reached = _target->on_map &&
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
+        fprintf(stderr,
+                "[ios-touch] tap confirm-recheck tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
+                "scene=%ld attempts=%d\n",
+                _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
+                OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts);
         if (_target->on_map && !reached && _attempts++ < 2) {
             [self scheduleResampleAfterMs:64.0 epoch:ticket queueGen:_queueGen];
             return;
@@ -1909,6 +1953,15 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
                            (float)(_fingerPoint.y / size.height), OGMD_TOUCH_SAMPLE_W,
                            OGMD_TOUCH_SAMPLE_H, &_tileX, &_tileY);
     const int action = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
+    fprintf(stderr,
+            "[ios-touch] tap tile=(%d,%d) menu=%s on_map=%d action=%s scene=%ld dx=%d dy=%d radar=%d "
+            "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d)\n",
+            _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
+            OGMDActionName(action), (long)_sceneState, _target->dx, _target->dy,
+            ogmd_touch_target_radar(_target) ? 1 : 0, _target->map_best, (double)_fingerPoint.x,
+            (double)_fingerPoint.y, (double)size.width, (double)size.height, presented.viewport.left,
+            presented.viewport.top, presented.viewport.right, presented.viewport.bottom,
+            presented.viewport.width, presented.viewport.height);
     // A weak pulse can hide the cursor for a frame.  A retry must never
     // confirm a different menu or fall through to direct touch.
     if (_retryMenu != OGMD_MENU_NONE && _target->menu != (OgmdTouchMenu)_retryMenu) {
@@ -1931,6 +1984,16 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         ogmd_tap_sequence_confirmed(&_taps);
         [self finishAction:action];
     } else if (action == OGMD_HIT_BLOCK) {
+        // W3086: an on-map BLOCK means the picture classifier saw the radar but
+        // could not resolve the cursor (iOS sampling gamma/resample differs from
+        // Android's PixelCopy).  Android just forgets this tap; on iOS give the
+        // guest-memory direct-tap resolver a chance first.  It uses the
+        // published viewport + guest view-projection, so it can still teleport
+        // to the tapped tile, or its own gate falls back to CIRCLE.
+        if (_target->on_map && _upPresent) {
+            fprintf(stderr, "[ios-touch] tap BLOCK(on_map) -> direct_on_tap fallback\n");
+            [self forwardSinglePassTap];
+        }
         [self forgetTactical];
     } else {
         // A move, a different button or an implicit Circle cannot be undone.

@@ -56,6 +56,7 @@ typedef struct OgmdTouchTarget {
     bool on_map;
     OgmdTouchMenu menu;
     bool retry_highlight;
+    int map_best; // W3086 diagnostic: cursor-detection score of the last map tap (0 elsewhere)
 
     // --- private: map cursor tracking ---
     int center_x;

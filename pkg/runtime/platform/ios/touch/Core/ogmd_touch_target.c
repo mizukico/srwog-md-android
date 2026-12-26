@@ -412,6 +412,7 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
         }
     }
     // A missing cursor must never turn a distant tap into a blind confirm.
+    t->map_best = best;
     if (best < 16) {
         t->radius = 0;
         return OGMD_HIT_BLOCK;
@@ -432,6 +433,7 @@ int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) 
     t->menu = OGMD_MENU_NONE;
     t->retry_highlight = false;
     t->radius = 0;
+    t->map_best = 0;
     if (x < 0 || y < 0 || x >= W || y >= H) return OGMD_HIT_BLOCK;
 
     // Modal yes/no: changing the highlighted answer is never a confirmation.

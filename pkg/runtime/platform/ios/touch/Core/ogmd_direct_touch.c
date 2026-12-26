@@ -229,30 +229,36 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
         interm_vt == OGMD_INTERM_VTABLE_SIG &&
         guest_read(guest, OGMD_ADDR_INTERM_SUBSTATE, &interm_sub, sizeof(interm_sub)) &&
         interm_sub == 0u) {
-        if (gx >= 0.030f && gx <= 0.270f) {
-            const float y0 = 191.0f / 1080.0f;
-            const float dy = 75.0f / 1080.0f;
-            const int row = (int)floorf((gy - y0) / dy);
-            if (row >= 0 && row <= 6) {
-                int32_t cur = -1;
-                if (guest_read(guest, OGMD_ADDR_INTERM_ROW, &cur, sizeof(cur)) && cur >= 0 &&
-                    cur <= 6) {
-                    if (cur == row) {
-                        touch_diag("INTERMISSION_CONFIRM row=%d dt=%.2fms", row,
-                                   (double)(host_now_us() - t0) * 0.001);
-                        return false; // already highlighted -> normal CIRCLE confirm
-                    }
-                    const int32_t pre = (row > 0) ? (row - 1) : 1;
-                    const uint32_t dir = (row > 0) ? OGMD_PAD_DOWN : OGMD_PAD_UP;
-                    if (guest_write(guest, OGMD_ADDR_INTERM_ROW, &pre, sizeof(pre))) {
-                        ogmd_ios_input_pulse_buttons(dir, 50);
-                        touch_diag("INTERMISSION_JUMP %d->%d dt=%.2fms", (int)cur, row,
-                                   (double)(host_now_us() - t0) * 0.001);
-                        return true;
-                    }
-                }
-            }
+        const double dt = (double)(host_now_us() - t0) * 0.001;
+        if (gx < 0.030f || gx > 0.270f) {
+            touch_diag("INTERMISSION_MISS gx=%.3f gy=%.3f (outside column) dt=%.2fms", gx, gy, dt);
+            return false;
         }
+        const float y0 = 191.0f / 1080.0f;
+        const float dy = 75.0f / 1080.0f;
+        const int row = (int)floorf((gy - y0) / dy);
+        if (row < 0 || row > 6) {
+            touch_diag("INTERMISSION_MISS gx=%.3f gy=%.3f row=%d (outside rows) dt=%.2fms", gx, gy, row,
+                       dt);
+            return false;
+        }
+        int32_t cur = -1;
+        if (!guest_read(guest, OGMD_ADDR_INTERM_ROW, &cur, sizeof(cur)) || cur < 0 || cur > 6) {
+            touch_diag("INTERMISSION_ROW_READ_FAIL row=%d cur=%d dt=%.2fms", row, (int)cur, dt);
+            return false;
+        }
+        if (cur == row) {
+            touch_diag("INTERMISSION_CONFIRM row=%d dt=%.2fms", row, dt);
+            return false; // already highlighted -> normal CIRCLE confirm
+        }
+        const int32_t pre = (row > 0) ? (row - 1) : 1;
+        const uint32_t dir = (row > 0) ? OGMD_PAD_DOWN : OGMD_PAD_UP;
+        if (guest_write(guest, OGMD_ADDR_INTERM_ROW, &pre, sizeof(pre))) {
+            ogmd_ios_input_pulse_buttons(dir, 50);
+            touch_diag("INTERMISSION_JUMP %d->%d dt=%.2fms", (int)cur, row, dt);
+            return true;
+        }
+        touch_diag("INTERMISSION_ROW_WRITE_FAIL row=%d cur=%d dt=%.2fms", row, (int)cur, dt);
         return false; // intermission open: never fall through to map teleport
     }
 
@@ -291,6 +297,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                         }
                     }
                 }
+                touch_diag("CMD7_MISS gx=%.3f gy=%.3f cur=%d", gx, gy, (int)cur7);
                 return false; // menu open: do not teleport the cursor behind the menu
             }
 
@@ -320,6 +327,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                         }
                     }
                 }
+                touch_diag("UNIT_CMD_MISS gx=%.3f gy=%.3f cur=%d", gx, gy, (int)cur_u);
                 return false; // unit menu open: do not teleport the cursor behind the menu
             }
         }
@@ -327,16 +335,24 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
 
     // Branch D: neutral tactical map -> 3D ground-plane ray intersect -> cursor.
     // Bottom dialogue-box safe zone: never intercept dialogue-advance taps.
-    if (gy >= 0.72f) return false;
+    if (gy >= 0.72f) {
+        touch_diag("MAP_SAFEZONE gy=%.3f >= 0.72 (dialogue advance)", gy);
+        return false;
+    }
 
     CursorPoint cursor;
     memset(&cursor, 0, sizeof(cursor));
     _Static_assert(OGMD_ADDR_MAP_CURSOR_Y == OGMD_ADDR_MAP_CURSOR_X + sizeof(float), "cursor Y");
     _Static_assert(OGMD_ADDR_MAP_CURSOR_Z == OGMD_ADDR_MAP_CURSOR_X + 2 * sizeof(float), "cursor Z");
-    if (!guest_read(guest, OGMD_ADDR_MAP_CURSOR_X, &cursor, sizeof(cursor))) return false;
-    const float cx = cursor.x, cy = cursor.y, cz = cursor.z;
-    if (!is_half_tile(cx) || !is_half_tile(cz) || !isfinite(cy) || fabsf(cy) > 128.0f)
+    if (!guest_read(guest, OGMD_ADDR_MAP_CURSOR_X, &cursor, sizeof(cursor))) {
+        touch_diag("MAP_CURSOR_READ_FAIL gx=%.3f gy=%.3f", gx, gy);
         return false;
+    }
+    const float cx = cursor.x, cy = cursor.y, cz = cursor.z;
+    if (!is_half_tile(cx) || !is_half_tile(cz) || !isfinite(cy) || fabsf(cy) > 128.0f) {
+        touch_diag("MAP_CURSOR_HALF x=%.4f y=%.4f z=%.4f (not a half-tile)", cx, cy, cz);
+        return false;
+    }
 
     // Cutscene-lock detector: an in-map cutscene that snapped the cursor back to
     // the exact tile we teleported from within 2.5 s must get CIRCLE instead.
@@ -350,9 +366,15 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     }
 
     float vp[16];
-    if (!guest_read(guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) return false;
+    if (!guest_read(guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
+        touch_diag("MAP_VP_READ_FAIL gx=%.3f gy=%.3f", gx, gy);
+        return false;
+    }
     for (int i = 0; i < 16; ++i)
-        if (!isfinite(vp[i])) return false;
+        if (!isfinite(vp[i])) {
+            touch_diag("MAP_VP_NONFINITE i=%d gx=%.3f gy=%.3f", i, gx, gy);
+            return false;
+        }
 
     const float ndc_x = gx * 2.0f - 1.0f;
     const float ndc_y = 1.0f - gy * 2.0f;
@@ -367,14 +389,19 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     const float b1 = ndc_y * (vp[7] * cy + vp[15]) - (vp[5] * cy + vp[13]);
 
     const float det = a00 * a11 - a01 * a10;
-    if (fabsf(det) < 1e-4f) return false;
+    if (fabsf(det) < 1e-4f) {
+        touch_diag("MAP_VP_DET det=%.7g gx=%.3f gy=%.3f", det, gx, gy);
+        return false;
+    }
 
     const float wx = (b0 * a11 - a01 * b1) / det;
     const float wz = (a00 * b1 - b0 * a10) / det;
     const float cw = vp[3] * wx + vp[7] * cy + vp[11] * wz + vp[15];
     if (!isfinite(wx) || !isfinite(wz) || cw <= 1.0f || fabsf(wx) > 256.0f ||
-        fabsf(wz) > 256.0f)
+        fabsf(wz) > 256.0f) {
+        touch_diag("MAP_PROJECT_INVALID wx=%.3f wz=%.3f cw=%.3f gx=%.3f gy=%.3f", wx, wz, cw, gx, gy);
         return false;
+    }
 
     const float tx = floorf(wx) + 0.5f;
     const float tz = floorf(wz) + 0.5f;
@@ -398,6 +425,8 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     }
     // Record changed before commit; discard the stale command rather than turn
     // it into an unrelated confirm on the current selection.
+    touch_diag("MAP_CAS_FAIL (%.1f,%.1f)->(%.1f,%.1f) dt=%.2fms", cx, cz, tx, tz,
+               (double)(host_now_us() - t0) * 0.001);
     return true;
 }
 
@@ -477,9 +506,12 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
 
 void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
     // The root process owns gameplay; worker pad polls must not mutate the cursor.
-    if (!context || context->process_ctx != context ||
-        !atomic_load_explicit(&g_has_tap, memory_order_acquire))
+    if (!context || context->process_ctx != context) {
+        if (atomic_load_explicit(&g_has_tap, memory_order_acquire))
+            touch_diag("consume reject=not_root");
         return;
+    }
+    if (!atomic_load_explicit(&g_has_tap, memory_order_acquire)) return;
 
     pthread_mutex_lock(&g_taps_mutex);
     if (g_tap_count == 0) {
@@ -492,51 +524,110 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
     atomic_store_explicit(&g_has_tap, g_tap_count != 0, memory_order_release);
     pthread_mutex_unlock(&g_taps_mutex);
 
-    if (atomic_load_explicit(&g_suppressed, memory_order_acquire) || host_background() ||
-        !host_surface_fresh() || !context->mem_base || now_us < tap.at_us ||
-        now_us - tap.at_us > OGMD_TAP_FRESH_US || host_scene_state() != 1)
+    const double age_ms = (double)(now_us - tap.at_us) * 0.001;
+    if (atomic_load_explicit(&g_suppressed, memory_order_acquire)) {
+        touch_diag("consume reject=suppressed gx=%.4f gy=%.4f age=%.2fms", tap.gx, tap.gy, age_ms);
         return;
+    }
+    if (host_background()) {
+        touch_diag("consume reject=background gx=%.4f gy=%.4f", tap.gx, tap.gy);
+        return;
+    }
+    if (!host_surface_fresh()) {
+        touch_diag("consume reject=surface_stale gx=%.4f gy=%.4f", tap.gx, tap.gy);
+        return;
+    }
+    if (!context->mem_base) {
+        touch_diag("consume reject=no_guest_memory gx=%.4f gy=%.4f", tap.gx, tap.gy);
+        return;
+    }
+    if (now_us < tap.at_us) {
+        touch_diag("consume reject=time_went_back age=%.2fms", age_ms);
+        return;
+    }
+    if (now_us - tap.at_us > OGMD_TAP_FRESH_US) {
+        touch_diag("consume reject=expired age=%.2fms gx=%.4f gy=%.4f", age_ms, tap.gx, tap.gy);
+        return;
+    }
+    if (host_scene_state() != 1) {
+        touch_diag("consume reject=scene=%d gx=%.4f gy=%.4f", host_scene_state(), tap.gx, tap.gy);
+        return;
+    }
     {
         OgmdPresentedViewport current;
         uint64_t revision = 0;
         memset(&current, 0, sizeof(current));
         (void)host_read_presented(&current, &revision);
-        if (tap.viewport_revision != revision) return;
+        if (tap.viewport_revision != revision) {
+            touch_diag("consume reject=revision tap=%llu now=%llu gx=%.4f gy=%.4f",
+                       (unsigned long long)tap.viewport_revision, (unsigned long long)revision, tap.gx, tap.gy);
+            return;
+        }
     }
 
-    if (pthread_mutex_lock(&context->vm_mutex) != 0) return;
+    if (pthread_mutex_lock(&context->vm_mutex) != 0) {
+        touch_diag("consume reject=vm_mutex gx=%.4f gy=%.4f", tap.gx, tap.gy);
+        return;
+    }
     const GuestAccess guest = {context};
-    if (!resolve_tap(&guest, tap.gx, tap.gy, now_us))
+    const bool handled = resolve_tap(&guest, tap.gx, tap.gy, now_us);
+    if (!handled)
         ogmd_ios_input_pulse_buttons(OGMD_PAD_CIRCLE, 110);
     pthread_mutex_unlock(&context->vm_mutex);
+    touch_diag("consume %s gx=%.4f gy=%.4f age=%.2fms", handled ? "handled" : "fallback CIRCLE(110ms)",
+               tap.gx, tap.gy, age_ms);
 }
 
 bool ogmd_direct_touch_on_tap(float norm_x, float norm_y, int win_w, int win_h) {
     // Preserve the original HUD safe zone before unprojecting the actual blit.
     if (!isfinite(norm_x) || !isfinite(norm_y) || norm_x < 0.025f || norm_x > 0.945f ||
-        norm_y < 0.065f || norm_y > 0.915f)
+        norm_y < 0.065f || norm_y > 0.915f) {
+        touch_diag("direct_on_tap reject=safe_zone norm=(%.3f,%.3f) win=%dx%d", norm_x, norm_y, win_w, win_h);
         return false;
-    if (host_scene_state() != 1) return false;
-    if (atomic_load_explicit(&g_suppressed, memory_order_acquire) || host_background() ||
-        !host_surface_fresh())
+    }
+    if (host_scene_state() != 1) {
+        touch_diag("direct_on_tap reject=scene=%d norm=(%.3f,%.3f)", host_scene_state(), norm_x, norm_y);
         return false;
+    }
+    if (atomic_load_explicit(&g_suppressed, memory_order_acquire)) {
+        touch_diag("direct_on_tap reject=suppressed norm=(%.3f,%.3f)", norm_x, norm_y);
+        return false;
+    }
+    if (host_background()) {
+        touch_diag("direct_on_tap reject=background norm=(%.3f,%.3f)", norm_x, norm_y);
+        return false;
+    }
+    if (!host_surface_fresh()) {
+        touch_diag("direct_on_tap reject=surface_stale norm=(%.3f,%.3f)", norm_x, norm_y);
+        return false;
+    }
     OgmdPresentedViewport presented;
     uint64_t revision = 0;
     memset(&presented, 0, sizeof(presented));
-    if (!host_read_presented(&presented, &revision)) return false;
+    if (!host_read_presented(&presented, &revision)) {
+        touch_diag("direct_on_tap reject=no_viewport norm=(%.3f,%.3f)", norm_x, norm_y);
+        return false;
+    }
 
     float gx = 0, gy = 0;
-    if (!ogmd_viewport_unproject(&presented, norm_x, norm_y, win_w, win_h, &gx, &gy)) return false;
+    if (!ogmd_viewport_unproject(&presented, norm_x, norm_y, win_w, win_h, &gx, &gy)) {
+        touch_diag("direct_on_tap reject=unproject norm=(%.3f,%.3f) win=%dx%d vp=(%d,%d,%d,%d %dx%d)",
+                   norm_x, norm_y, win_w, win_h, presented.left, presented.top, presented.right,
+                   presented.bottom, presented.width, presented.height);
+        return false;
+    }
 
     pthread_mutex_lock(&g_taps_mutex);
     if (atomic_load_explicit(&g_suppressed, memory_order_acquire) || host_background() ||
         !host_surface_fresh()) {
         pthread_mutex_unlock(&g_taps_mutex);
+        touch_diag("direct_on_tap reject=state_changed gx=%.4f gy=%.4f", gx, gy);
         return false;
     }
     if (g_tap_count == OGMD_TAP_QUEUE) {
         // Never turn a saturated direct tap into a confirm.
         pthread_mutex_unlock(&g_taps_mutex);
+        touch_diag("direct_on_tap queue_full -> dropped(consumed) gx=%.4f gy=%.4f", gx, gy);
         return true;
     }
     PendingTap tap;
@@ -547,5 +638,6 @@ bool ogmd_direct_touch_on_tap(float norm_x, float norm_y, int win_w, int win_h) 
     g_taps[(g_tap_first + g_tap_count++) % OGMD_TAP_QUEUE] = tap;
     atomic_store_explicit(&g_has_tap, true, memory_order_release);
     pthread_mutex_unlock(&g_taps_mutex);
+    touch_diag("direct_on_tap queued gx=%.4f gy=%.4f rev=%llu", gx, gy, (unsigned long long)revision);
     return true;
 }

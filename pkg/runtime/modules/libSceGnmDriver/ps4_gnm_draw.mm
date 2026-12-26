@@ -123,10 +123,14 @@ struct DrawRec;
 // =====================================================================================
 std::atomic<uint64_t> g_scene_total_draws{0};
 std::atomic<uint32_t> g_scene_depth_draws{0};
+std::atomic<uint32_t> g_scene_depth_bit_draws{0};
 std::atomic<uint32_t> g_scene_mrt_draws{0};
 std::atomic<uint32_t> g_scene_battle_ps_draws{0};
 OgmdSceneClassifier g_scene_classifier{};
 int g_scene_published = 0;
+enum { kScenePsRing = 1024 };
+uint32_t g_scene_ps_ring[kScenePsRing];
+uint32_t g_scene_ps_ring_pos = 0;
 
 // Android's three battle pixel-shader program hashes (vk_rasterizer_android.cpp:1101).
 inline bool SceneBattlePsHash(uint64_t pgm_hash) {
@@ -134,19 +138,38 @@ inline bool SceneBattlePsHash(uint64_t pgm_hash) {
     return ps32 == 0xe6ed2918u || ps32 == 0x76059976u || ps32 == 0xc4cd8a25u;
 }
 
-inline void SceneNoteDraw(uint64_t pgm_hash, bool depth_write, uint32_t color_attachments) {
-    g_scene_total_draws.fetch_add(1, std::memory_order_relaxed);
-    if (depth_write) g_scene_depth_draws.fetch_add(1, std::memory_order_relaxed);
-    if (color_attachments > 1) g_scene_mrt_draws.fetch_add(1, std::memory_order_relaxed);
-    if (SceneBattlePsHash(pgm_hash)) g_scene_battle_ps_draws.fetch_add(1, std::memory_order_relaxed);
+// Android's depth-write test is the raw DB_DEPTH_CONTROL bits plus "a depth
+// descriptor exists" (vk_rasterizer_android.cpp:1225-1228):
+//   regs.depth_control.depth_enable && depth_write_enable && bool(db_desc.first)
+// The render state (rs.ds.depth_write) is gated differently (it is cleared on
+// depth clears and needs a valid depth format), so the classifier must use
+// these register bits to count the same draws as Android.
+inline bool SceneDepthBits(uint32_t depth_control) {
+    return ((depth_control >> 1) & 1u) != 0 && ((depth_control >> 2) & 1u) != 0;
+}
+inline bool SceneDepthWrite(uint32_t depth_control, bool depth_bound) {
+    return SceneDepthBits(depth_control) && depth_bound;
 }
 
-template <typename PassKeyT>
-inline uint32_t SceneColorCount(const PassKeyT& key) {
+// Android's MRT count is std::bit_width(key.mrt_mask) (vk_rasterizer_android.cpp:3354),
+// i.e. the highest colour-target index the pixel shader exports + 1.
+inline uint32_t SceneMrtCount(uint32_t mrt_mask) {
     uint32_t n = 0;
-    for (int i = 0; i < 8; ++i)
-        if (key.color[i]) ++n;
+    while (mrt_mask) {
+        ++n;
+        mrt_mask >>= 1;
+    }
     return n;
+}
+
+inline void SceneNoteDraw(uint64_t pgm_hash, bool depth_write, bool depth_bits, uint32_t mrt_count) {
+    const uint32_t ps32 = static_cast<uint32_t>(pgm_hash & 0xffffffffull);
+    g_scene_total_draws.fetch_add(1, std::memory_order_relaxed);
+    if (depth_write) g_scene_depth_draws.fetch_add(1, std::memory_order_relaxed);
+    if (depth_bits) g_scene_depth_bit_draws.fetch_add(1, std::memory_order_relaxed);
+    if (mrt_count > 1) g_scene_mrt_draws.fetch_add(1, std::memory_order_relaxed);
+    if (SceneBattlePsHash(pgm_hash)) g_scene_battle_ps_draws.fetch_add(1, std::memory_order_relaxed);
+    g_scene_ps_ring[g_scene_ps_ring_pos++ & (kScenePsRing - 1)] = ps32;
 }
 
 // Encoder thread, once per flip: run the Android M6 thresholds and publish a
@@ -155,6 +178,7 @@ void SceneClassifyFlip() {
     OgmdSceneMetrics m{};
     m.total_draws = g_scene_total_draws.load(std::memory_order_relaxed);
     m.depth_draws = g_scene_depth_draws.exchange(0, std::memory_order_relaxed);
+    const uint32_t ddbits = g_scene_depth_bit_draws.exchange(0, std::memory_order_relaxed);
     m.mrt_draws = g_scene_mrt_draws.exchange(0, std::memory_order_relaxed);
     m.battle_ps_draws = g_scene_battle_ps_draws.exchange(0, std::memory_order_relaxed);
     m.vdec_active = ps4_h264_is_video_active() != 0;
@@ -176,6 +200,66 @@ void SceneClassifyFlip() {
 #if TARGET_OS_IPHONE
         ps4_ios_touch_host_set_scene_state(state);
 #endif
+    }
+
+    // ---- default-on scene meter diagnostics (W3086) -------------------------
+    // The first device log showed only the 0 -> 1 transition (draws=503 dd=0
+    // md=0 bps=0), so print what the classifier really sees: a 300-flip
+    // window summary and, for a battle-like frame (dd/md >= 20), the top pixel
+    // shader hashes of that flip (to compare with Android's three constants).
+    const uint32_t fd = g_scene_classifier.last_draws;
+    const uint32_t dd = m.depth_draws, md = m.mrt_draws, bps = m.battle_ps_draws;
+    const bool raw_enter = !m.vdec_active && fd >= OGMD_SCENE_DRAW_FLOOR &&
+                           dd >= OGMD_SCENE_ENTER_DEPTH && md >= OGMD_SCENE_ENTER_MRT &&
+                           (bps >= OGMD_SCENE_ENTER_BPS || dd >= OGMD_SCENE_ENTER_DEPTH_ALONE ||
+                            fd >= OGMD_SCENE_ENTER_DRAWS);
+    const bool raw_stay = !m.vdec_active && fd >= OGMD_SCENE_DRAW_FLOOR &&
+                          dd >= OGMD_SCENE_STAY_DEPTH && md >= OGMD_SCENE_STAY_MRT &&
+                          (bps >= OGMD_SCENE_STAY_BPS || dd >= OGMD_SCENE_STAY_DEPTH_ALONE ||
+                           fd >= OGMD_SCENE_STAY_DRAWS);
+    static uint32_t s_window = 0, s_draws_max = 0, s_dd_max = 0, s_ddbits_max = 0, s_md_max = 0, s_bps_max = 0;
+    static uint32_t s_enter_hits = 0, s_stay_hits = 0, s_vdec_hits = 0;
+    static uint32_t s_probe_cooldown = 0;
+    s_window++;
+    s_draws_max = std::max(s_draws_max, fd);
+    s_dd_max = std::max(s_dd_max, dd);
+    s_ddbits_max = std::max(s_ddbits_max, ddbits);
+    s_md_max = std::max(s_md_max, md);
+    s_bps_max = std::max(s_bps_max, bps);
+    if (raw_enter) s_enter_hits++;
+    if (raw_stay) s_stay_hits++;
+    if (m.vdec_active) s_vdec_hits++;
+    if (s_probe_cooldown) s_probe_cooldown--;
+    if (dd >= 20 && md >= 20 && s_probe_cooldown == 0) {
+        s_probe_cooldown = 300;
+        std::unordered_map<uint32_t, uint32_t> hist;
+        const uint32_t n = fd < kScenePsRing ? fd : (uint32_t)kScenePsRing;
+        for (uint32_t i = 0; i < n; ++i)
+            hist[g_scene_ps_ring[(g_scene_ps_ring_pos - 1 - i) & (kScenePsRing - 1)]]++;
+        std::vector<std::pair<uint32_t, uint32_t>> top(hist.begin(), hist.end());
+        std::sort(top.begin(), top.end(),
+                  [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
+                      return a.second > b.second;
+                  });
+        char hashes[192];
+        size_t used = 0;
+        hashes[0] = '\0';
+        for (size_t i = 0; i < top.size() && i < 6 && used + 24 < sizeof(hashes); ++i)
+            used += (size_t)snprintf(hashes + used, sizeof(hashes) - used, "%s%08x:%u", i ? "," : "",
+                                     top[i].first, top[i].second);
+        fprintf(stderr,
+                "[ios-touch] scene probe: draws=%u dd=%u ddbits=%u md=%u bps=%u vdec=%d state=%d topPS=%s\n",
+                fd, dd, ddbits, md, bps, m.vdec_active ? 1 : 0, state, hashes[0] ? hashes : "-");
+    }
+    if (s_window >= 300) {
+        fprintf(stderr,
+                "[ios-touch] scene window: flips=%u state=%d draws(max)=%u dd(max)=%u ddbits(max)=%u "
+                "md(max)=%u bps(max)=%u enterHits=%u stayHits=%u vdecHits=%u\n",
+                s_window, state, s_draws_max, s_dd_max, s_ddbits_max, s_md_max, s_bps_max, s_enter_hits,
+                s_stay_hits, s_vdec_hits);
+        s_window = 0;
+        s_draws_max = s_dd_max = s_ddbits_max = s_md_max = s_bps_max = 0;
+        s_enter_hits = s_stay_hits = s_vdec_hits = 0;
     }
 }
 
@@ -12328,8 +12412,8 @@ void FlushPendingTess() {
         }
         S.pending = true;
         S.n_draws++;
-        SceneNoteDraw(p.ps ? p.ps->info.pgm_hash : 0, p.rs.ds.depth_write && p.key.depth != nil,
-                      SceneColorCount(p.key));
+        SceneNoteDraw(p.ps ? p.ps->info.pgm_hash : 0, SceneDepthWrite(p.regs[0xA200], p.key.depth != nil),
+                      SceneDepthBits(p.regs[0xA200]), SceneMrtCount(p.ps ? p.ps->info.mrt_mask : 0));
         FlushBufferStores();
         if (cap::g_pass) cap::Encoded(p.indirect_addr);
         {
@@ -13498,7 +13582,8 @@ void EncodeGsDraw(DrawRec& r) {
     S.be->Draw(d);
     S.pending = true;
     S.n_draws++;
-    SceneNoteDraw(ps ? ps->info.pgm_hash : 0, rs.ds.depth_write && key.depth != nil, SceneColorCount(key));
+    SceneNoteDraw(ps ? ps->info.pgm_hash : 0, SceneDepthWrite(regs[0xA200], key.depth != nil),
+                  SceneDepthBits(regs[0xA200]), SceneMrtCount(ps ? ps->info.mrt_mask : 0));
     FlushBufferStores();
     if (cap::g_pass) cap::Encoded(args.indirect_addr);
     {
@@ -14603,7 +14688,8 @@ void DrawEncode(DrawRec& r) {
         }
         S.pending = true;
         S.n_draws++;
-        SceneNoteDraw(ps ? ps->info.pgm_hash : 0, rs.ds.depth_write && key.depth != nil, SceneColorCount(key));
+        SceneNoteDraw(ps ? ps->info.pgm_hash : 0, SceneDepthWrite(regs[0xA200], key.depth != nil),
+                      SceneDepthBits(regs[0xA200]), SceneMrtCount(ps ? ps->info.mrt_mask : 0));
         FlushBufferStores(); // the draw is encoded: its buffer stores happen
         if (cap::g_pass) cap::Encoded(args.indirect_addr);
         {
