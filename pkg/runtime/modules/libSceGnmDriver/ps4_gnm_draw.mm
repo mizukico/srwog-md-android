@@ -10054,8 +10054,10 @@ void TraceVertexStream(uint64_t addr) { s_traced_streams.insert(addr); }
 void DumpTargets(uint64_t present_idx) {
     static const char* env = getenv("PS4_GNM_DUMP_RT");
     // Read the directory on each call: the iOS user-triggered dump (ps4_ios_app.m) sets
-    // PS4_SCREENSHOT_DIR without a launch environment, long after the first present.
-    const char* dir = getenv("PS4_SCREENSHOT_DIR");
+    // OGMD_IOS_DUMP_DIR without a launch environment, long after the first present. It has its
+    // own variable so it cannot switch on the screenshot cadence if set before the first flip.
+    const char* dump_dir = getenv("OGMD_IOS_DUMP_DIR");
+    const char* dir = (dump_dir && *dump_dir) ? dump_dir : getenv("PS4_SCREENSHOT_DIR");
     if (const int req = g_ps4_gnm_dump_request) {
         g_ps4_gnm_dump_request = 0;
         if (req & 1) s_req_rt_present = present_idx + 1;

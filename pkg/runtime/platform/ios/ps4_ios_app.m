@@ -344,7 +344,7 @@ static void ps4_ios_dump_poll(void) {
     }
     NSString *done = [dir stringByAppendingPathComponent:@"DONE"];
     const int unlinked = unlink(flag.fileSystemRepresentation) == 0;
-    const int env_dir = setenv("PS4_SCREENSHOT_DIR", dir.fileSystemRepresentation, 1);
+    const int env_dir = setenv("OGMD_IOS_DUMP_DIR", dir.fileSystemRepresentation, 1);
     const int env_done = setenv("OGMD_IOS_DUMP_DONE_FILE", done.fileSystemRepresentation, 1);
     if (env_dir != 0 || env_done != 0) {
         fprintf(stderr, "[ios-diag] dump_arm_failed setenv errno=%d dir=%s done=%s\n", errno,
