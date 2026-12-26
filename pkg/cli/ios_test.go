@@ -56,6 +56,7 @@ func TestRuntimeSourceSelectionByTarget(t *testing.T) {
 	for _, rel := range []string{
 		"platform/ios/ps4_ios_touch_host.m",
 		"platform/ios/ps4_ios_save_dialog.c",
+		"platform/ios/ps4_ios_gamedata_unpack.c",
 		"platform/ios/touch/Core/ogmd_ios_input.c",
 		"platform/ios/touch/Core/ogmd_direct_touch.c",
 		"platform/ios/touch/Core/ogmd_save_slots.c",

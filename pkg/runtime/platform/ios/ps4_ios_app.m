@@ -25,6 +25,7 @@
 
 #include "ps4_ios_probe.h"
 #include "ps4_ios_touch_host.h"
+#include "ps4_ios_gamedata_unpack.h"
 #include "recomp_runtime.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -54,30 +55,13 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception);
 static int g_boot_argc;
 static char **g_boot_argv;
 static int g_boot_started;
+static int g_gamedata_gate_started;
 static int g_ios_app0_created_by_host;
 static uint64_t g_ios_probe_t0_ms;
 
 // The guest_image.bin shipped beside the executable (P1/P0 baseline, CUSA04712 01.01).
 #define PS4_IOS_GUEST_IMAGE_SIZE 21729280ULL
 #define PS4_IOS_GUEST_IMAGE_SHA256 "cb12486a8a2042d7cbfea7c76d07f6a7fc460d6f920a1c39895b4ebbb96c9156"
-
-// The archive names are the ones the P1 run mounted from GameData.zip/app0
-// (p1-macos-51846175363/evidence/run.log, [PS4ZSTD] mounted lines).
-static const char *const kIOSProbeKeyFiles[] = {
-    "sce_sys/param.sfo",
-    "archive/common.zpsarc",
-    "archive/lang.zpsarc",
-    "archive/sound.zpsarc",
-    "archive/general2d.zpsarc",
-    "archive/general3d.zpsarc",
-    "archive/logic.zpsarc",
-    "archive/battle.zpsarc",
-    "archive/sound#1.zpsarc",
-    "archive/general2d#1.zpsarc",
-    "archive/general3d#1.zpsarc",
-    "archive/archive#1.zpsarc",
-    "PATCH/Patch0101.zpsarc",
-};
 
 static uint64_t ps4_ios_monotonic_ms(void) {
     struct timespec ts;
@@ -183,6 +167,12 @@ static NSString *ps4_ios_documents_dir(void) {
                                                                    inDomains:NSUserDomainMask];
     if (urls.count > 0) return urls.firstObject.path;
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+}
+
+static NSString *ps4_ios_app0_dir(void) {
+    const char *env = getenv("PS4_APP_DIR");
+    if (env && env[0]) return [NSString stringWithUTF8String:env];
+    return [ps4_ios_documents_dir() stringByAppendingPathComponent:@"app0"];
 }
 
 static void ps4_ios_mkdir(NSString *path) {
@@ -762,9 +752,11 @@ static void ps4_ios_log_data_probe(void) {
         }
 
         unsigned long missing = 0;
-        const size_t n_key = sizeof(kIOSProbeKeyFiles) / sizeof(kIOSProbeKeyFiles[0]);
+        const size_t n_key = PS4_IOS_GAMEDATA_FILE_COUNT;
         for (size_t i = 0; i < n_key; i++) {
-            NSString *relative = [NSString stringWithUTF8String:kIOSProbeKeyFiles[i]];
+            const char *key = ps4_ios_gamedata_files[i].relative_path;
+            const uint64_t expected = ps4_ios_gamedata_files[i].size;
+            NSString *relative = [NSString stringWithUTF8String:key];
             NSString *full = [app0 stringByAppendingPathComponent:relative];
             BOOL key_is_dir = NO;
             BOOL found = [fm fileExistsAtPath:full isDirectory:&key_is_dir] && !key_is_dir;
@@ -780,12 +772,21 @@ static void ps4_ios_log_data_probe(void) {
             }
             if (found) {
                 NSDictionary<NSFileAttributeKey, id> *attr = [fm attributesOfItemAtPath:full error:NULL];
-                ps4_ios_probe_log("data key=%s exists=1 size=%llu resolved=%s caseInsensitive=%d",
-                                  kIOSProbeKeyFiles[i], [attr[NSFileSize] unsignedLongLongValue],
-                                  full.UTF8String, case_insensitive);
+                const unsigned long long actual = [attr[NSFileSize] unsignedLongLongValue];
+                if (actual != expected) {
+                    missing++;
+                    ps4_ios_probe_error("data key=%s size_mismatch path=%s got=%llu expected=%llu",
+                                        key, full.UTF8String, actual,
+                                        (unsigned long long)expected);
+                } else {
+                    ps4_ios_probe_log("data key=%s exists=1 size=%llu expected=%llu resolved=%s "
+                                      "caseInsensitive=%d",
+                                      key, actual, (unsigned long long)expected, full.UTF8String,
+                                      case_insensitive);
+                }
             } else {
                 missing++;
-                ps4_ios_probe_error("data key=%s missing path=%s", kIOSProbeKeyFiles[i], full.UTF8String);
+                ps4_ios_probe_error("data key=%s missing path=%s", key, full.UTF8String);
             }
         }
         ps4_ios_probe_log("data keys present=%lu missing=%lu expected=%lu",
@@ -920,6 +921,282 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
 @end
 
+// ---------------------------------------------------------------------------
+// First-launch GameData.zip gate: unpack on a background queue with a progress page
+// ---------------------------------------------------------------------------
+
+@interface PS4IOSUnpackViewController : UIViewController {
+    UILabel *_unpackTitle;
+    UILabel *_unpackDetail;
+    UIView *_unpackTrack;
+    UIView *_unpackFill;
+    double _unpackFraction;
+}
+- (void)updateBytesDone:(uint64_t)done total:(uint64_t)total;
+- (void)showError:(NSString *)message;
+@end
+
+@implementation PS4IOSUnpackViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+
+    _unpackTitle = [[UILabel alloc] init];
+    _unpackTitle.text = @"首次启动：正在解压游戏素材\n请勿退出或切后台";
+    _unpackTitle.textColor = [UIColor whiteColor];
+    _unpackTitle.font = [UIFont systemFontOfSize:24.0 weight:UIFontWeightSemibold];
+    _unpackTitle.textAlignment = NSTextAlignmentCenter;
+    _unpackTitle.numberOfLines = 0;
+    [self.view addSubview:_unpackTitle];
+
+    _unpackDetail = [[UILabel alloc] init];
+    _unpackDetail.text = @"正在准备…";
+    _unpackDetail.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+    _unpackDetail.font = [UIFont monospacedDigitSystemFontOfSize:18.0 weight:UIFontWeightRegular];
+    _unpackDetail.textAlignment = NSTextAlignmentCenter;
+    _unpackDetail.numberOfLines = 0;
+    [self.view addSubview:_unpackDetail];
+
+    _unpackTrack = [[UIView alloc] init];
+    _unpackTrack.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1.0];
+    [self.view addSubview:_unpackTrack];
+    _unpackFill = [[UIView alloc] init];
+    _unpackFill.backgroundColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    [_unpackTrack addSubview:_unpackFill];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    const CGRect b = self.view.bounds;
+    const CGFloat w = b.size.width;
+    const CGFloat h = b.size.height;
+    const CGFloat text_w = MAX((CGFloat)240.0, w - 96.0);
+    _unpackTitle.frame = CGRectMake((w - text_w) / 2.0, h * 0.5 - 150.0, text_w, 92.0);
+    _unpackDetail.frame = CGRectMake((w - text_w) / 2.0, h * 0.5 - 42.0, text_w, 136.0);
+    const CGFloat bar_w = MIN((CGFloat)520.0, w - 160.0);
+    _unpackTrack.frame = CGRectMake((w - bar_w) / 2.0, h * 0.5 + 108.0, bar_w, 6.0);
+    _unpackFill.frame = CGRectMake(0, 0, bar_w * (CGFloat)_unpackFraction, 6.0);
+}
+
+- (void)updateBytesDone:(uint64_t)done total:(uint64_t)total {
+    const double pct = total > 0 ? (100.0 * (double)done / (double)total) : 0.0;
+    _unpackDetail.text = [NSString stringWithFormat:@"已解压 %.1f MB / %.1f MB（%.0f%%）",
+                                                          (double)done / (1024.0 * 1024.0),
+                                                          (double)total / (1024.0 * 1024.0), pct];
+    _unpackFraction = total > 0 ? (double)done / (double)total : 0.0;
+    if (_unpackFraction < 0.0) _unpackFraction = 0.0;
+    if (_unpackFraction > 1.0) _unpackFraction = 1.0;
+    [self.view setNeedsLayout];
+}
+
+- (void)showError:(NSString *)message {
+    _unpackTitle.text = @"游戏素材准备失败";
+    _unpackDetail.font = [UIFont systemFontOfSize:15.0];
+    _unpackDetail.text = message;
+    _unpackTrack.hidden = YES;
+    _unpackFill.hidden = YES;
+}
+
+@end
+
+static PS4IOSUnpackViewController *g_unpack_controller;
+
+static void ps4_ios_begin_boot(UIWindow *window) {
+    if (g_boot_started) return;
+    g_boot_started = 1;
+    ps4_ios_log_screen_probe(window);
+    ps4_ios_probe_stage("bootGuest_start");
+    ps4_ios_probe_mem("bootGuest_start");
+    ps4_ios_boot_guest(g_boot_argc, g_boot_argv);
+    ps4_ios_probe_stage("bootGuest_return");
+}
+
+static void ps4_ios_gamedata_progress_cb(void *ctx, uint64_t done, uint64_t total,
+                                         int entries_done, int entry_count) {
+    (void)ctx;
+    const double pct = total > 0 ? (100.0 * (double)done / (double)total) : 0.0;
+    ps4_ios_probe_log("stage=gamedata_unpack_progress doneBytes=%llu totalBytes=%llu "
+                      "doneMB=%.1f totalMB=%.1f percent=%.1f entries=%d/%d",
+                      (unsigned long long)done, (unsigned long long)total,
+                      (double)done / (1024.0 * 1024.0), (double)total / (1024.0 * 1024.0), pct,
+                      entries_done, entry_count);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        PS4IOSUnpackViewController *vc = g_unpack_controller;
+        if (vc != nil) [vc updateBytesDone:done total:total];
+    });
+}
+
+static void ps4_ios_show_gamedata_error_page(UIView *host_view, NSString *message) {
+    if (g_unpack_controller == nil) {
+        PS4IOSUnpackViewController *vc = [[PS4IOSUnpackViewController alloc] init];
+        g_unpack_controller = vc;
+        vc.view.frame = host_view.bounds;
+        vc.view.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [host_view addSubview:vc.view];
+    }
+    [g_unpack_controller showError:message];
+}
+
+static NSString *ps4_ios_check_zip_candidate(NSString *path, NSMutableSet<NSString *> *seen) {
+    if (path.length == 0 || [seen containsObject:path]) return nil;
+    [seen addObject:path];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL is_dir = NO;
+    if (![fm fileExistsAtPath:path isDirectory:&is_dir] || is_dir) return nil;
+    char detail[512] = "";
+    if (ps4_ios_gamedata_zip_validate(path.fileSystemRepresentation, ps4_ios_gamedata_files,
+                                      PS4_IOS_GAMEDATA_FILE_COUNT, detail, sizeof detail)) {
+        return path;
+    }
+    ps4_ios_probe_log("stage=gamedata_zip_rejected path=%s reason=%s", path.UTF8String, detail);
+    return nil;
+}
+
+static NSString *ps4_ios_find_gamedata_zip(NSString *docs, NSString *app0) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableArray<NSString *> *dirs = [NSMutableArray arrayWithObjects:docs, app0, nil];
+    NSString *inbox = [docs stringByAppendingPathComponent:@"Inbox"];
+    BOOL inbox_is_dir = NO;
+    if ([fm fileExistsAtPath:inbox isDirectory:&inbox_is_dir] && inbox_is_dir) [dirs addObject:inbox];
+
+    NSArray<NSString *> *exact_names = @[@"GameData.zip", @"gamedata.zip"];
+    for (NSString *dir in @[docs, app0]) {
+        for (NSString *name in exact_names) {
+            NSString *hit =
+                ps4_ios_check_zip_candidate([dir stringByAppendingPathComponent:name], seen);
+            if (hit) return hit;
+        }
+    }
+    for (NSString *dir in dirs) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:NULL];
+        for (NSString *entry in entries) {
+            if ([[entry pathExtension] caseInsensitiveCompare:@"zip"] != NSOrderedSame) continue;
+            NSString *hit =
+                ps4_ios_check_zip_candidate([dir stringByAppendingPathComponent:entry], seen);
+            if (hit) return hit;
+        }
+    }
+    // A zip renamed without .zip: > 4 GiB, PK\x03\x04 magic, central directory with app0/.
+    for (NSString *dir in dirs) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:NULL];
+        for (NSString *entry in entries) {
+            NSString *full = [dir stringByAppendingPathComponent:entry];
+            NSDictionary<NSFileAttributeKey, id> *attr = [fm attributesOfItemAtPath:full error:NULL];
+            if (!attr) continue;
+            if ([attr[NSFileType] isEqual:NSFileTypeDirectory]) continue;
+            if ([attr[NSFileSize] unsignedLongLongValue] <= (4ULL << 30)) continue;
+            FILE *fp = fopen(full.fileSystemRepresentation, "rb");
+            if (!fp) continue;
+            unsigned char magic[4] = {0, 0, 0, 0};
+            const size_t got = fread(magic, 1, 4, fp);
+            fclose(fp);
+            if (got != 4 || memcmp(magic, "PK\x03\x04", 4) != 0) continue;
+            NSString *hit = ps4_ios_check_zip_candidate(full, seen);
+            if (hit) return hit;
+        }
+    }
+    return nil;
+}
+
+static void ps4_ios_gamedata_gate(UIWindow *window, UIView *host_view) {
+    NSString *docs = ps4_ios_documents_dir();
+    NSString *app0 = ps4_ios_app0_dir();
+    int present = 0;
+    int missing = 0;
+    ps4_ios_gamedata_check(app0.fileSystemRepresentation, &present, &missing);
+    ps4_ios_probe_log("stage=gamedata_check path=%s present=%d missing=%d expected=%d",
+                      app0.UTF8String, present, missing, PS4_IOS_GAMEDATA_FILE_COUNT);
+    if (missing == 0) {
+        ps4_ios_begin_boot(window);
+        return;
+    }
+
+    NSString *zip = ps4_ios_find_gamedata_zip(docs, app0);
+    NSString *log_path = [[[docs stringByAppendingPathComponent:@"PS4Recomp"]
+        stringByAppendingPathComponent:@"logs"] stringByAppendingPathComponent:@"runtime.log"];
+    if (zip == nil) {
+        ps4_ios_probe_error("stage=gamedata_unpack_failed reason=no_valid_zip missing=%d "
+                            "hint=put GameData.zip in Documents/ or Documents/app0/", missing);
+        NSString *message = [NSString stringWithFormat:
+            @"缺少游戏素材（缺失 %d / %d 个文件）。\n请把 GameData.zip 放到 Documents 或 Documents/app0 后重新打开。\n\n日志：%@",
+            missing, PS4_IOS_GAMEDATA_FILE_COUNT, log_path];
+        ps4_ios_show_gamedata_error_page(host_view, message);
+        return;
+    }
+
+    NSDictionary<NSFileAttributeKey, id> *attrs =
+        [[NSFileManager defaultManager] attributesOfItemAtPath:zip error:NULL];
+    const unsigned long long zip_bytes = [attrs[NSFileSize] unsignedLongLongValue];
+    ps4_ios_probe_log("stage=gamedata_unpack_begin zip=%s bytes=%llu entries=%d",
+                      zip.UTF8String, zip_bytes, PS4_IOS_GAMEDATA_FILE_COUNT);
+
+    PS4IOSUnpackViewController *vc = [[PS4IOSUnpackViewController alloc] init];
+    g_unpack_controller = vc;
+    vc.view.frame = host_view.bounds;
+    vc.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [host_view addSubview:vc.view];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char detail[512] = "";
+        const uint64_t t0 = ps4_ios_monotonic_ms();
+        const int unpacked = ps4_ios_gamedata_unpack_zip(
+            zip.fileSystemRepresentation, app0.fileSystemRepresentation, ps4_ios_gamedata_files,
+            PS4_IOS_GAMEDATA_FILE_COUNT, ps4_ios_gamedata_progress_cb, NULL, detail, sizeof detail);
+        int present_after = 0;
+        int missing_after = 0;
+        if (unpacked) {
+            ps4_ios_gamedata_check(app0.fileSystemRepresentation, &present_after, &missing_after);
+            ps4_ios_probe_log("stage=gamedata_verify data keys present=%d missing=%d expected=%d",
+                              present_after, missing_after, PS4_IOS_GAMEDATA_FILE_COUNT);
+        }
+        if (unpacked && missing_after == 0) {
+            int zip_deleted = 0;
+            int del_errno = 0;
+            if (unlink(zip.fileSystemRepresentation) == 0) {
+                zip_deleted = 1;
+            } else {
+                del_errno = errno;
+            }
+            ps4_ios_probe_log("stage=gamedata_unpack_done elapsed=%.2f elapsedUnit=s zip_deleted=%d",
+                              (double)(ps4_ios_monotonic_ms() - t0) / 1000.0, zip_deleted);
+            if (zip_deleted) {
+                ps4_ios_probe_log("stage=gamedata_zip_deleted zip=%s zip_deleted=1", zip.UTF8String);
+            } else {
+                ps4_ios_probe_log("stage=gamedata_zip_delete_failed level=warning zip=%s errno=%d (%s) "
+                                  "zip_deleted=0",
+                                  zip.UTF8String, del_errno, strerror(del_errno));
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PS4IOSUnpackViewController *u = g_unpack_controller;
+                if (u != nil) {
+                    [u.view removeFromSuperview];
+                    g_unpack_controller = nil;
+                }
+                ps4_ios_begin_boot(window);
+            });
+        } else {
+            if (unpacked)
+                ps4_ios_probe_error("stage=gamedata_unpack_failed reason=verify_after_unpack "
+                                    "missing=%d", missing_after);
+            else
+                ps4_ios_probe_error("stage=gamedata_unpack_failed zip=%s error=%s", zip.UTF8String,
+                                    detail);
+            NSString *detail_string = [NSString stringWithUTF8String:detail];
+            if (!detail_string) detail_string = @"(unknown)";
+            NSString *message = [NSString stringWithFormat:
+                @"自动解压失败：%@\n原压缩包已保留，不会被删除。\n\n日志：%@",
+                unpacked ? @"解压后数据校验未通过" : detail_string, log_path];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PS4IOSUnpackViewController *u = g_unpack_controller;
+                if (u != nil) [u showError:message];
+            });
+        }
+    });
+}
+
 @interface PS4IOSAppDelegate : UIResponder <UIApplicationDelegate>
 - (void)ps4iOSMemoryWarning:(NSNotification *)note;
 @end
@@ -1005,13 +1282,12 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
 
     // Boot once, after the window and its root view exist. The scene delegate methods below run
     // on the main thread; the guest itself runs on its own 64 MiB stack thread (generated main.c).
-    if (!g_boot_started) {
-        g_boot_started = 1;
-        ps4_ios_log_screen_probe(self.window);
-        ps4_ios_probe_stage("bootGuest_start");
-        ps4_ios_probe_mem("bootGuest_start");
-        ps4_ios_boot_guest(g_boot_argc, g_boot_argv);
-        ps4_ios_probe_stage("bootGuest_return");
+    // The gate checks the 17 app0 files first; if they are missing and a valid GameData.zip is
+    // present it unpacks on a background queue and shows the progress page, then calls
+    // ps4_ios_begin_boot(). Complete data goes straight to the same boot path.
+    if (!g_boot_started && !g_gamedata_gate_started) {
+        g_gamedata_gate_started = 1;
+        ps4_ios_gamedata_gate(self.window, root.view);
     }
 }
 
