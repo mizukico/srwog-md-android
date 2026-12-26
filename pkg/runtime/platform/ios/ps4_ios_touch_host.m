@@ -154,6 +154,13 @@ static _Atomic int g_touch_surface_fresh = 0;
     exit(0);
 }
 
+- (void)touchOverlayDidRequestBackground:(OGMDTouchOverlayView *)overlay {
+    (void)overlay;
+    // iOS gives no public "background this app now" call; leave it to the user.
+    ps4_ios_probe_stage("touch_background_requested");
+    fprintf(stderr, "[ios-touch] background request (host does not suspend the app)\n");
+}
+
 @end
 
 static void ps4_ios_touch_on_main(dispatch_block_t block) {

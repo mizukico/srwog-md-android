@@ -37,6 +37,8 @@ NS_ASSUME_NONNULL_BEGIN
 // "退出遊戲" confirmed on the wheel hub long press. Host decides how to quit
 // (iOS forbids an app from exiting itself in normal App Store apps).
 - (void)touchOverlayDidRequestExit:(OGMDTouchOverlayView *)overlay;
+// Android's double-back backgrounds the task. Optional; default is no-op.
+- (void)touchOverlayDidRequestBackground:(OGMDTouchOverlayView *)overlay;
 @end
 
 @interface OGMDTouchOverlayView : UIView

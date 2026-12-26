@@ -22,11 +22,8 @@ Layout:
   (single full-screen touch target: gesture routing, implicit left stick,
   double-tap confirm, two-finger cancel/pinch/swipe, long-press fast-forward,
   9-wing command wheel, optional virtual pad, speed badges, save/load panel,
-  haptics), `OGMDGamepadBridge` (GCController poller feeding the same ScePad
-  snapshot) and `OGMDTouchStyle` (CG plate material).  Cancel/back is the
-  two-finger tap -> CROSS plus the wheel's and save picker's own back handling;
-  the iOS-only left-edge swipe (28 pt edge candidate -> CROSS + "◄ 返回" tab +
-  double-back background request) was removed in W3083.
+  haptics, left-edge back), `OGMDGamepadBridge` (GCController poller feeding the
+  same ScePad snapshot) and `OGMDTouchStyle` (CG plate material).
 - `Assets/` — two optional decoration sprites copied from the Android port
   (`mecha_edge_anchor.png` 9,520 B, `mecha_radar_arc.png` 25,329 B).  The overlay
   draws geometric fallbacks if they are absent; `packageIOSApp` copies them to
@@ -39,8 +36,8 @@ Married to the iOS host:
 - `platform/ios/ps4_ios_touch_host.m/.h` owns the overlay instance, the
   scene hand-over (the GNM/Metal classifier state is pushed here), surface
   freshness, the speed multiplier handler (ps4_vblank_set_speed), the on-demand
-  frame sampler and display-scale handler, and the exit delegate callback.
-  The old guest-memory hint poller only runs until the first flip
+  frame sampler and display-scale handler, and the exit/background delegate
+  callbacks.  The old guest-memory hint poller only runs until the first flip
   announces the real classifier (or an external `set_scene_state` call).
 - `modules/libSceVideoOut/ps4_metal_screen.m` inserts its Metal view below the
   overlay, publishes/invalidates `OgmdPresentedViewport` for the frame actually
