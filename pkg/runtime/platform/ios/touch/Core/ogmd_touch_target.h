@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// iOS port of android/app/src/main/java/dev/wie/ps4recomp/TouchTarget.java.
+//
+// Hit-tests the rendered game frame (never the overlay) with a 384x216 sample
+// of the game surface.  Every menu layout is recognized from fixed sample
+// rectangles and luminance/colour thresholds.  The arithmetic is the Java
+// original: int truncation for pixel rectangles, Math.round(float) =
+// floor(x + 0.5f), 32-bit ARGB with the alpha byte ignored.
+#ifndef OGMD_TOUCH_TARGET_H
+#define OGMD_TOUCH_TARGET_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    OGMD_TOUCH_SAMPLE_W = 384,
+    OGMD_TOUCH_SAMPLE_H = 216
+};
+
+// Tap result (TouchTarget.java constants).
+enum {
+    OGMD_HIT_PASS = 0,
+    OGMD_HIT_BLOCK = 1,
+    OGMD_HIT_CONFIRM = 2,
+    OGMD_HIT_MOVE = 3,
+    OGMD_HIT_BACK = 4,
+    OGMD_HIT_DETAILS = 5
+};
+
+typedef enum OgmdTouchMenu {
+    OGMD_MENU_NONE = 0,
+    OGMD_MENU_ACTION,
+    OGMD_MENU_FORECAST,
+    OGMD_MENU_WEAPON,
+    OGMD_MENU_STATUS_WEAPON,
+    OGMD_MENU_UNIT,
+    OGMD_MENU_COMMAND,
+    OGMD_MENU_MAP,
+    OGMD_MENU_SCENARIO,
+    OGMD_MENU_DIFFICULTY,
+    OGMD_MENU_TITLE,
+    OGMD_MENU_INTERMISSION,
+    OGMD_MENU_QUESTION
+} OgmdTouchMenu;
+
+// Caller allocates.  ~420 KB: two 384x216 images plus cursor bookkeeping.
+typedef struct OgmdTouchTarget {
+    uint32_t pixels[OGMD_TOUCH_SAMPLE_W * OGMD_TOUCH_SAMPLE_H]; // 0x00RRGGBB
+    int dx;
+    int dy;
+    bool on_map;
+    OgmdTouchMenu menu;
+    bool retry_highlight;
+
+    // --- private: map cursor tracking ---
+    int center_x;
+    int center_y;
+    int radius;
+    int goal_x;
+    int goal_y;
+    int patch[15 * 15];
+    int8_t marks[OGMD_TOUCH_SAMPLE_W * OGMD_TOUCH_SAMPLE_H];
+} OgmdTouchTarget;
+
+void ogmd_touch_target_init(OgmdTouchTarget *target);
+
+// Bitmap.getPixels() order: 0xAARRGGBB with alpha ignored.
+void ogmd_touch_target_set_argb(OgmdTouchTarget *target, const uint32_t *argb);
+// RGBA8 bytes, row-major, top-left first (e.g. a Metal readback / CGImage).
+void ogmd_touch_target_set_rgba(OgmdTouchTarget *target, const uint8_t *rgba);
+
+// Classify a tap at sample pixel (x, y).  expand_cursor is true only for the
+// initial touch; a re-check of a queued map move must pass false.
+int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cursor);
+
+bool ogmd_touch_target_dialogue_frame(const OgmdTouchTarget *target);
+bool ogmd_touch_target_radar(const OgmdTouchTarget *target);
+bool ogmd_touch_target_under_handle(const OgmdTouchTarget *target);
+
+// Remember the destination cell's green-channel surroundings before sending
+// d-pad steps, then verify the cursor actually reached it (map may scroll).
+void ogmd_touch_target_remember_cell(OgmdTouchTarget *target);
+bool ogmd_touch_target_reached_cell(const OgmdTouchTarget *target);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // OGMD_TOUCH_TARGET_H

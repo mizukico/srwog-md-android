@@ -21,6 +21,7 @@
 #import <AVFoundation/AVFoundation.h>
 
 #include "ps4_ios_probe.h"
+#include "ps4_ios_touch_host.h"
 #include "recomp_runtime.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -623,6 +624,10 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
     self.window.rootViewController = root;
     [self.window makeKeyAndVisible];
     [self.window layoutIfNeeded];
+    // The touch overlay sits above the Metal view on the same root view.  It is
+    // attached before the guest boots so the first presented frame already has
+    // a listener for surface freshness and the provisional scene hint.
+    ps4_ios_touch_host_attach(root.view);
 
     // Boot once, after the window and its root view exist. The scene delegate methods below run
     // on the main thread; the guest itself runs on its own 64 MiB stack thread (generated main.c).
@@ -654,6 +659,7 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
     (void)scene;
     ps4_ios_probe_stage("sceneDidEnterBackground");
     fprintf(stderr, "[ps4-ios] scene did enter background\n");
+    ps4_ios_touch_host_surface_lost();
 }
 
 - (void)sceneWillEnterForeground:(UIScene *)scene {

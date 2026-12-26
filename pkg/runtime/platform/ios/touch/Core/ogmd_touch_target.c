@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// iOS port of TouchTarget.java.  See ogmd_touch_target.h.
+#include "ogmd_touch_target.h"
+
+#include <math.h>
+#include <string.h>
+
+#define W OGMD_TOUCH_SAMPLE_W
+#define H OGMD_TOUCH_SAMPLE_H
+
+enum { SIDE_PAD = 6, END_PAD = 2 };
+#define CONFIRM_SCALE 1.15f
+#define STEP_X 16.5f
+#define STEP_Y 9.2f
+#define DEPTH 500.0f
+
+// Java Math.round(float): floor(x + 0.5f).
+static int jround(float v) { return (int)floorf(v + 0.5f); }
+
+static int imin(int a, int b) { return a < b ? a : b; }
+static int imax(int a, int b) { return a > b ? a : b; }
+static int iabs(int v) { return v < 0 ? -v : v; }
+static int isign(int v) { return (v > 0) - (v < 0); }
+
+void ogmd_touch_target_init(OgmdTouchTarget *t) {
+    memset(t, 0, sizeof(*t));
+    t->menu = OGMD_MENU_NONE;
+}
+
+void ogmd_touch_target_set_argb(OgmdTouchTarget *t, const uint32_t *argb) {
+    for (int i = 0; i < W * H; ++i) t->pixels[i] = argb ? (argb[i] & 0x00ffffffu) : 0u;
+}
+
+void ogmd_touch_target_set_rgba(OgmdTouchTarget *t, const uint8_t *rgba) {
+    if (!rgba) {
+        memset(t->pixels, 0, sizeof(t->pixels));
+        return;
+    }
+    for (int i = 0; i < W * H; ++i) {
+        const uint8_t r = rgba[i * 4 + 0], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+        t->pixels[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
+}
+
+static int red(uint32_t p) { return (int)((p >> 16) & 255u); }
+static int green_of(uint32_t p) { return (int)((p >> 8) & 255u); }
+static int blue_of(uint32_t p) { return (int)(p & 255u); }
+
+// Mean blue channel of a sample rectangle (Java int division truncates).
+static int blue(const OgmdTouchTarget *t, int left, int top, int w, int h) {
+    int sum = 0;
+    for (int y = top; y < top + h; ++y)
+        for (int i = y * W + left; i < y * W + left + w; ++i) sum += (int)(t->pixels[i] & 255u);
+    return sum / (w * h);
+}
+
+static int cyan_rect(const OgmdTouchTarget *t, int left, int top, int w, int h) {
+    int count = 0;
+    for (int y = top; y < top + h; ++y) {
+        for (int i = y * W + left; i < y * W + left + w; ++i) {
+            const uint32_t c = t->pixels[i];
+            const int r = red(c), g = green_of(c), b = blue_of(c);
+            if (b > 120 && g > 88 && b > r + 26) count++;
+        }
+    }
+    return count;
+}
+
+static int gold_rect(const OgmdTouchTarget *t, int left, int top, int w, int h) {
+    int count = 0;
+    for (int y = top; y < top + h; ++y) {
+        for (int x = left; x < left + w; ++x) {
+            const uint32_t p = t->pixels[y * W + x];
+            const int r = red(p);
+            if (r > 115 && green_of(p) > 72 && r - blue_of(p) > 65) count++;
+        }
+    }
+    return count;
+}
+
+// --- pseudo-methods of TouchTarget ---------------------------------------
+
+static int unclear(OgmdTouchTarget *t) {
+    t->retry_highlight = true;
+    return OGMD_HIT_BLOCK;
+}
+
+static bool title_logo(const OgmdTouchTarget *t) {
+    int warm = 0;
+    for (int y = 35; y < 86; ++y)
+        for (int x = 92; x < 219; ++x) {
+            const uint32_t p = t->pixels[y * W + x];
+            if (red(p) > 207 && green_of(p) > 90 && blue_of(p) < 110) warm++;
+        }
+    return warm > 800;
+}
+
+static bool rule(const OgmdTouchTarget *t, int x, int y, int width) {
+    for (int i = -1; i <= 1; ++i)
+        if (cyan_rect(t, x, y + i, width, 1) >= (int)((float)width * .76f)) return true;
+    return false;
+}
+
+static int select_target(OgmdTouchTarget *t, int current, int target, bool horizontal) {
+    if (target == current) return OGMD_HIT_CONFIRM;
+    if (horizontal) t->dx = target - current;
+    else t->dy = target - current;
+    return OGMD_HIT_MOVE;
+}
+
+static int row_at(int y, int top, int pitch, int count) {
+    const int bottom = top + pitch * count;
+    if (y < top - END_PAD || y >= bottom + END_PAD) return -1;
+    return (imax(top, imin(y, bottom - 1)) - top) / pitch;
+}
+
+// Brightness of the selected row varies with the original game's pulse animation.
+static int rows(OgmdTouchTarget *t, int x, int y, int left, int right, int first, int pitch,
+                int count) {
+    const int top = first - pitch / 2;
+    const int row = row_at(y, top, pitch, count);
+    if (x < left - SIDE_PAD || x > right + SIDE_PAD || row < 0) return OGMD_HIT_BLOCK;
+    int best = -1, second = -1, active = -1;
+    for (int i = 0; i < count; ++i) {
+        const int value = blue(t, left + 10, first + pitch * i - 4, right - left - 20, 9);
+        if (value > best) {
+            second = best;
+            best = value;
+            active = i;
+        } else if (value > second) {
+            second = value;
+        }
+    }
+    if (best < 85 || best - second < 10) return unclear(t);
+    const int action = select_target(t, active, row, false);
+    // The seven-item map command list wraps in both directions.
+    if (t->menu == OGMD_MENU_COMMAND && iabs(t->dy) > 3) t->dy -= isign(t->dy) * count;
+    return action;
+}
+
+static bool weapon_table(const OgmdTouchTarget *t) {
+    return gold_rect(t, 43, 51, 40, 10) > 16 && gold_rect(t, 126, 51, 220, 10) > 70 &&
+           gold_rect(t, 32, 138, 50, 49) > 55 && cyan_rect(t, 28, 129, 320, 6) > 145;
+}
+
+static bool weapon_name(const OgmdTouchTarget *t, int center) {
+    int letters = 0;
+    for (int y = center - 3; y <= center + 3; ++y) {
+        for (int x = 48; x < 120; ++x) {
+            const uint32_t p = t->pixels[y * W + x];
+            const int r = red(p);
+            // Disabled entries still have dim grey text and can be inspected.
+            if (r > 48 && iabs(blue_of(p) - r) < 34 && ++letters >= 10) return true;
+        }
+    }
+    return false;
+}
+
+static int border_value(const OgmdTouchTarget *t, int left, int y, int width) {
+    int peak = 0;
+    for (int offset = -1; offset <= 1; ++offset) {
+        const int v = blue(t, left, y + offset, width, 1);
+        if (v > peak) peak = v;
+    }
+    return peak;
+}
+
+static int weapon_rows(OgmdTouchTarget *t, int y) {
+    const int first = 65, count = 6, left = 32, width = 320;
+    const int row = row_at(y, first - 5, 11, count);
+    if (row < 0 || !weapon_name(t, first + row * 11)) return OGMD_HIT_BLOCK;
+    int active = -1, best = 0, second = 0;
+    for (int i = 0; i < count; ++i) {
+        const int center = first + i * 11;
+        if (!weapon_name(t, center)) continue;
+        // Both edges: the adjacent row cannot borrow the selected border.
+        const int value = imin(border_value(t, left, center - 5, width),
+                               border_value(t, left, center + 5, width));
+        if (value > best) {
+            second = best;
+            best = value;
+            active = i;
+        } else if (value > second) {
+            second = value;
+        }
+    }
+    if (best < 81 || best - second < 13) return unclear(t);
+    return select_target(t, active, row, false);
+}
+
+// SELECT-ACTION centres its options in the same panel for both layouts.  Even
+// indices are the four-row counterattack; odd indices the three-row support menu.
+static const int ACTION_CENTERS[7] = {67, 72, 78, 84, 89, 96, 100};
+
+static int action_label(const OgmdTouchTarget *t, int center) {
+    int count = 0;
+    for (int y = center - 2; y <= center + 2; ++y) {
+        for (int x = 62; x <= 120; ++x) {
+            const uint32_t p = t->pixels[y * W + x];
+            const int r = red(p), g = green_of(p), b = blue_of(p);
+            // Exclude blue horizontal rules and the white inactive labels.
+            if (g > 75 && g - r > 50 && b - r > 50 && g + 28 > b) count++;
+        }
+    }
+    return count;
+}
+
+static int action_popup(OgmdTouchTarget *t, int x, int y) {
+    if (x < 41 - SIDE_PAD || x > 135 + SIDE_PAD || y < 62 - END_PAD || y >= 106 + END_PAD)
+        return OGMD_HIT_BLOCK;
+    int active = -1, best = 0, second = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        best = second = 0;
+        for (int i = 0; i < 7; ++i) {
+            const int center = ACTION_CENTERS[i];
+            const int score = pass == 0
+                                  ? action_label(t, center)
+                                  : imin(border_value(t, 44, center - 5, 88),
+                                         border_value(t, 44, center + 5, 88));
+            if (score > best) {
+                second = best;
+                best = score;
+                active = i;
+            } else if (score > second) {
+                second = score;
+            }
+        }
+        if (pass == 0 && best < 12) continue;
+        if (pass == 0 ? second * 2 >= best : best < 81 || best - second < 13) return unclear(t);
+        break;
+    }
+    const bool support = (active & 1) != 0;
+    const int top = support ? 66 : 62, pitch = support ? 12 : 11;
+    const int row = row_at(y, top, pitch, support ? 3 : 4);
+    return row < 0 ? OGMD_HIT_BLOCK : select_target(t, active / 2, row, false);
+}
+
+// Button legends span both the icon and its text.  The status page has no
+// active Circle legend; never forward a blank legend.
+static int footer(OgmdTouchTarget *t, int x, int y, bool confirm, bool triangle) {
+    (void)t;
+    if (y < 193 || y > 204 || x < 26) return OGMD_HIT_BLOCK;
+    if (x < 54) return confirm ? OGMD_HIT_CONFIRM : OGMD_HIT_BLOCK;
+    if (x < 84) return OGMD_HIT_BACK;
+    if (x < 113 && triangle) return OGMD_HIT_DETAILS;
+    return OGMD_HIT_BLOCK;
+}
+
+// Four commands below the battle forecast wrap; the outer path between Action
+// and Animation keeps a disabled Support from eating a step.
+static int forecast(OgmdTouchTarget *t, int x, int y) {
+    if (x < 95 - SIDE_PAD || x >= 351 + SIDE_PAD || y < 175 - END_PAD || y >= 193)
+        return OGMD_HIT_BLOCK;
+    int active = -1, best = 0, next = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int glow = cyan_rect(t, 96 + i * 64, 176, 60, 15);
+        if (glow > best) {
+            next = best;
+            best = glow;
+            active = i;
+        } else if (glow > next) {
+            next = glow;
+        }
+    }
+    if (best < 245 || best - next < 42) return unclear(t);
+    const int row = (imax(95, imin(x, 350)) - 95) / 64;
+    const int action = select_target(t, active, row, true);
+    if (iabs(t->dx) == 3) t->dx = -isign(t->dx);
+    if (iabs(t->dx) == 2 && (active == 0 || row == 0)) t->dx = -t->dx;
+    return action;
+}
+
+static bool unit_row(const OgmdTouchTarget *t, int y) {
+    return cyan_rect(t, 296, y - 4, 10, 9) > 9 && cyan_rect(t, 345, y - 4, 10, 9) > 9;
+}
+
+bool ogmd_touch_target_dialogue_frame(const OgmdTouchTarget *t) {
+    return cyan_rect(t, 100, 151, 172, 13) > 95 && blue(t, 110, 173, 146, 17) < 110 &&
+           cyan_rect(t, 256, 197, 100, 16) > 235 && cyan_rect(t, 346, 161, 36, 40) > 260;
+}
+
+bool ogmd_touch_target_radar(const OgmdTouchTarget *t) {
+    return cyan_rect(t, 324, 13, 9, 9) > 23 && cyan_rect(t, 307, 32, 9, 9) > 22 &&
+           cyan_rect(t, 346, 33, 9, 9) > 12 && cyan_rect(t, 325, 54, 9, 9) > 8;
+}
+
+bool ogmd_touch_target_under_handle(const OgmdTouchTarget *t) {
+    return t->menu == OGMD_MENU_COMMAND || t->menu == OGMD_MENU_UNIT ||
+           t->menu == OGMD_MENU_WEAPON || t->menu == OGMD_MENU_STATUS_WEAPON;
+}
+
+// --- map cursor detection / projection ------------------------------------
+
+static bool card_rail(const OgmdTouchTarget *t, int y, bool ally) {
+    int count = 0;
+    for (int x = 50; x < 128; ++x) {
+        const uint32_t p = t->pixels[y * W + x];
+        const int delta = blue_of(p) - red(p);
+        if (ally ? delta > 95 : delta < -40) count++;
+    }
+    return count >= 68;
+}
+
+static bool inside_card(int x, int y) { return x >= 38 && x <= 136 && y >= 114 && y <= 189; }
+
+static int mark_at(const OgmdTouchTarget *t, int index) {
+    if (index < 0 || index >= W * H) return 0; // Java would throw; never observed in range.
+    return t->marks[index];
+}
+
+static int corner(const OgmdTouchTarget *t, int index, int color, int inward_x, int inward_y) {
+    int score = 0;
+    for (int n = -3; n <= 3; ++n) {
+        const int line = index + (iabs(n) * 3 / 2) * inward_x + (iabs(n) / 2) * inward_y * W +
+                         n * (inward_y == 0 ? W : 1);
+        const int step = inward_x + inward_y * W;
+        if (mark_at(t, line) == color || mark_at(t, line + step) == color ||
+            mark_at(t, line - step) == color)
+            score++;
+        if (mark_at(t, line - step * 3) == color) score--;
+    }
+    return score;
+}
+
+static int project(OgmdTouchTarget *t, int tx, int ty, float scale) {
+    if (t->radius == 0 || tx < 0 || tx >= W || ty < 0 || ty >= H) return OGMD_HIT_BLOCK;
+    // Undo perspective before resolving the two diagonal grid axes.
+    const float start = 1.0f + ((float)t->center_y - H / 2.0f) / DEPTH;
+    const float end = 1.0f + ((float)ty - H / 2.0f) / DEPTH;
+    const float horizontal =
+        (((float)tx - W / 2.0f) / end - ((float)t->center_x - W / 2.0f) / start) / STEP_X;
+    const float vertical =
+        (((float)ty - H / 2.0f) / end - ((float)t->center_y - H / 2.0f) / start) / STEP_Y;
+    const float u = (horizontal + vertical) * .5f;
+    const float v = (vertical - horizontal) * .5f;
+    // Expand only the selected diamond.  Scaling the grid would move distant targets.
+    if (jround(u / scale) == 0 && jround(v / scale) == 0) {
+        t->dx = t->dy = 0;
+        return OGMD_HIT_CONFIRM;
+    }
+    t->dx = jround(u);
+    t->dy = jround(v);
+    return OGMD_HIT_MOVE;
+}
+
+static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
+    const bool ally_card = card_rail(t, 122, true) && card_rail(t, 181, true);
+    const bool enemy_card = card_rail(t, 122, false) && card_rail(t, 181, false);
+    const bool card = ally_card || enemy_card;
+    for (int i = 0; i < W * H; ++i) {
+        if (card && inside_card(i % W, i / W)) {
+            t->marks[i] = 0;
+            continue;
+        }
+        const uint32_t p = t->pixels[i];
+        const int r = red(p), g = green_of(p), b = blue_of(p);
+        // Translucent white arrows pick up a blue cast over water and Earth.
+        const bool white = r > 150 && r < 253 && b >= r - 12 && b <= r + 34 && iabs(g - r) < 18;
+        bool ally = b > 135 && b - r > 110 && g - r > 68 && r < 62 && g < 163;
+        if (ally_card && b > 175 && b - r > 110 && g - r > 50 && b - g > 24 && r < 89) ally = true;
+        const bool enemy = r > 118 && r - g > 65 && r - b > 60;
+        t->marks[i] = (int8_t)(white ? 1 : ally ? 2 : enemy ? 3 : 0);
+    }
+    int best = 0;
+    t->center_x = t->center_y = t->radius = 0;
+    for (int y = 28; y < H - 7; ++y) {
+        for (int x = 28; x < W - 28; ++x) {
+            const int bottom = y * W + x;
+            const int color = t->marks[bottom];
+            if (color == 0 || t->marks[bottom + W * 3] == color) continue;
+            if (x >= 300 && y < 68) continue; // radar, not a map cursor
+            for (int r = 11; r <= 21; ++r) {
+                const int middle = bottom - jround(r * .55f) * W;
+                for (int tilt = -4; tilt <= 4; ++tilt) {
+                    const int left = middle - r + tilt * W, right = middle + r - tilt * W;
+                    if (mark_at(t, right) != color) continue;
+                    int score;
+                    if (mark_at(t, left) == color) {
+                        score = corner(t, left, color, 1, 0) + corner(t, right, color, -1, 0) +
+                                corner(t, bottom, color, 0, -1);
+                    } else if (((ally_card && color == 2) || (enemy_card && color == 3)) &&
+                               x > 136 && r >= 13 && r <= 18 && iabs(tilt) <= 2 &&
+                               inside_card(x - r, left / W)) {
+                        // One arrow occluded: both exposed arrows must match
+                        // independently, normalised to the three-corner score.
+                        const int side = corner(t, right, color, -1, 0);
+                        const int base = corner(t, bottom, color, 0, -1);
+                        if (side < 4 || base < 4) continue;
+                        score = (side + base) * 3 / 2;
+                    } else {
+                        continue;
+                    }
+                    // An empty cursor has a fourth visible arrow.
+                    if (color == 1 && score >= 11) {
+                        const int top = middle - (bottom - middle);
+                        int peak = 0;
+                        for (int row = 0; row <= 3; ++row) {
+                            const int v = corner(t, top + row * W, color, 0, 1);
+                            if (v > peak) peak = v;
+                        }
+                        score += peak;
+                    }
+                    if (score > best) {
+                        best = score;
+                        t->center_x = x;
+                        t->center_y = middle / W;
+                        t->radius = r;
+                    }
+                }
+            }
+        }
+    }
+    // A missing cursor must never turn a distant tap into a blind confirm.
+    if (best < 16) {
+        t->radius = 0;
+        return OGMD_HIT_BLOCK;
+    }
+    const int action = project(t, tx, ty, expand_cursor ? CONFIRM_SCALE : 1.0f);
+    // The overlay may cover part of the current cell: never navigate to a
+    // distant tile behind a tap on the thumbnail.
+    if (card && inside_card(tx, ty) && action != OGMD_HIT_CONFIRM) {
+        t->dx = t->dy = 0;
+        return OGMD_HIT_BLOCK;
+    }
+    return action;
+}
+
+int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) {
+    t->dx = t->dy = 0;
+    t->on_map = false;
+    t->menu = OGMD_MENU_NONE;
+    t->retry_highlight = false;
+    t->radius = 0;
+    if (x < 0 || y < 0 || x >= W || y >= H) return OGMD_HIT_BLOCK;
+
+    // Modal yes/no: changing the highlighted answer is never a confirmation.
+    if (cyan_rect(t, 68, 69, 60, 23) > 210 && blue(t, 105, 100, 174, 9) < 99) {
+        int yes = cyan_rect(t, 127, 110, 58, 20), no = cyan_rect(t, 199, 110, 58, 20);
+        // The outline fades almost completely during the pulse.  With both
+        // side rails present, the cyan answer label alone is sufficient.
+        const bool framed =
+            cyan_rect(t, 68, 84, 4, 44) > 60 && cyan_rect(t, 312, 84, 4, 44) > 60;
+        const bool strong = imax(yes, no) > 65 && imin(yes, no) < 35;
+        if (framed || strong) {
+            t->menu = OGMD_MENU_QUESTION;
+            if (y < 108 || y > 131 || x < 122 || x > 261 || iabs(x - 192) < 5)
+                return OGMD_HIT_BLOCK;
+            if (!strong) {
+                yes = cyan_rect(t, 143, 115, 25, 9);
+                no = cyan_rect(t, 211, 115, 25, 9);
+                if (imax(yes, no) < 12 || imin(yes, no) * 2 >= imax(yes, no)) return unclear(t);
+            }
+            return select_target(t, yes > no ? 0 : 1, x < 192 ? 0 : 1, true);
+        }
+    }
+    // Modal hit testing precedes every control on the dimmed forecast.
+    if (cyan_rect(t, 45, 48, 83, 10) > 100 && cyan_rect(t, 38, 155, 99, 5) > 50 &&
+        gold_rect(t, 47, 108, 83, 35) > 82) {
+        t->menu = OGMD_MENU_ACTION;
+        if (y >= 193) return footer(t, x, y, true, false);
+        return action_popup(t, x, y);
+    }
+    if (weapon_table(t)) {
+        const bool status = cyan_rect(t, 200, 10, 70, 18) >= 100;
+        t->menu = status ? OGMD_MENU_STATUS_WEAPON : OGMD_MENU_WEAPON;
+        // Leave the top tab strip to the normal status page handler.
+        if (y >= 32) {
+            if (y >= 193) return footer(t, x, y, !status, true);
+            if (x < 27 - SIDE_PAD || x > 356 + SIDE_PAD) return OGMD_HIT_BLOCK;
+            return weapon_rows(t, y);
+        }
+        if (!status) return OGMD_HIT_BLOCK;
+    }
+    if (y >= 175 - END_PAD && y <= 204 && cyan_rect(t, 197, 5, 166, 19) > 500 &&
+        cyan_rect(t, 96, 176, 254, 15) > 595 && gold_rect(t, 294, 179, 52, 12) > 12) {
+        t->menu = OGMD_MENU_FORECAST;
+        if (y >= 193) return footer(t, x, y, true, true);
+        return forecast(t, x, y);
+    }
+    // A dialogue window at the bottom takes priority over the radar behind it.
+    // With the radar visible, require the lower frame too.
+    if (y > 153 && cyan_rect(t, 100, 151, 172, 13) > 220 && blue(t, 110, 173, 146, 17) < 110 &&
+        (!ogmd_touch_target_radar(t) || cyan_rect(t, 256, 197, 100, 16) > 60))
+        return OGMD_HIT_CONFIRM;
+    // COMMAND has different origins for an empty square and a unit.
+    if (rule(t, 293, 31, 61) && rule(t, 293, 74, 61) && rule(t, 293, 116, 61)) {
+        t->menu = OGMD_MENU_COMMAND;
+        return rows(t, x, y, 282, 366, 37, 14, 7);
+    }
+    if ((rule(t, 302, 26, 43) || rule(t, 302, 40, 43)) && unit_row(t, 33) && unit_row(t, 47)) {
+        t->menu = OGMD_MENU_UNIT;
+        int n = 2;
+        while (n < 6 && unit_row(t, 33 + n * 14)) n++;
+        return rows(t, x, y, 294, 356, 33, 14, n);
+    }
+    // Four horizontal unit/pilot/machine/weapon tabs and footer.
+    if (cyan_rect(t, 30, 11, 243, 17) > 1750 && blue(t, 85, 188, 200, 12) < 95) {
+        if (y >= 193 && y <= 204 && x >= 26 && x < 113) return footer(t, x, y, false, true);
+        if (y < 32 && x >= 28 - SIDE_PAD && x < 276 + SIDE_PAD) {
+            int best = 0, current = 0;
+            for (int i = 0; i < 4; ++i) {
+                const int value = blue(t, 38 + 62 * i, 13, 44, 9);
+                if (value > best) {
+                    best = value;
+                    current = i;
+                }
+            }
+            if (best > 103)
+                return select_target(t, current, (imax(28, imin(x, 275)) - 28) / 62, true);
+            return OGMD_HIT_BLOCK;
+        }
+    }
+    // INTERMISSION's seven rows have a different origin and pitch from COMMAND.
+    if (rule(t, 24, 27, 64) && rule(t, 24, 55, 64) && rule(t, 24, 85, 64) &&
+        rule(t, 24, 115, 64) && rule(t, 24, 141, 64)) {
+        t->menu = OGMD_MENU_INTERMISSION;
+        return rows(t, x, y, 14, 95, 45, 15, 7);
+    }
+    // Stacked scenario and difficulty cards, including their footer buttons.
+    if (cyan_rect(t, 102, 30, 74, 15) > 170 && cyan_rect(t, 106, 59, 5, 93) > 28 &&
+        blue(t, 135, 165, 100, 10) < 65) {
+        if (y >= 151 && y < 168 && x >= 113 && x < 171)
+            return x < 143 ? OGMD_HIT_CONFIRM : OGMD_HIT_BACK;
+        t->menu = OGMD_MENU_SCENARIO;
+        return rows(t, x, y, 108, 275, 74, 31, 3);
+    }
+    if (cyan_rect(t, 60, 50, 64, 17) > 108 && cyan_rect(t, 65, 74, 4, 67) > 38 &&
+        blue(t, 102, 154, 170, 9) < 65) {
+        if (y >= 139 && y < 155 && x >= 75 && x < 133)
+            return x < 104 ? OGMD_HIT_CONFIRM : OGMD_HIT_BACK;
+        t->menu = OGMD_MENU_DIFFICULTY;
+        return rows(t, x, y, 66, 318, 90, 32, 2);
+    }
+    if (title_logo(t) && cyan_rect(t, 140, 154, 104, 36) > 480 && cyan_rect(t, 145, 135, 92, 10) > 140 &&
+        blue(t, 166, 136, 50, 8) > 75 && blue(t, 166, 178, 50, 8) > 68) {
+        t->menu = OGMD_MENU_TITLE;
+        return rows(t, x, y, 148, 236, 140, 14, 4);
+    }
+    if (ogmd_touch_target_radar(t)) {
+        t->menu = OGMD_MENU_MAP;
+        t->on_map = true;
+        return map_tap(t, x, y, expand_cursor);
+    }
+    return OGMD_HIT_PASS;
+}
+
+// --- cursor arrival verification ------------------------------------------
+
+static int green_at(const OgmdTouchTarget *t, int x, int y) {
+    if (x < 0 || x >= W || y < 0 || y >= H) return -1;
+    return (int)((t->pixels[y * W + x] >> 8) & 255u);
+}
+
+void ogmd_touch_target_remember_cell(OgmdTouchTarget *t) {
+    const float start = 1.0f + ((float)t->center_y - H / 2.0f) / DEPTH;
+    const float x = ((float)t->center_x - W / 2.0f) / start + (float)(t->dx - t->dy) * STEP_X;
+    const float y = ((float)t->center_y - H / 2.0f) / start + (float)(t->dx + t->dy) * STEP_Y;
+    const float scale = DEPTH / (DEPTH - y);
+    t->goal_x = jround(W / 2.0f + x * scale);
+    t->goal_y = jround(H / 2.0f + y * scale);
+    int index = 0;
+    for (int j = -21; j <= 21; j += 3)
+        for (int i = -21; i <= 21; i += 3)
+            t->patch[index++] = green_at(t, t->goal_x + i, t->goal_y + j);
+}
+
+static int difference(const OgmdTouchTarget *t, int x, int y) {
+    int index = 0, sum = 0, count = 0;
+    for (int j = -21; j <= 21; j += 3) {
+        for (int i = -21; i <= 21; i += 3) {
+            const int original = t->patch[index++];
+            const int current = green_at(t, x + i, y + j);
+            if (original < 0 || current < 0 || (iabs(i) < 17 && iabs(j) < 11)) continue;
+            const int delta = iabs(original - current);
+            sum += delta < 64 ? delta : 64;
+            count++;
+        }
+    }
+    return count >= 65 ? sum / count : 255;
+}
+
+bool ogmd_touch_target_reached_cell(const OgmdTouchTarget *t) {
+    if (!t->on_map || t->radius == 0) return false;
+    // Resolve near-boundary taps against the snapped cell centre.
+    if (iabs(t->center_x - t->goal_x) <= 8 && iabs(t->center_y - t->goal_y) <= 5) return true;
+    const int stationary = difference(t, t->goal_x, t->goal_y);
+    if (stationary < 8 || stationary == 255) return false;
+    // Accept a panned target only when its surroundings moved with it.
+    for (int j = -4; j <= 4; ++j) {
+        for (int i = -6; i <= 6; ++i) {
+            const int shifted = difference(t, t->center_x + i, t->center_y + j);
+            if (shifted < 22 && shifted * 4 < stationary * 3) return true;
+        }
+    }
+    return false;
+}

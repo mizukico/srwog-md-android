@@ -6,6 +6,8 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include "ps4_ios_probe.h"
+#include "ogmd_viewport.h"
+#include "ps4_ios_touch_host.h"
 #endif
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -470,7 +472,9 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         // displaySyncEnabled is macOS/MacCatalyst-only (not declared by the iPhoneOS SDK);
         // iOS CAMetalLayer presents in sync with the display by default.
 
-        [host addSubview:view];
+        // Keep the touch overlay (added by ps4_ios_app.m before boot) above the
+        // Metal view: insert the game surface below all existing subviews.
+        [host insertSubview:view atIndex:0];
         [host layoutIfNeeded];
         [window makeKeyAndVisible];
 
@@ -522,6 +526,33 @@ static void pstats_presented(id<MTLDrawable> d) {
     char line[768];
     if (ps4_present_stats_report(s, line, sizeof(line))) fprintf(stderr, "[metal-screen] present: %s\n", line);
 }
+
+#if !TARGET_OS_OSX
+// iOS touch layer: publish the exact drawable-pixel rectangle of the game
+// image presented by this Metal screen (ogmd_viewport reads it in the touch
+// layer), and tell the overlay host whether a presentable surface exists.
+static OgmdPresentedViewport touch_make_viewport(int left, int top, int right, int bottom, int width,
+                                                 int height) {
+    OgmdPresentedViewport vp;
+    vp.left = left;
+    vp.top = top;
+    vp.right = right;
+    vp.bottom = bottom;
+    vp.width = width;
+    vp.height = height;
+    return vp;
+}
+
+static void touch_note_present_viewport(const OgmdPresentedViewport *vp) {
+    if (vp && ogmd_viewport_valid(vp)) {
+        ogmd_viewport_publish(vp);
+        ps4_ios_touch_host_presented();
+    } else {
+        ogmd_viewport_invalidate();
+        ps4_ios_touch_host_surface_lost();
+    }
+}
+#endif
 
 // -[CAMetalLayer nextDrawable] blocks while every drawable is queued for the display.
 static id<CAMetalDrawable> next_drawable_timed(void) {
@@ -780,10 +811,28 @@ int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, 
                                bytesPerRow:pitch > 0 ? pitch : (g_width * 4)];
         }
 
+#if !TARGET_OS_OSX
+        // The CPU present path fills the drawable from its top-left with the
+        // fitted screen texture; publish that exact rectangle for touch.
+        OgmdPresentedViewport presented_vp;
+        memset(&presented_vp, 0, sizeof presented_vp);
+#endif
         id<CAMetalDrawable> drawable = next_drawable_timed();
         if (drawable) {
             id<MTLCommandBuffer> commandBuffer = [g_commandQueue commandBuffer];
-            if (!draw_screen_texture(commandBuffer, drawable)) return -1;
+            if (!draw_screen_texture(commandBuffer, drawable)) {
+#if !TARGET_OS_OSX
+                touch_note_present_viewport(NULL);
+#endif
+                return -1;
+            }
+#if !TARGET_OS_OSX
+            {
+                const int tw = (int)drawable.texture.width, th = (int)drawable.texture.height;
+                const int iw = (int)g_screenTexture.width, ih = (int)g_screenTexture.height;
+                presented_vp = touch_make_viewport(0, 0, iw < tw ? iw : tw, ih < th ? ih : th, tw, th);
+            }
+#endif
 
             [commandBuffer presentDrawable:drawable];
             ps4_present_stats_on_submit(pstats(), CACurrentMediaTime());
@@ -792,6 +841,9 @@ int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, 
             [commandBuffer waitUntilScheduled];
             maybe_save_screenshot(g_screenTexture);
         }
+#if !TARGET_OS_OSX
+        touch_note_present_viewport(&presented_vp);
+#endif
     }
 
     ps4_metal_screen_pump_events();
@@ -833,8 +885,17 @@ int ps4_metal_screen_present_texture(void *texture) {
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
+#if !TARGET_OS_OSX
+        OgmdPresentedViewport presented_vp;
+        memset(&presented_vp, 0, sizeof presented_vp);
+#endif
         id<CAMetalDrawable> drawable = next_drawable_timed();
-        if (drawable && !draw_screen_texture(commandBuffer, drawable)) return -1;
+        if (drawable && !draw_screen_texture(commandBuffer, drawable)) {
+#if !TARGET_OS_OSX
+            touch_note_present_viewport(NULL);
+#endif
+            return -1;
+        }
         if (drawable) {
             [commandBuffer presentDrawable:drawable];
             ps4_present_stats_on_submit(pstats(), CACurrentMediaTime());
@@ -842,6 +903,14 @@ int ps4_metal_screen_present_texture(void *texture) {
         [commandBuffer commit];
         if (drawable) presented_one();
         [commandBuffer waitUntilCompleted];
+#if !TARGET_OS_OSX
+        if (drawable) {
+            const int tw = (int)drawable.texture.width, th = (int)drawable.texture.height;
+            const int iw = (int)g_screenTexture.width, ih = (int)g_screenTexture.height;
+            presented_vp = touch_make_viewport(0, 0, iw < tw ? iw : tw, ih < th ? ih : th, tw, th);
+        }
+        touch_note_present_viewport(&presented_vp);
+#endif
         maybe_save_screenshot(g_screenTexture);
     }
     ps4_metal_screen_pump_events();
@@ -1204,6 +1273,10 @@ static bool screenshot_after_gamma(void) {
 static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long shot_idx, double min_duration,
                            id<CAMetalDrawable> drawable) {
     @autoreleasepool {
+#if !TARGET_OS_OSX
+        OgmdPresentedViewport presented_vp;
+        memset(&presented_vp, 0, sizeof presented_vp);
+#endif
         NSUInteger dw = src.width, dh = src.height;
         id<MTLTexture> up = upscale_encode(cb, src, &dw, &dh);
         id<MTLTexture> img = up ? up : src;
@@ -1257,6 +1330,10 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             [enc setFragmentTexture:img atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
+#if !TARGET_OS_OSX
+            presented_vp = touch_make_viewport((int)ox, (int)oy, (int)(ox + MIN(iw, tw)),
+                                               (int)(oy + MIN(ih, th)), (int)tw, (int)th);
+#endif
         }
         if (shot_gamma) {
             MTLRenderPassDescriptor *sp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1314,6 +1391,13 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
                 save_screenshot(shot, shot_idx, false); // queued: the slot is released right after
             }];
         }
+#if !TARGET_OS_OSX
+        // Geometry of the frame just encoded into this drawable.  Publishing
+        // here (before the caller's commit) is conservative: the first touch
+        // can only query the mapping once the user sees the presented frame,
+        // and surface_lost()/invalidate on background or a nil drawable drop it.
+        touch_note_present_viewport(&presented_vp);
+#endif
     }
 }
 
@@ -2405,7 +2489,14 @@ void ps4_metal_screen_request_terminate(void) {}
 // pause the display-link hint while inactive and refresh the display metrics when active.
 void ps4_metal_screen_set_active(int active) {
     if (g_displayLink) g_displayLink.paused = (active == 0);
-    if (active) query_display_main();
+    if (active) {
+        query_display_main();
+    } else {
+        // A backgrounded/inactive app has no trustworthy presented frame.  Drop
+        // the touch viewport (queued taps check its revision) and freshness.
+        ogmd_viewport_invalidate();
+        ps4_ios_touch_host_surface_lost();
+    }
     fprintf(stderr, "[metal-screen] iOS app active=%d\n", active ? 1 : 0);
 }
 #endif

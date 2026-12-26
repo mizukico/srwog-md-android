@@ -15,7 +15,8 @@ import (
 )
 
 func TestRuntimeSourceSelectionByTarget(t *testing.T) {
-	// The 11 AppKit-only runtime sources are compiled on darwin and skipped on iOS.
+	// The 12 AppKit/Cocoa-only runtime sources are compiled on darwin and skipped on iOS
+	// (ps4_pad.m + ps4_keyboard.m are replaced by platform/ios/touch/Core/ogmd_ios_input.c).
 	for rel := range iOSRuntimeExcludedSources {
 		if !isRuntimeSourceForTarget(filepath.Base(rel), rel, target.DarwinARM64) {
 			t.Errorf("darwin must compile %s", rel)
@@ -24,8 +25,8 @@ func TestRuntimeSourceSelectionByTarget(t *testing.T) {
 			t.Errorf("ios must exclude %s", rel)
 		}
 	}
-	if len(iOSRuntimeExcludedSources) != 11 {
-		t.Errorf("iOSRuntimeExcludedSources has %d entries, want 11", len(iOSRuntimeExcludedSources))
+	if len(iOSRuntimeExcludedSources) != 12 {
+		t.Errorf("iOSRuntimeExcludedSources has %d entries, want 12", len(iOSRuntimeExcludedSources))
 	}
 
 	// ps4_metal_screen.m is shared: its AppKit/UIKit branches are guarded by TARGET_OS_OSX.
@@ -48,6 +49,30 @@ func TestRuntimeSourceSelectionByTarget(t *testing.T) {
 	}
 	if isRuntimeSourceForTarget("ps4_log.c", "platform/ios/notes.c", target.AndroidARM64) {
 		t.Error("only iOS may compile platform/ios sources")
+	}
+
+	// iOS-touch platform sources: selected only for iOS (the pad backend replaces
+	// the excluded ps4_pad.m; the UI is UIKit/CoreGraphics/GameController).
+	for _, rel := range []string{
+		"platform/ios/ps4_ios_touch_host.m",
+		"platform/ios/ps4_ios_save_dialog.c",
+		"platform/ios/touch/Core/ogmd_ios_input.c",
+		"platform/ios/touch/Core/ogmd_direct_touch.c",
+		"platform/ios/touch/Core/ogmd_save_slots.c",
+		"platform/ios/touch/UI/OGMDTouchOverlayView.m",
+		"platform/ios/touch/UI/OGMDGamepadBridge.m",
+		"platform/ios/touch/UI/OGMDTouchStyle.m",
+	} {
+		name := filepath.Base(rel)
+		if !isRuntimeSourceForTarget(name, rel, target.IOSARM64) {
+			t.Errorf("ios must compile %s", rel)
+		}
+		if isRuntimeSourceForTarget(name, rel, target.DarwinARM64) {
+			t.Errorf("darwin must not compile %s", rel)
+		}
+		if isRuntimeSourceForTarget(name, rel, target.AndroidARM64) {
+			t.Errorf("android must not compile %s", rel)
+		}
 	}
 
 	// The Android-fork event queue is never compiled for a Mach-O target (macOS or iOS):

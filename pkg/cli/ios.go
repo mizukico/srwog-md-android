@@ -13,7 +13,9 @@ import (
 
 // iOSRuntimeExcludedSources are the macOS/AppKit-only runtime sources that must not be compiled
 // for -target ios. They fall into three groups:
-//   - ps4_pad.m: Cocoa + IOKit, replaced by iOS-touch's ogmd_ios_input.c (main Bot integration);
+//   - ps4_pad.m and ps4_keyboard.m: Cocoa/IOKit gamepad+keyboard backends, replaced by
+//     iOS-touch's ogmd_ios_input.c (pad pulses, touch buttons, GCController bridge and inert
+//     keyboard ABI stubs; the AppKit keyboard handler is never called from UIKit);
 //   - ps4_settings.m: its iOS replacement is pkg/runtime/platform/ios/ps4_ios_settings.m;
 //   - the AppKit dialog windows: replaced by the headless *_ui_* stubs in
 //     pkg/runtime/platform/ios/ps4_ios_dialogs.m;
@@ -31,6 +33,7 @@ var iOSRuntimeExcludedSources = map[string]bool{
 	"modules/libSceNpCommerce/ps4_np_commerce_ui.m":                       true,
 	"modules/libSceNpProfileDialog/ps4_np_profile_dialog_ui.m":            true,
 	"modules/libScePad/ps4_pad.m":                                         true,
+	"modules/libScePad/ps4_keyboard.m":                                    true,
 	"modules/libSceSaveDataDialog/ps4_savedata_dialog.m":                  true,
 	"modules/libSceSystemService/ps4_settings.m":                          true,
 }
@@ -190,6 +193,18 @@ func packageIOSApp(cfg *Config, appName, compiledBin string) (string, error) {
 	if fi, err := os.Stat(guestImage); err == nil && !fi.IsDir() {
 		if err := copyFile(guestImage, filepath.Join(bundleDir, "guest_image.bin")); err != nil {
 			return "", fmt.Errorf("copy guest_image.bin into iOS bundle: %w", err)
+		}
+	}
+
+	// iOS-touch HUD decoration sprites.  The overlay draws vector fallbacks when
+	// they are missing, so a source-only checkout still packages; when the
+	// runtime tree was copied into OutDir the two PNGs ride along in the bundle.
+	for _, name := range []string{"mecha_edge_anchor.png", "mecha_radar_arc.png"} {
+		sprite := filepath.Join(cfg.OutDir, "runtime", "platform", "ios", "touch", "Assets", name)
+		if fi, err := os.Stat(sprite); err == nil && !fi.IsDir() {
+			if err := copyFile(sprite, filepath.Join(bundleDir, name)); err != nil {
+				return "", fmt.Errorf("copy %s into iOS bundle: %w", name, err)
+			}
 		}
 	}
 
