@@ -1314,18 +1314,21 @@ static bool ios_encode_game_blit(id<MTLCommandBuffer> cb, id<CAMetalDrawable> dr
 // ---------------------------------------------------------------------------
 // On-demand 384x216 RGBA8 frame sample for the touch pixel classifier
 //
-// The sampler is the picture that was just presented: the whole drawable
-// (display-scale rectangle from ios_present_rect + black letterbox bars), with
-// the same output gamma and without the HUD or the UIKit overlay.  A request
-// only sets a pending flag; the next present pass encodes one 384x216 render
-// pass (linear-sampled from img into a shared RGBA8 texture) into its command
-// buffer.  The completed handler reads the texture once, after the GPU is
-// done, and calls the request's completion on the main thread.  No frame is
-// read back without a request and nothing is written to disk.
+// W3102: the sampler is the GAME CONTENT of the frame just presented, not the
+// whole drawable.  The complete `img` source texture is mapped once, linearly,
+// onto the complete 384x216 target (the same img the display-scale blit reads);
+// no letterbox bars are rendered and the overlay no longer cuts/rescales it.
+// Output gamma is applied exactly as in the presented picture; there is no HUD
+// or UIKit overlay.  A request only sets a pending flag; the next present pass
+// encodes the 384x216 pass into its command buffer.  The completed handler
+// reads the texture once, after the GPU is done, and calls the request's
+// completion on the main thread with the presented viewport/revision of that
+// exact frame.  No frame is read back without a request and nothing is written
+// to disk.
 // ---------------------------------------------------------------------------
 enum { kOGMDFrameSampleW = 384, kOGMDFrameSampleH = 216 };
 static pthread_mutex_t g_sample_mu = PTHREAD_MUTEX_INITIALIZER;
-static void (^g_sample_done)(const uint8_t *, int, int) = nil;
+static Ps4MetalFrameSampleCompletion g_sample_done = nil;
 static bool g_sample_pending = false;
 static bool g_sample_inflight = false;
 static uint64_t g_sample_serial = 0;
@@ -1342,12 +1345,13 @@ static id<MTLRenderPipelineState> ios_sample_pipeline(void) {
                           "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
                           "    VOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
                           "}\n"
-                          "// prm: xy = dest origin in the 384x216 target, z = gamma exponent, w = sRGB-flag\n"
-                          "// geo: xy = dest size in the target, zw = source texture size\n"
+                          "// prm: xy = normalized source origin, z = gamma exponent, w = sRGB-flag\n"
+                          "// geo: xy = normalized source span, zw = 384x216 sample target size\n"
                           "fragment float4 sample_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
                           "                          constant float4& prm [[buffer(0)]], constant float4& geo [[buffer(1)]]) {\n"
                           "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-                          "    float2 uv = clamp((in.pos.xy - prm.xy) / max(geo.xy, float2(1.0)), float2(0.0), float2(1.0));\n"
+                          "    float2 dst = in.pos.xy / max(geo.zw, float2(1.0));\n"
+                          "    float2 uv = clamp(prm.xy + dst * geo.xy, float2(0.0), float2(1.0));\n"
                           "    float4 c = src.sample(s, uv);\n"
                           "    float3 e = c.rgb;\n"
                           "    if (prm.w > 0.5)\n"
@@ -1372,7 +1376,7 @@ static id<MTLRenderPipelineState> ios_sample_pipeline(void) {
 // main thread: a request that no presented frame served within its budget is
 // completed as failure so the caller's in-flight flag can never stick.
 static void ios_sample_timeout(uint64_t serial) {
-    void (^done)(const uint8_t *, int, int) = nil;
+    Ps4MetalFrameSampleCompletion done = nil;
     pthread_mutex_lock(&g_sample_mu);
     if (g_sample_pending && g_sample_serial == serial) {
         done = g_sample_done;
@@ -1380,19 +1384,23 @@ static void ios_sample_timeout(uint64_t serial) {
         g_sample_pending = false;
     }
     pthread_mutex_unlock(&g_sample_mu);
-    if (done) done(NULL, 0, 0);
+    if (done) {
+        OgmdPresentedViewport none;
+        memset(&none, 0, sizeof none);
+        done(NULL, 0, 0, none, 0);
+    }
 }
 
-void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *, int, int)) {
+void ps4_metal_screen_sample_frame(Ps4MetalFrameSampleCompletion completion) {
     if (!completion) return;
     if (![NSThread isMainThread]) {
-        void (^copied)(const uint8_t *, int, int) = [completion copy];
+        Ps4MetalFrameSampleCompletion copied = [completion copy];
         dispatch_async(dispatch_get_main_queue(), ^{
           ps4_metal_screen_sample_frame(copied);
         });
         return;
     }
-    void (^old)(const uint8_t *, int, int) = nil;
+    Ps4MetalFrameSampleCompletion old = nil;
     uint64_t serial = 0;
     pthread_mutex_lock(&g_sample_mu);
     old = g_sample_done; // a second request replaces an unserved one
@@ -1400,7 +1408,11 @@ void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *, int, int)
     g_sample_pending = true;
     serial = ++g_sample_serial;
     pthread_mutex_unlock(&g_sample_mu);
-    if (old) old(NULL, 0, 0);
+    if (old) {
+        OgmdPresentedViewport none;
+        memset(&none, 0, sizeof none);
+        old(NULL, 0, 0, none, 0);
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
       ios_sample_timeout(serial);
     });
@@ -1409,7 +1421,7 @@ void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *, int, int)
 static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img, const OgmdPresentedViewport *vp,
                                     float gamma) {
     if (!cb || !img || !vp) return;
-    void (^done)(const uint8_t *, int, int) = nil;
+    Ps4MetalFrameSampleCompletion done = nil;
     pthread_mutex_lock(&g_sample_mu);
     if (g_sample_pending && !g_sample_inflight && g_sample_done) {
         done = g_sample_done;
@@ -1419,6 +1431,28 @@ static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img,
     }
     pthread_mutex_unlock(&g_sample_mu);
     if (!done) return;
+
+    OgmdTouchSampleGeometry geom;
+    if (!ogmd_touch_sample_geometry(vp, kOGMDFrameSampleW, kOGMDFrameSampleH, &geom)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          pthread_mutex_lock(&g_sample_mu);
+          g_sample_inflight = false;
+          pthread_mutex_unlock(&g_sample_mu);
+          OgmdPresentedViewport none;
+          memset(&none, 0, sizeof none);
+          done(NULL, 0, 0, none, 0);
+        });
+        return;
+    }
+    // The revision this geometry will have once this frame's present publishes
+    // it (ogmd_viewport_publish bumps only when the rectangle changed; the
+    // caller publishes after this encode).  Delivered with the sample so the
+    // overlay maps taps with the sampled frame and can reject a layout change.
+    const OgmdPresentedTouch published = ogmd_viewport_read();
+    const uint64_t sample_revision = ogmd_viewport_equal(&published.viewport, vp)
+                                         ? published.revision
+                                         : published.revision + 1;
+    const OgmdPresentedViewport sample_vp = *vp;
 
     if (!g_sample_tex) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -1436,20 +1470,16 @@ static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img,
           pthread_mutex_lock(&g_sample_mu);
           g_sample_inflight = false;
           pthread_mutex_unlock(&g_sample_mu);
-          done(NULL, 0, 0);
+          OgmdPresentedViewport none;
+          memset(&none, 0, sizeof none);
+          done(NULL, 0, 0, none, 0);
         });
         return;
     }
 
-    // Presented rectangle (drawable pixels) -> 384x216 sample pixels.  The
-    // bars around it are left clear (black), so the sample covers the whole
-    // presented surface.
-    const float sx = (float)vp->left * (float)kOGMDFrameSampleW / (float)vp->width;
-    const float sy = (float)vp->top * (float)kOGMDFrameSampleH / (float)vp->height;
-    const float sw = (float)(vp->right - vp->left) * (float)kOGMDFrameSampleW / (float)vp->width;
-    const float sh = (float)(vp->bottom - vp->top) * (float)kOGMDFrameSampleH / (float)vp->height;
-    const NSUInteger iw = img.width, ih = img.height;
-
+    // W3102: the complete game picture (img) fills the complete 384x216
+    // target once.  No display-scale rectangle is used as a destination
+    // subrect here, so there is no second resample.
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = g_sample_tex;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -1457,9 +1487,11 @@ static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img,
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     [enc setRenderPipelineState:pso];
-    [enc setViewport:(MTLViewport){(double)sx, (double)sy, (double)sw, (double)sh, 0.0, 1.0}];
-    const float prm[4] = {sx, sy, ps4_output_gamma_param(gamma), is_srgb_format(img.pixelFormat) ? 1.0f : 0.0f};
-    const float geo[4] = {sw, sh, (float)iw, (float)ih};
+    [enc setViewport:(MTLViewport){(double)geom.dst_x, (double)geom.dst_y, (double)geom.dst_w,
+                                   (double)geom.dst_h, 0.0, 1.0}];
+    const float prm[4] = {geom.u0, geom.v0, ps4_output_gamma_param(gamma),
+                          is_srgb_format(img.pixelFormat) ? 1.0f : 0.0f};
+    const float geo[4] = {geom.u1 - geom.u0, geom.v1 - geom.v0, (float)geom.dst_w, (float)geom.dst_h};
     [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
     [enc setFragmentBytes:geo length:sizeof(geo) atIndex:1];
     [enc setFragmentTexture:img atIndex:0];
@@ -1480,7 +1512,13 @@ static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img,
         pthread_mutex_lock(&g_sample_mu);
         g_sample_inflight = false;
         pthread_mutex_unlock(&g_sample_mu);
-        done(rgba, rgba ? kOGMDFrameSampleW : 0, rgba ? kOGMDFrameSampleH : 0);
+        if (rgba) {
+            done(rgba, kOGMDFrameSampleW, kOGMDFrameSampleH, sample_vp, sample_revision);
+        } else {
+            OgmdPresentedViewport none;
+            memset(&none, 0, sizeof none);
+            done(NULL, 0, 0, none, 0);
+        }
       });
     }];
 }
@@ -2877,10 +2915,12 @@ void ps4_metal_screen_set_active(int active) {
 // API.  macOS keeps its existing window presentation: Fit16x9, no sampler.
 void ps4_metal_screen_set_display_scale(int mode) { (void)mode; }
 int ps4_metal_screen_display_scale(void) { return 2; }
-void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *, int, int)) {
+void ps4_metal_screen_sample_frame(Ps4MetalFrameSampleCompletion completion) {
     if (!completion) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-      completion(NULL, 0, 0);
+      OgmdPresentedViewport none;
+      memset(&none, 0, sizeof none);
+      completion(NULL, 0, 0, none, 0);
     });
 }
 #endif

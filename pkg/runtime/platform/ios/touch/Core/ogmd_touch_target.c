@@ -547,6 +547,18 @@ int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) 
     return OGMD_HIT_PASS;
 }
 
+// W3102: overlay policy after a classifier sample.  A BLOCK on the map (or
+// anywhere else) is terminal: no Circle pulse and no guest direct-touch call.
+OgmdTapPlan ogmd_touch_target_plan_after_sample(int action) {
+    if (action == OGMD_HIT_BLOCK) return OGMD_TAP_PLAN_DROP;
+    if (action == OGMD_HIT_CONFIRM) return OGMD_TAP_PLAN_FINISH;
+    return OGMD_TAP_PLAN_DEFER;
+}
+
+OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached) {
+    return (on_map && reached) ? OGMD_TAP_PLAN_CONFIRM_CIRCLE : OGMD_TAP_PLAN_DROP;
+}
+
 // --- cursor arrival verification ------------------------------------------
 
 static int green_at(const OgmdTouchTarget *t, int x, int y) {

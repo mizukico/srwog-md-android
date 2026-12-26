@@ -15,8 +15,9 @@
 //     poller (5 Hz, 3-sample hysteresis) stops.  The hint stays as a fallback
 //     only until that first flip;
 //   * frameSampler is ps4_metal_screen_sample_frame: an on-demand 384x216 RGBA8
-//     sample of the whole presented picture (bars included), called back on the
-//     main thread after the GPU finished the sampled frame's command buffer;
+//     sample of the game picture alone (W3102: the complete picture mapped once
+//     onto the complete sample, no bars), called back on the main thread with
+//     the sampled frame's presented viewport/revision after the GPU finished;
 //   * displayScaleHandler sets the presenter's Stretch/Smart/Fit16x9 mode (the
 //     overlay's persisted value, Android default Stretch) so the next frame is
 //     blitted and published in that rectangle.
@@ -76,10 +77,13 @@ static _Atomic int g_touch_surface_fresh = 0;
         ps4_metal_screen_set_display_scale((int)mode);
         ps4_ios_probe_log("touch display_scale_mode=%ld", (long)mode);
     };
-    // On-demand 384x216 RGBA8 sample of the picture the game just presented
-    // (display-scale rectangle + black bars, no overlay).  Only a tap that
-    // needs pixel classification asks for it; completion is on the main thread.
-    overlay.frameSampler = ^(void (^completion)(const uint8_t *rgba, int width, int height)) {
+    // On-demand 384x216 RGBA8 sample of the game picture the game just
+    // presented (content only, W3102: full picture mapped once onto the full
+    // sample, no bars, no overlay).  Only a tap that needs pixel classification
+    // asks for it; completion is on the main thread with that frame's viewport.
+    overlay.frameSampler = ^(void (^completion)(const uint8_t *rgba, int width, int height,
+                                                OgmdPresentedViewport viewport,
+                                                uint64_t viewportRevision)) {
         ps4_metal_screen_sample_frame(completion);
     };
     overlay.surfaceFresh = NO;

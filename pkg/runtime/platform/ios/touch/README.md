@@ -63,19 +63,21 @@ AppKit keyboard caller is macOS-only anyway).
 
 State at W3076 (2026-12-26): the three pieces left open at I2 are implemented.
 
-- **Frame sampler**: `ps4_metal_screen_sample_frame()` (iOS) samples the picture
-  the game just presented on demand: 384x216 RGBA8, row-major, top-left first,
-  the whole presented surface (display-scale rectangle plus black bars), output
-  gamma applied, no HUD and no overlay.  A request only sets a pending flag;
-  the next present pass encodes one small linear-sampled render pass from the
-  same `img` and rectangle and its completed handler reads the shared texture
-  once, after the GPU is done, then calls the completion on the main thread
-  (`NULL` when no frame served it in 150 ms).  Nothing is read back per frame
-  and nothing is written to disk.  `overlay.frameSampler` is wired to it.  The
-  overlay cuts the game content out of the whole-surface sample with the
-  published viewport (`ogmd_touch_sample_extract_content`) before handing the
-  Android-layout 384x216 pixels to `ogmd_touch_target_set_rgba`, and maps the
-  finger with `ogmd_touch_sample_tile` (bars reject as tile -1).
+- **Frame sampler**: `ps4_metal_screen_sample_frame()` (iOS) samples the game
+  picture on demand: 384x216 RGBA8, row-major, top-left first, the complete game
+  content alone (W3102: the frame's source texture `img` is mapped once,
+  linearly, onto the complete 384x216 target), output gamma applied, no HUD and
+  no overlay.  A request only sets a pending flag; the next present pass encodes
+  one small render pass from the same `img` into a shared 384x216 texture and
+  its completed handler reads that texture once, after the GPU is done, then
+  calls the completion on the main thread (`NULL` when no frame served it in
+  150 ms) with the presented viewport/revision of that sampled frame.  Nothing
+  is read back per frame and nothing is written to disk.
+  `overlay.frameSampler` is wired to it.  The overlay copies the RGBA sample
+  directly to `_sampleRGBA` / `ogmd_touch_target_set_rgba` (no second cut or
+  resample) and maps the finger with `ogmd_touch_sample_tile` using the
+  viewport delivered with the sample; bars reject as tile -1.  A sample whose
+  viewport/revision was superseded before its callback is retried.
 - **Scene classifier 0/1/2**: `Core/ogmd_scene.c` is the Android
   `m1c_host.cpp:742-799` state machine with the same thresholds, candidates and
   frame counts.  `ps4_gnm_draw.mm` counts, at every encoded draw, the frame's
@@ -108,9 +110,9 @@ State at W3076 (2026-12-26): the three pieces left open at I2 are implemented.
 
 Local evidence: 7 changed units compile with `-c` (arm64-apple-ios27.0,
 iPhoneOS 27.1 SDK, upstream clang 23.1.4); the host C tests under
-`iOS-touch/TouchLayer/Tests/` pass (805 checks, 0 failures; includes the
-Android classifier thresholds and the whole-surface sample mapping).  No Go
-toolchain or ld64 link was available locally.
+`iOS-touch/TouchLayer/Tests/` pass (805 checks at W3076, 931 at W3102; includes
+the Android classifier thresholds and the W3102 direct content sample
+mapping).  No Go toolchain or ld64 link was available locally.
 
 W3086 (first long device log: `scene 0 -> 1 (draws=503 dd=0 md=0 bps=0)` once,
 never 2; map tap does not move the cursor):
@@ -142,12 +144,13 @@ never 2; map tap does not move the cursor):
   `surface_stale`, `unproject`, `expired`, `revision`, `MAP_SAFEZONE`,
   `MAP_CURSOR_HALF`, `MAP_VP_DET`, `MAP_SAME_TILE`, `MAP_TELEPORT`,
   `MAP_CAS_FAIL`, `INTERMISSION_*`, `CMD7_MISS`, `UNIT_CMD_MISS`, ...).
-- map BLOCK fallback: when the picture classifier detects the radar
-  (`on_map`) but its cursor scan scores `best < 16` (BLOCK) even after its two
-  resamples, the overlay now tries the guest-memory `direct_on_tap` path
-  (Android just forgets).  If the tap was classified PASS, the existing
-  direct-tap path is unchanged.  `OgmdTouchTarget.map_best` keeps the scan
-  score for the diagnostic line.
+- map BLOCK fallback (W3086; **removed in W3102**): an on-map BLOCK used to try
+  the guest-memory `direct_on_tap` path, whose failed range check then pulsed
+  CIRCLE.  2604 showed every map cursor read was refused by the `prot=0x2`
+  extent, so this turned a tap on another tile into an immediate confirm.  See
+  W3102 below.  `OgmdTouchTarget.map_best` keeps the scan score for the
+  diagnostic line.  If the tap was classified PASS the direct-tap path is
+  unchanged (subject to W3102's no-Circle-on-reject rule).
 
 W3093 (2026-12-26, device log: map tap -> `MAP on_map=1 BLOCK best=0` ->
 direct fallback -> `MAP_CURSOR_READ_FAIL` -> CIRCLE; scene counters work):
@@ -187,3 +190,60 @@ direct fallback -> `MAP_CURSOR_READ_FAIL` -> CIRCLE; scene counters work):
   bookkeeping only, so "drop the mincore check and read the arena directly"
   is a safe candidate fix to try once the log confirms the reason; the W3093
   commit keeps the original gate + diagnostics only.
+
+W3102 (2026-12-26; after the W3098/W3100 review confirmed the sampling and
+prot evidence above):
+
+- **Direct content sample** (the core fidelity fix).  The iOS frame sampler no
+  longer renders the display-scale rectangle plus black bars into part of the
+  384x216 target and lets the overlay cut and upscale that part.  The complete
+  presented source texture `img` is mapped once, linearly, onto the complete
+  384x216 sample (`ogmd_touch_sample_geometry`: dst 0,0,384,216; source uv
+  0..1,0..1).  For the 2604 Smart parameters (2622x1206 drawable, frame
+  1920x1080, presented rect 110..2511 x 0..1206) the old content was 351.6
+  columns wide and then bilinearly inflated to 384; the new sample has 384
+  real columns over the whole frame, about 9.2% more, with no second resample
+  and no bars.  `ogmd_touch_sample_content` and
+  `ogmd_touch_sample_extract_content` were removed (their only caller was the
+  overlay).
+- **Sampled viewport/revision**: `ps4_metal_screen_sample_frame` completion now
+  also receives the `OgmdPresentedViewport` and revision of the frame the
+  sample was taken from (the geometry the presenter is about to publish;
+  `ogmd_viewport_publish` bumps the revision only when the rectangle changed).
+  The overlay checks `ogmd_viewport_equal` and the revision against
+  `ogmd_viewport_read()`; a sample superseded by a layout change is retried.
+  Tile mapping (`ogmd_touch_sample_tile`) and the map-move arrival recheck use
+  that delivered viewport, never the state at callback time.  Three-mode host
+  tests cover Stretch / Smart / Fit16x9 picture top-left/centre/bottom-right
+  mapping and bar rejection.
+- **Map BLOCK is terminal again (Android-aligned)**: the W3086 iOS-only
+  `on_map && BLOCK -> direct_on_tap` fallback was removed.  After the two
+  35 ms resamples a map BLOCK only logs `tap BLOCK(on_map) -> forget (no
+  Circle, no direct)`, optional sample statistics/dump, and `forgetTactical`.
+  No Circle pulse, no direct touch call.  A map MOVE still sends d-pad steps
+  and confirms only when a 64 ms resample proves arrival (pixel CONFIRM or
+  `reached_cell`) — `ogmd_touch_target_plan_after_move_recheck`; if the
+  attempts run out it stays unconfirmed.  Double tap (immediate Circle) and
+  tapping the current tile are unchanged.
+- **No immediate Circle from a rejected map tap**: `forwardSinglePassTap`
+  keeps the Android PASS -> direct path, but on scene 1 a rejected
+  `direct_on_tap` now logs `tap PASS direct rejected on map -> drop` instead of
+  pulsing Circle; the forwarded one-finger-tap path does the same.  On the
+  guest thread `ogmd_direct_touch_consume` now gets a three-way resolution:
+  handled (teleport/jump), deliberate pass-Circle (menu row confirm, dialogue
+  safe zone, same map tile, cutscene lock) or reject (unreadable/invalid map
+  cursor or view-projection, e.g. the 2604 `MAP_CURSOR_READ_FAIL` prot=0x2
+  case).  Only pass-Circle pulses Circle(110 ms); reject logs
+  `consume reject(no Circle)` and never writes.  The direct-touch resolver and
+  its strict `guest_range`/half-tile gate + 128-bit CAS are otherwise
+  unchanged; W3102 adds no write relaxation and no new guest write and the
+  `0x1037b320` cursor remains Unconfirmed in `direct_touch_evidence.tsv`.
+- **Tests/evidence**: `ogmd_touch_target_plan_after_sample` is the pure policy
+  used by the overlay (BLOCK -> DROP, CONFIRM -> FINISH, MOVE/PASS/etc. ->
+  DEFER); host tests pin it plus the moved-reached rule.  `direct_touch` host
+  tests add the 2 GB `prot=PROT_WRITE` extent shape (no Circle, no cursor or
+  CAS-word write) and assert half-tile/free-extent failures no longer pulse
+  Circle; same-tile, cutscene-lock, safe-zone and menu confirm still do.
+  `ogmd_touch_sample_geometry` / `ogmd_touch_sample_source_coord` tests cover
+  the 1920x1080 -> 384x216 single-pass mapping and the three-mode tile edges.
+  The host C suite is 931 checks, 0 failures.

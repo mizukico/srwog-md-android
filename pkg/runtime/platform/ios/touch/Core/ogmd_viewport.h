@@ -90,30 +90,48 @@ OgmdPresentedTouch ogmd_viewport_read(void);
 // Convenience callback shaped for OgmdTouchHost.read_presented.
 bool ogmd_viewport_read_into(OgmdPresentedViewport *vp, uint64_t *revision);
 
-// ---- whole-surface classifier sample ---------------------------------------
-// The iOS frame sampler returns a 384x216 RGBA8 sample of the whole presented
-// surface: the display-scale rectangle plus its black letterbox bars.  The
-// pixel classifier (ogmd_touch_target.c, the Android TouchTarget.java layout)
-// expects a 384x216 sample of the game content alone.  These helpers derive
-// that content sample from the published drawable-pixel viewport, so the
-// classifier viewport is the rectangle the presenter really blitted.
+// ---- on-demand classifier sample -------------------------------------------
+// W3102: the iOS frame sampler returns a 384x216 RGBA8 sample of the game
+// picture alone: the complete presented source frame mapped once, linearly,
+// onto the complete 384x216 target.  There are no display-scale letterbox bars
+// in the sample and the overlay never cuts or scales it again.  The pixel
+// classifier (ogmd_touch_target.c, the Android TouchTarget.java 384x216
+// layout) consumes it directly.
 
-// Content rectangle of the game picture inside a sample_w x sample_h sample
-// of the whole presented surface.  Fractional sample pixels.
-bool ogmd_touch_sample_content(const OgmdPresentedViewport *vp, int sample_w, int sample_h,
-                               float *x, float *y, float *w, float *h);
+// Geometry the sampler encodes.  dst_* is the part of the classifier sample
+// covered by the picture (always the complete target) and u0..v1 is the
+// normalized rectangle of the source frame texture it reads (always the
+// complete texture).  `vp` is the presented rectangle the same frame published
+// to touch unprojection; it is validated here and returned with the sample by
+// the Metal presenter, so tile mapping uses the sampled frame's geometry, not
+// whatever is published when the completion runs.  False for invalid input.
+typedef struct OgmdTouchSampleGeometry {
+    int dst_x;
+    int dst_y;
+    int dst_w;
+    int dst_h;
+    float u0;
+    float v0;
+    float u1;
+    float v1;
+} OgmdTouchSampleGeometry;
 
-// Resample the content rectangle out of a whole-surface RGBA8 sample into a
-// content-only RGBA8 sample (dst_w x dst_h, row-major, top-left first) with
-// bilinear filtering.  Returns false for invalid arguments.
-bool ogmd_touch_sample_extract_content(const uint8_t *src, int src_w, int src_h,
-                                       const OgmdPresentedViewport *vp,
-                                       uint8_t *dst, int dst_w, int dst_h);
+bool ogmd_touch_sample_geometry(const OgmdPresentedViewport *vp, int target_w, int target_h,
+                                OgmdTouchSampleGeometry *out);
+
+// Sample pixel (sx, sy) of the direct content sample -> source frame pixel
+// coordinate in texel-centre convention (top-left origin) for a frame_w x
+// frame_h texture.  This is the linear mapping the Metal sampler uses: sample
+// pixel centres (sx+0.5)/dst_w map across the whole frame (u = 0..1).  Used by
+// the host tests to prove complete coverage without a second resample.
+bool ogmd_touch_sample_source_coord(int dst_w, int dst_h, int sx, int sy, int frame_w, int frame_h,
+                                    float *fx, float *fy);
 
 // Tile of a touch point normalized to the whole presented surface (nx, ny in
-// [0,1), origin top-left) in the content sample above (0..dst_w-1,
-// 0..dst_h-1).  False for a point in the letterbox bars or outside a valid
-// presented viewport.
+// [0,1), origin top-left) in the content sample (0..dst_w-1, 0..dst_h-1).
+// False for a point in the display-scale letterbox bars or outside a valid
+// presented viewport.  Call it with the viewport delivered together with the
+// sample, not the viewport read at completion time.
 bool ogmd_touch_sample_tile(const OgmdPresentedViewport *vp, float nx, float ny,
                             int dst_w, int dst_h, int *tile_x, int *tile_y);
 

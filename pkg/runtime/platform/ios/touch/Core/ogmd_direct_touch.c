@@ -320,7 +320,19 @@ static bool is_half_tile(float v) {
 // ---------------------------------------------------------------------------
 // Tap resolution.  Mirrors ResolveTap() line for line.
 // ---------------------------------------------------------------------------
-static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t0) {
+// W3102: consume() must tell a deliberate "let the normal Circle confirm
+// happen" (menu row already selected, dialogue safe zone, same map tile,
+// cutscene lock) apart from a map tap whose cursor/view-projection data was
+// unreadable or invalid.  Only the former may pulse Circle: on the iOS map a
+// prot=0x2 cursor extent (2604: every map cursor read) must not turn into an
+// immediate confirm.  Android conflates both in a false return -> CIRCLE.
+typedef enum {
+    TAP_RESOLVE_HANDLED = 0, // consumed here: teleport / jump / step
+    TAP_RESOLVE_PASS_CIRCLE, // the normal Circle confirm is intended
+    TAP_RESOLVE_REJECT       // drop the tap without any Circle
+} TapResolution;
+
+static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t0) {
     diag_vm_extents_once(guest);
     // Branch A: Intermission root menu (7 rows on the left).
     uint64_t interm_vt = 0;
@@ -332,7 +344,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
         const double dt = (double)(host_now_us() - t0) * 0.001;
         if (gx < 0.030f || gx > 0.270f) {
             touch_diag("INTERMISSION_MISS gx=%.3f gy=%.3f (outside column) dt=%.2fms", gx, gy, dt);
-            return false;
+            return TAP_RESOLVE_PASS_CIRCLE;
         }
         const float y0 = 191.0f / 1080.0f;
         const float dy = 75.0f / 1080.0f;
@@ -340,26 +352,26 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
         if (row < 0 || row > 6) {
             touch_diag("INTERMISSION_MISS gx=%.3f gy=%.3f row=%d (outside rows) dt=%.2fms", gx, gy, row,
                        dt);
-            return false;
+            return TAP_RESOLVE_PASS_CIRCLE;
         }
         int32_t cur = -1;
         if (!guest_read(guest, OGMD_ADDR_INTERM_ROW, &cur, sizeof(cur)) || cur < 0 || cur > 6) {
             touch_diag("INTERMISSION_ROW_READ_FAIL row=%d cur=%d dt=%.2fms", row, (int)cur, dt);
-            return false;
+            return TAP_RESOLVE_PASS_CIRCLE;
         }
         if (cur == row) {
             touch_diag("INTERMISSION_CONFIRM row=%d dt=%.2fms", row, dt);
-            return false; // already highlighted -> normal CIRCLE confirm
+            return TAP_RESOLVE_PASS_CIRCLE; // already highlighted -> normal CIRCLE confirm
         }
         const int32_t pre = (row > 0) ? (row - 1) : 1;
         const uint32_t dir = (row > 0) ? OGMD_PAD_DOWN : OGMD_PAD_UP;
         if (guest_write(guest, OGMD_ADDR_INTERM_ROW, &pre, sizeof(pre))) {
             ogmd_ios_input_pulse_buttons(dir, 50);
             touch_diag("INTERMISSION_JUMP %d->%d dt=%.2fms", (int)cur, row, dt);
-            return true;
+            return TAP_RESOLVE_HANDLED;
         }
         touch_diag("INTERMISSION_ROW_WRITE_FAIL row=%d cur=%d dt=%.2fms", row, (int)cur, dt);
-        return false; // intermission open: never fall through to map teleport
+        return TAP_RESOLVE_PASS_CIRCLE; // intermission open: never fall through to map teleport
     }
 
     // Branch B & C: tactical map command menus (empty tile 7 items / unit 3..5).
@@ -385,7 +397,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                         if (cur7 == row) {
                             touch_diag("CMD7_CONFIRM row=%d dt=%.2fms", row,
                                        (double)(host_now_us() - t0) * 0.001);
-                            return false;
+                            return TAP_RESOLVE_PASS_CIRCLE;
                         }
                         const int32_t pre = (row > 0) ? (row - 1) : 1;
                         const uint32_t dir = (row > 0) ? OGMD_PAD_DOWN : OGMD_PAD_UP;
@@ -393,12 +405,12 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                             ogmd_ios_input_pulse_buttons(dir, 50);
                             touch_diag("CMD7_JUMP %d->%d dt=%.2fms", (int)cur7, row,
                                        (double)(host_now_us() - t0) * 0.001);
-                            return true;
+                            return TAP_RESOLVE_HANDLED;
                         }
                     }
                 }
                 touch_diag("CMD7_MISS gx=%.3f gy=%.3f cur=%d", gx, gy, (int)cur7);
-                return false; // menu open: do not teleport the cursor behind the menu
+                return TAP_RESOLVE_PASS_CIRCLE; // menu open: do not teleport the cursor behind the menu
             }
 
             // Branch C: unit COMMAND menu (3..5 items), short d-pad step queue.
@@ -414,7 +426,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                         if (cur_u == row) {
                             touch_diag("UNIT_CMD_CONFIRM row=%d dt=%.2fms", row,
                                        (double)(host_now_us() - t0) * 0.001);
-                            return false;
+                            return TAP_RESOLVE_PASS_CIRCLE;
                         }
                         const int delta = row - cur_u;
                         const int steps = delta > 0 ? delta : -delta;
@@ -423,12 +435,12 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                                                         steps, 32, 32);
                             touch_diag("UNIT_CMD_STEP %d->%d (steps=%d) dt=%.2fms", (int)cur_u,
                                        row, steps, (double)(host_now_us() - t0) * 0.001);
-                            return true;
+                            return TAP_RESOLVE_HANDLED;
                         }
                     }
                 }
                 touch_diag("UNIT_CMD_MISS gx=%.3f gy=%.3f cur=%d", gx, gy, (int)cur_u);
-                return false; // unit menu open: do not teleport the cursor behind the menu
+                return TAP_RESOLVE_PASS_CIRCLE; // unit menu open: do not teleport the cursor behind the menu
             }
         }
     }
@@ -437,7 +449,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     // Bottom dialogue-box safe zone: never intercept dialogue-advance taps.
     if (gy >= 0.72f) {
         touch_diag("MAP_SAFEZONE gy=%.3f >= 0.72 (dialogue advance)", gy);
-        return false;
+        return TAP_RESOLVE_PASS_CIRCLE;
     }
 
     CursorPoint cursor;
@@ -447,12 +459,12 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     if (!guest_read(guest, OGMD_ADDR_MAP_CURSOR_X, &cursor, sizeof(cursor))) {
         touch_diag("MAP_CURSOR_READ_FAIL gx=%.3f gy=%.3f range: %s", gx, gy, g_gr_detail);
         diag_extent_for_cursor(guest, OGMD_ADDR_MAP_CURSOR_X);
-        return false;
+        return TAP_RESOLVE_REJECT;
     }
     const float cx = cursor.x, cy = cursor.y, cz = cursor.z;
     if (!is_half_tile(cx) || !is_half_tile(cz) || !isfinite(cy) || fabsf(cy) > 128.0f) {
         touch_diag("MAP_CURSOR_HALF x=%.4f y=%.4f z=%.4f (not a half-tile)", cx, cy, cz);
-        return false;
+        return TAP_RESOLVE_REJECT;
     }
 
     // Cutscene-lock detector: an in-map cutscene that snapped the cursor back to
@@ -463,18 +475,18 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
         fabsf(cx - last_from_x) < 0.05f && fabsf(cz - last_from_z) < 0.05f) {
         last_tp_us = 0;
         touch_diag("MAP_CUTSCENE_LOCK (%.1f,%.1f) -> pass CIRCLE", cx, cz);
-        return false;
+        return TAP_RESOLVE_PASS_CIRCLE;
     }
 
     float vp[16];
     if (!guest_read(guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
         touch_diag("MAP_VP_READ_FAIL gx=%.3f gy=%.3f", gx, gy);
-        return false;
+        return TAP_RESOLVE_REJECT;
     }
     for (int i = 0; i < 16; ++i)
         if (!isfinite(vp[i])) {
             touch_diag("MAP_VP_NONFINITE i=%d gx=%.3f gy=%.3f", i, gx, gy);
-            return false;
+            return TAP_RESOLVE_REJECT;
         }
 
     const float ndc_x = gx * 2.0f - 1.0f;
@@ -492,7 +504,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     const float det = a00 * a11 - a01 * a10;
     if (fabsf(det) < 1e-4f) {
         touch_diag("MAP_VP_DET det=%.7g gx=%.3f gy=%.3f", det, gx, gy);
-        return false;
+        return TAP_RESOLVE_REJECT;
     }
 
     const float wx = (b0 * a11 - a01 * b1) / det;
@@ -501,7 +513,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     if (!isfinite(wx) || !isfinite(wz) || cw <= 1.0f || fabsf(wx) > 256.0f ||
         fabsf(wz) > 256.0f) {
         touch_diag("MAP_PROJECT_INVALID wx=%.3f wz=%.3f cw=%.3f gx=%.3f gy=%.3f", wx, wz, cw, gx, gy);
-        return false;
+        return TAP_RESOLVE_REJECT;
     }
 
     const float tx = floorf(wx) + 0.5f;
@@ -511,7 +523,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     if (fabsf(tx - cx) < 0.15f && fabsf(tz - cz) < 0.15f) {
         touch_diag("MAP_SAME_TILE (%.1f,%.1f) -> pass CIRCLE dt=%.2fms", tx, tz,
                    (double)(host_now_us() - t0) * 0.001);
-        return false;
+        return TAP_RESOLVE_PASS_CIRCLE;
     }
 
     // Both coordinates are committed at one guest input boundary; elevation stays.
@@ -522,7 +534,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
         last_from_z = cz;
         touch_diag("MAP_TELEPORT uv=(%.3f,%.3f) (%.1f,%.1f)->(%.1f,%.1f) dt=%.2fms", gx, gy, cx, cz,
                    tx, tz, (double)(host_now_us() - t0) * 0.001);
-        return true;
+        return TAP_RESOLVE_HANDLED;
     }
     // Record changed before commit; discard the stale command rather than turn
     // it into an unrelated confirm on the current selection.
@@ -530,7 +542,7 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
                (double)(host_now_us() - t0) * 0.001);
     if (g_gr_detail[0])
         touch_diag("MAP_CAS_RANGE_FAIL range: %s", g_gr_detail);
-    return true;
+    return TAP_RESOLVE_HANDLED;
 }
 
 // Provisional iOS scene hint (see header): only report 1 while the guest memory
@@ -673,12 +685,17 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
         return;
     }
     const GuestAccess guest = {context};
-    const bool handled = resolve_tap(&guest, tap.gx, tap.gy, now_us);
-    if (!handled)
+    const TapResolution resolution = resolve_tap(&guest, tap.gx, tap.gy, now_us);
+    // W3102: a map tap whose cursor/projection could not be resolved (2604:
+    // every cursor read was rejected by prot=0x2) is dropped without Circle.
+    // Only the deliberate pass-Circle outcomes keep the normal confirm pulse.
+    if (resolution == TAP_RESOLVE_PASS_CIRCLE)
         ogmd_ios_input_pulse_buttons(OGMD_PAD_CIRCLE, 110);
     pthread_mutex_unlock(&context->vm_mutex);
-    touch_diag("consume %s gx=%.4f gy=%.4f age=%.2fms", handled ? "handled" : "fallback CIRCLE(110ms)",
-               tap.gx, tap.gy, age_ms);
+    const char *outcome = resolution == TAP_RESOLVE_HANDLED ? "handled"
+                          : resolution == TAP_RESOLVE_PASS_CIRCLE ? "fallback CIRCLE(110ms)"
+                                                                  : "reject(no Circle)";
+    touch_diag("consume %s gx=%.4f gy=%.4f age=%.2fms", outcome, tap.gx, tap.gy, age_ms);
 }
 
 bool ogmd_direct_touch_on_tap(float norm_x, float norm_y, int win_w, int win_h) {

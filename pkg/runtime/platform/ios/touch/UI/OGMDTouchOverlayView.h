@@ -13,7 +13,8 @@
 //   touch.delegate = self;
 //   touch.speedMultiplierHandler = ^(NSInteger mult) { ps4_vblank_set_speed((uint32_t)mult); };
 //   touch.displayScaleHandler = ^(NSInteger mode) { /* Metal presenter scale, then publish viewport */ };
-//   touch.frameSampler = ^(void (^done)(const uint8_t *, int, int)) { /* 384x216 RGBA8 of last game frame */ };
+//   touch.frameSampler = ^(void (^done)(const uint8_t *, int, int, OgmdPresentedViewport, uint64_t)) {
+//       /* 384x216 RGBA8 game-content sample + the presented rect of that frame */ };
 //   [hostView addSubview:touch];
 //   [touch setSceneState:scene];  // from the engine's scene classifier (0/1/2)
 //   touch.surfaceFresh = YES;     // NO when the drawable is lost
@@ -27,6 +28,7 @@
 
 #import <UIKit/UIKit.h>
 #include <stdint.h>
+#include "ogmd_viewport.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -63,10 +65,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^speedMultiplierHandler)(NSInteger multiplier);
 
 // Optional: 384x216 RGBA8 (row-major, top-left first) sample of the last
-// presented GAME frame, drawable only, no overlay.  Call `completion` on the
-// main thread.  If nil, single-finger taps fall back to the guest-memory
-// direct-touch path only (no pixel menu classifier, no long-press dialogue probe).
-@property (nonatomic, copy, nullable) void (^frameSampler)(void (^completion)(const uint8_t *_Nullable rgba, int width, int height));
+// presented GAME content, no letterbox bars, no overlay (W3102: the complete
+// picture is mapped once onto the complete sample).  Call `completion` on the
+// main thread.  `viewport`/`viewportRevision` are the presented rectangle and
+// revision of the exact frame the sample came from (map taps with them).
+// If nil, single-finger taps fall back to the guest-memory direct-touch path
+// only (no pixel menu classifier, no long-press dialogue probe).
+@property (nonatomic, copy, nullable) void (^frameSampler)(
+    void (^completion)(const uint8_t *_Nullable rgba, int width, int height,
+                       OgmdPresentedViewport viewport, uint64_t viewportRevision));
 
 // Optional explicit background/foreground calls; the view also listens to the
 // UIApplication notifications itself, so calling these is not required.

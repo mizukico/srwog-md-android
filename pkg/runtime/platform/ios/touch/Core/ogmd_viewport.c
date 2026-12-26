@@ -162,56 +162,32 @@ bool ogmd_viewport_read_into(OgmdPresentedViewport *vp, uint64_t *revision) {
     return ogmd_viewport_valid(&state.viewport);
 }
 
-// ---- whole-surface classifier sample (see ogmd_viewport.h) -----------------
-bool ogmd_touch_sample_content(const OgmdPresentedViewport *vp, int sample_w, int sample_h,
-                               float *x, float *y, float *w, float *h) {
-    if (!ogmd_viewport_valid(vp) || sample_w <= 0 || sample_h <= 0) return false;
-    if (x) *x = (float)vp->left * (float)sample_w / (float)vp->width;
-    if (y) *y = (float)vp->top * (float)sample_h / (float)vp->height;
-    if (w) *w = (float)(vp->right - vp->left) * (float)sample_w / (float)vp->width;
-    if (h) *h = (float)(vp->bottom - vp->top) * (float)sample_h / (float)vp->height;
+// ---- on-demand classifier sample (see ogmd_viewport.h) ---------------------
+bool ogmd_touch_sample_geometry(const OgmdPresentedViewport *vp, int target_w, int target_h,
+                                OgmdTouchSampleGeometry *out) {
+    if (!vp || !out || !ogmd_viewport_valid(vp) || target_w <= 0 || target_h <= 0) return false;
+    // W3102: the game picture fills the complete classifier sample.  The
+    // display-scale rectangle (vp) only decides where the same picture is seen
+    // on screen; it must never shrink or offset the content sample any more.
+    out->dst_x = 0;
+    out->dst_y = 0;
+    out->dst_w = target_w;
+    out->dst_h = target_h;
+    out->u0 = 0.0f;
+    out->v0 = 0.0f;
+    out->u1 = 1.0f;
+    out->v1 = 1.0f;
     return true;
 }
 
-static uint8_t ogmd_bilinear(const uint8_t *src, int src_w, int src_h, float sx, float sy, int c) {
-    int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
-    const float tx = sx - (float)x0, ty = sy - (float)y0;
-    int x1 = x0 + 1, y1 = y0 + 1;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= src_w) x1 = src_w - 1;
-    if (y1 >= src_h) y1 = src_h - 1;
-    if (x0 >= src_w) x0 = src_w - 1;
-    if (y0 >= src_h) y0 = src_h - 1;
-    const uint8_t *p00 = src + ((size_t)y0 * (size_t)src_w + (size_t)x0) * 4;
-    const uint8_t *p10 = src + ((size_t)y0 * (size_t)src_w + (size_t)x1) * 4;
-    const uint8_t *p01 = src + ((size_t)y1 * (size_t)src_w + (size_t)x0) * 4;
-    const uint8_t *p11 = src + ((size_t)y1 * (size_t)src_w + (size_t)x1) * 4;
-    const float a = (float)p00[c] * (1.0f - tx) + (float)p10[c] * tx;
-    const float b = (float)p01[c] * (1.0f - tx) + (float)p11[c] * tx;
-    float v = a * (1.0f - ty) + b * ty;
-    if (v < 0.0f) v = 0.0f;
-    if (v > 255.0f) v = 255.0f;
-    return (uint8_t)(v + 0.5f);
-}
-
-bool ogmd_touch_sample_extract_content(const uint8_t *src, int src_w, int src_h,
-                                       const OgmdPresentedViewport *vp,
-                                       uint8_t *dst, int dst_w, int dst_h) {
-    if (!src || !dst || !ogmd_viewport_valid(vp) || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
-        return false;
-    const float vw = (float)vp->width, vh = (float)vp->height;
-    for (int dy = 0; dy < dst_h; ++dy) {
-        const float v = ((float)dy + 0.5f) / (float)dst_h;
-        const float sy = ((float)vp->top + v * (float)(vp->bottom - vp->top)) * (float)src_h / vh - 0.5f;
-        for (int dx = 0; dx < dst_w; ++dx) {
-            const float u = ((float)dx + 0.5f) / (float)dst_w;
-            const float sx =
-                ((float)vp->left + u * (float)(vp->right - vp->left)) * (float)src_w / vw - 0.5f;
-            uint8_t *o = dst + ((size_t)dy * (size_t)dst_w + (size_t)dx) * 4;
-            for (int c = 0; c < 4; ++c) o[c] = ogmd_bilinear(src, src_w, src_h, sx, sy, c);
-        }
-    }
+bool ogmd_touch_sample_source_coord(int dst_w, int dst_h, int sx, int sy, int frame_w, int frame_h,
+                                    float *fx, float *fy) {
+    if (dst_w <= 0 || dst_h <= 0 || frame_w <= 0 || frame_h <= 0) return false;
+    if (sx < 0 || sy < 0 || sx >= dst_w || sy >= dst_h) return false;
+    // Linear filter at the normalized coordinate (sx+0.5)/dst_w; in texel-centre
+    // convention that is uv * frame - 0.5.  The sampler does this on the GPU.
+    if (fx) *fx = ((float)sx + 0.5f) * (float)frame_w / (float)dst_w - 0.5f;
+    if (fy) *fy = ((float)sy + 0.5f) * (float)frame_h / (float)dst_h - 0.5f;
     return true;
 }
 

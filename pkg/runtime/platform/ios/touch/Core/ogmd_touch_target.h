@@ -79,6 +79,23 @@ void ogmd_touch_target_set_rgba(OgmdTouchTarget *target, const uint8_t *rgba);
 // initial touch; a re-check of a queued map move must pass false.
 int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cursor);
 
+// W3102: single-tap outcome policy for the overlay's sample callback, pure so
+// the host tests pin it without UIKit.  After a classifier sample a BLOCK is
+// terminal (DROP: forget the tap, send no Circle and never call the guest
+// direct-touch resolver); only CONFIRM finishes with a confirm, every other
+// result is deferred (MOVE turns into d-pad steps, PASS goes down its own
+// path).  After the queued map-move recheck, CONFIRM_CIRCLE is returned only
+// when the arrival test reached the destination tile; otherwise DROP.
+typedef enum OgmdTapPlan {
+    OGMD_TAP_PLAN_DROP = 0,
+    OGMD_TAP_PLAN_DEFER,
+    OGMD_TAP_PLAN_FINISH,
+    OGMD_TAP_PLAN_CONFIRM_CIRCLE
+} OgmdTapPlan;
+
+OgmdTapPlan ogmd_touch_target_plan_after_sample(int action);
+OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached);
+
 bool ogmd_touch_target_dialogue_frame(const OgmdTouchTarget *target);
 bool ogmd_touch_target_radar(const OgmdTouchTarget *target);
 bool ogmd_touch_target_under_handle(const OgmdTouchTarget *target);

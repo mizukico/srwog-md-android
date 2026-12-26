@@ -227,9 +227,9 @@ enum { kOGMDMaxTouches = 8, kOGMDWingCount = OGMD_WHEEL_WING_COUNT };
     BOOL _tacticalLive;
     __unsafe_unretained UITouch *_gameTouch;
     BOOL _captureInFlight;
-    // The frame sampler returns the whole presented surface (letterbox bars
-    // included); this holds its game-content rectangle resampled to the
-    // classifier's 384x216 layout for the duration of one sample.
+    // W3102: the frame sampler returns the content-only game picture mapped
+    // once onto the classifier's complete 384x216 layout; this is a direct
+    // copy of that sample for the duration of one tap.
     uint8_t _sampleRGBA[OGMD_TOUCH_SAMPLE_W * OGMD_TOUCH_SAMPLE_H * 4];
 
     // legacy multi-touch forwarding engine (window_android.cpp Touch*)
@@ -1766,6 +1766,11 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 - (void)forwardSinglePassTap {
     if ([self callDirectTouchOnTapAtPoint:_upPoint]) {
         // queued for the root guest pad read
+    } else if (_sceneState == OGMD_SCENE_MAP) {
+        // W3102: a rejected direct resolver on the map must not become an
+        // immediate Circle (the 2604 flag).  The classifier BLOCK path never
+        // reaches here; a map PASS with no direct queue is dropped.
+        fprintf(stderr, "[ios-touch] tap PASS direct rejected on map -> drop (no Circle)\n");
     } else {
         fprintf(stderr, "[ios-touch] tap PASS -> CIRCLE fallback (direct_on_tap rejected)\n");
         [self pressTacticalMask:OGMD_PAD_CIRCLE];
@@ -1859,10 +1864,17 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     }
     _captureInFlight = YES;
     __weak typeof(self) weakSelf = self;
-    self.frameSampler(^(const uint8_t *rgba, int width, int height) {
+    self.frameSampler(^(const uint8_t *rgba, int width, int height, OgmdPresentedViewport viewport,
+                        uint64_t viewportRevision) {
         OGMDTouchOverlayView *s = weakSelf;
         if (!s) return;
-        [s sampleDidCompleteWithRGBA:rgba width:width height:height ticket:ticket retries:retries];
+        [s sampleDidCompleteWithRGBA:rgba
+                               width:width
+                              height:height
+                            viewport:viewport
+                    viewportRevision:viewportRevision
+                              ticket:ticket
+                             retries:retries];
     });
 }
 
@@ -1883,8 +1895,8 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 // (the app's existing PS4_GNM_* diag switch mechanism) and relaunch.  Only a
 // tap the classifier flags MAP + BLOCK is saved, at most 16 PNGs per run, to
 // Documents/PS4Recomp/captures/tap_<epoch_ms>.png.  The 384x216 image is the
-// content sample the classifier consumed (whole presented frame cut with the
-// published viewport, then resampled), RGBA8 -> PNG, top-left first.
+// content-only sample the classifier consumed (W3102: the complete game
+// picture mapped once onto the complete sample), RGBA8 -> PNG, top-left first.
 // ---------------------------------------------------------------------------
 static int OGMDTapSampleCaptureOn(void) {
     const char *v = getenv("PS4_GNM_TOUCH_SAMPLE_CAPTURE");
@@ -1959,6 +1971,8 @@ static int OGMDTapSampleCaptureOn(void) {
 }
 
 - (void)sampleDidCompleteWithRGBA:(const uint8_t *)rgba width:(int)width height:(int)height
+                         viewport:(OgmdPresentedViewport)viewport
+                 viewportRevision:(uint64_t)viewportRevision
                            ticket:(NSInteger)ticket retries:(int)retries {
     _captureInFlight = NO;
     if (ticket != _inputEpoch || _forwarding) return;
@@ -1968,18 +1982,21 @@ static int OGMDTapSampleCaptureOn(void) {
         [self retrySampleTicket:ticket retries:retries];
         return;
     }
-    // The sampler returns the whole presented surface (the display-scale
-    // rectangle plus its black letterbox bars).  The pixel classifier is the
-    // Android 384x216 content layout, so cut the game rectangle out with the
-    // viewport the presenter really published (ogmd_viewport_read) instead of
-    // the old 16:9 window formula.
+    // W3102: the sampler returns the content-only game picture: the complete
+    // source frame mapped once onto the complete 384x216 sample.  It is
+    // already the Android classifier layout; copy it without a second
+    // resample.  The viewport delivered with it is the presented rectangle of
+    // that exact frame.  Refuse a sample whose geometry was superseded while
+    // the GPU work completed and ask for a fresh one.
     const OgmdPresentedTouch presented = ogmd_viewport_read();
-    if (!ogmd_viewport_valid(&presented.viewport) ||
-        !ogmd_touch_sample_extract_content(rgba, width, height, &presented.viewport, _sampleRGBA,
-                                           OGMD_TOUCH_SAMPLE_W, OGMD_TOUCH_SAMPLE_H)) {
+    if (!ogmd_viewport_valid(&viewport) || !ogmd_viewport_equal(&presented.viewport, &viewport) ||
+        viewportRevision != presented.revision) {
+        fprintf(stderr, "[ios-touch] tap sample stale viewport sample_rev=%llu now_rev=%llu\n",
+                (unsigned long long)viewportRevision, (unsigned long long)presented.revision);
         [self retrySampleTicket:ticket retries:retries];
         return;
     }
+    memcpy(_sampleRGBA, rgba, (size_t)OGMD_TOUCH_SAMPLE_W * OGMD_TOUCH_SAMPLE_H * 4);
     ogmd_touch_target_set_rgba(_target, _sampleRGBA);
 
     if (_checkingHold) {
@@ -1990,6 +2007,16 @@ static int OGMDTapSampleCaptureOn(void) {
     if (_confirmTile) {
         // The map may have scrolled, an event may have started or the cursor
         // may be blocked.  Never confirm an unrelated selection.
+        // W3102: recompute the tile with the viewport of this sampled frame so
+        // a display-scale change during the move cannot confirm a stale tile.
+        const CGSize size = self.bounds.size;
+        if (size.width > 0.0 && size.height > 0.0) {
+            _tileX = -1;
+            _tileY = -1;
+            ogmd_touch_sample_tile(&viewport, (float)(_fingerPoint.x / size.width),
+                                   (float)(_fingerPoint.y / size.height), OGMD_TOUCH_SAMPLE_W,
+                                   OGMD_TOUCH_SAMPLE_H, &_tileX, &_tileY);
+        }
         const int tileAction = ogmd_touch_target_tap(_target, _tileX, _tileY, false);
         const BOOL reached = _target->on_map &&
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
@@ -2003,7 +2030,11 @@ static int OGMDTapSampleCaptureOn(void) {
             return;
         }
         _confirmTile = NO;
-        if (reached) [self pressTacticalMask:OGMD_PAD_CIRCLE];
+        // W3102 policy: a queued map move confirms only when its arrival
+        // recheck reached the destination tile.
+        if (ogmd_touch_target_plan_after_move_recheck(_target->on_map, reached) ==
+            OGMD_TAP_PLAN_CONFIRM_CIRCLE)
+            [self pressTacticalMask:OGMD_PAD_CIRCLE];
         return;
     }
     if (!_upPresent && !_wheelFallback) return;
@@ -2016,7 +2047,7 @@ static int OGMDTapSampleCaptureOn(void) {
     if (size.width <= 0.0 || size.height <= 0.0) return;
     _tileX = -1;
     _tileY = -1;
-    ogmd_touch_sample_tile(&presented.viewport, (float)(_fingerPoint.x / size.width),
+    ogmd_touch_sample_tile(&viewport, (float)(_fingerPoint.x / size.width),
                            (float)(_fingerPoint.y / size.height), OGMD_TOUCH_SAMPLE_W,
                            OGMD_TOUCH_SAMPLE_H, &_tileX, &_tileY);
     const int action = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
@@ -2026,9 +2057,8 @@ static int OGMDTapSampleCaptureOn(void) {
             _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
             OGMDActionName(action), (long)_sceneState, _target->dx, _target->dy,
             ogmd_touch_target_radar(_target) ? 1 : 0, _target->map_best, (double)_fingerPoint.x,
-            (double)_fingerPoint.y, (double)size.width, (double)size.height, presented.viewport.left,
-            presented.viewport.top, presented.viewport.right, presented.viewport.bottom,
-            presented.viewport.width, presented.viewport.height);
+            (double)_fingerPoint.y, (double)size.width, (double)size.height, viewport.left,
+            viewport.top, viewport.right, viewport.bottom, viewport.width, viewport.height);
     // A weak pulse can hide the cursor for a frame.  A retry must never
     // confirm a different menu or fall through to direct touch.
     if (_retryMenu != OGMD_MENU_NONE && _target->menu != (OgmdTouchMenu)_retryMenu) {
@@ -2046,17 +2076,16 @@ static int OGMDTapSampleCaptureOn(void) {
         [self scheduleResampleAfterMs:35.0 epoch:ticket queueGen:_queueGen];
         return;
     }
-    if (action == OGMD_HIT_CONFIRM) {
+    // W3102 policy: a BLOCK is dropped (no Circle, no guest direct touch).
+    const OgmdTapPlan plan = ogmd_touch_target_plan_after_sample(action);
+    if (plan == OGMD_TAP_PLAN_FINISH) {
         // A second tap should never accept the next dialog as well.
         ogmd_tap_sequence_confirmed(&_taps);
         [self finishAction:action];
-    } else if (action == OGMD_HIT_BLOCK) {
-        // W3086: an on-map BLOCK means the picture classifier saw the radar but
-        // could not resolve the cursor (iOS sampling gamma/resample differs from
-        // Android's PixelCopy).  Android just forgets this tap; on iOS give the
-        // guest-memory direct-tap resolver a chance first.  It uses the
-        // published viewport + guest view-projection, so it can still teleport
-        // to the tapped tile, or its own gate falls back to CIRCLE.
+    } else if (plan == OGMD_TAP_PLAN_DROP) {
+        // W3102: Android just forgets a BLOCK.  No guest-memory direct touch and
+        // no Circle pulse: a map tap the picture classifier could not resolve
+        // must never turn into an immediate confirm.
         if (_target->on_map) {
             // W3093: default-on pixel statistics of the content sample; the PNG
             // dump is opt-in via PS4_GNM_TOUCH_SAMPLE_CAPTURE=1 (diag.env).
@@ -2064,8 +2093,7 @@ static int OGMDTapSampleCaptureOn(void) {
             [self captureTapSampleIfEnabled];
         }
         if (_target->on_map && _upPresent) {
-            fprintf(stderr, "[ios-touch] tap BLOCK(on_map) -> direct_on_tap fallback\n");
-            [self forwardSinglePassTap];
+            fprintf(stderr, "[ios-touch] tap BLOCK(on_map) -> forget (no Circle, no direct)\n");
         }
         [self forgetTactical];
     } else {
@@ -2297,8 +2325,12 @@ static int OGMDTapSampleCaptureOn(void) {
         if (_fwdTaps >= 2) {
             ogmd_ios_input_pulse_buttons(OGMD_PAD_CROSS, 110); // two-finger tap = Cancel
         } else if (_fwdTaps == 1) {
-            if (![self callDirectTouchOnTapAtPoint:p])
-                ogmd_ios_input_pulse_buttons(OGMD_PAD_CIRCLE, 110);
+            if (![self callDirectTouchOnTapAtPoint:p]) {
+                if (_sceneState == OGMD_SCENE_MAP)
+                    fprintf(stderr, "[ios-touch] forwarded tap direct rejected on map -> drop (no Circle)\n");
+                else
+                    ogmd_ios_input_pulse_buttons(OGMD_PAD_CIRCLE, 110);
+            }
         }
     }
     _fwdTaps = 0;

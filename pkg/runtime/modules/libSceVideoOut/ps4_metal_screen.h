@@ -125,14 +125,25 @@ void ps4_metal_screen_set_display_scale(int mode);
 int ps4_metal_screen_display_scale(void);
 
 #ifdef __OBJC__
+#include "ogmd_viewport.h"
+
+typedef void (^Ps4MetalFrameSampleCompletion)(const uint8_t *rgba, int width, int height,
+                                              OgmdPresentedViewport viewport,
+                                              uint64_t viewport_revision);
+
 // iOS only: on-demand sample of the picture the game last presented, for the
-// touch pixel classifier.  384x216 RGBA8, row-major, top-left first, the whole
-// presented surface (display-scale rectangle plus its black letterbox bars),
-// output gamma applied, no HUD and no UIKit overlay.  `completion` runs on the
-// main thread exactly once per call, with a pointer valid only during the
-// call; it is NULL when no frame could be sampled within the request's budget.
-// Nothing is sampled without a request and no bytes are written to disk.
-void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *rgba, int width, int height));
+// touch pixel classifier.  W3102: 384x216 RGBA8, row-major, top-left first,
+// the complete GAME PICTURE alone, mapped linearly once from the presented
+// source frame onto the complete sample (no letterbox bars, no second resample).
+// Output gamma applied, no HUD and no UIKit overlay.  viewport is the presented
+// rectangle of the exact frame that was sampled (drawable pixels) and
+// viewport_revision is the revision its geometry was/will be published with;
+// the touch layer maps taps into the sample with that viewport.
+// `completion` runs on the main thread exactly once per call, with a pointer
+// valid only during the call; rgba is NULL when no frame could be sampled
+// within the request's budget.  Nothing is sampled without a request and no
+// bytes are written to disk.
+void ps4_metal_screen_sample_frame(Ps4MetalFrameSampleCompletion completion);
 #endif
 
 #ifdef __cplusplus
