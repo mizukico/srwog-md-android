@@ -224,17 +224,8 @@ enum { kOGMDMaxTouches = 8, kOGMDWingCount = OGMD_WHEEL_WING_COUNT };
     NSInteger _tacticalTouchCount; // fingers currently routed to game area
     CGFloat _rippleX, _rippleY, _rippleProgress;
     BOOL _rippleActive;
-    CGFloat _backProgress;
-    BOOL _backActive;
-    NSString *_backLabel;
-
-    // left-edge back gesture
-    __unsafe_unretained UITouch *_backCandidate;
-    CGPoint _backStart;
-    BOOL _backTriggered;
 
     // timers / animation
-    NSInteger _lastBackMs;
     NSInteger _autoSkipToken;
     NSInteger _beaconToken;
     NSInteger _anchorRecessToken;
@@ -318,9 +309,7 @@ static void ogmd_h_diag(void *user, const char *line) {
                                     valueOptions:NSPointerFunctionsStrongMemory];
     _padIds = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory
                                    valueOptions:NSPointerFunctionsStrongMemory];
-    _backLabel = @"◄ 返回";
     _fwdGestureMult = 1.0f; // ps4_android_set_gesture_sensitivity(1) in MainActivity.onCreate
-    _lastBackMs = -1;
     _surfaceFresh = YES;
     _active = YES;
     _nextPadId = 1;
@@ -453,7 +442,7 @@ static void ogmd_h_diag(void *user, const char *line) {
     // the wheel is settled open); the link only needs to run while a value is
     // actually moving.
     const BOOL wheelMoving = _wheelVisible && (_wheelOpening ? _wheelOpenProgress < 1.0 : _wheelOpenProgress > 0.0);
-    const BOOL need = wheelMoving || _wheelHoldingHub || _wheelSnapActive || _beaconActive || _rippleActive || _backActive;
+    const BOOL need = wheelMoving || _wheelHoldingHub || _wheelSnapActive || _beaconActive || _rippleActive;
     if (need && _displayLink == nil) {
         _lastLinkTime = CACurrentMediaTime();
         _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayTick)];
@@ -513,11 +502,6 @@ static void ogmd_h_diag(void *user, const char *line) {
     if (_rippleActive) {
         _rippleProgress += dt / 0.165;
         if (_rippleProgress >= 1.0) { _rippleProgress = 1.0; _rippleActive = NO; }
-        changed = YES;
-    }
-    if (_backActive) {
-        _backProgress += dt / 0.46;
-        if (_backProgress >= 1.0) { _backProgress = 1.0; _backActive = NO; }
         changed = YES;
     }
     if (changed) [self redraw];
@@ -778,7 +762,7 @@ static void ogmd_vpad_sink(void *user, int buttons, float lx, float ly, float rx
 }
 
 // ---------------------------------------------------------------------------
-// Right-edge handle swipe zone, workshop, badges, gauge, left-edge back
+// Right-edge handle swipe zone, workshop, badges, gauge
 // ---------------------------------------------------------------------------
 - (CGRect)handleZoneRect {
     const CGFloat w = (_sceneState != OGMD_SCENE_HIDDEN) ? 72.0 : 52.0;
@@ -898,66 +882,12 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 }
 
 // ---------------------------------------------------------------------------
-// Back (Cancel), slide-from-left-edge and double-back-to-background
+// Back (Cancel) lives on the two-finger tap -> CROSS path and in the wheel's
+// and save picker's own back handling.  The iOS-only left-edge swipe that
+// used to live here (28 pt edge candidate -> CROSS pulse + "◄ 返回" pull tab
+// + double-back background request) was removed: on iOS the left edge is the
+// implicit stick's resting thumb zone and the gesture fired by accident.
 // ---------------------------------------------------------------------------
-- (void)triggerBackTabFeedback:(NSString *)label {
-    _backLabel = label ?: @"◄ 返回";
-    _backProgress = 0.0;
-    _backActive = YES;
-    [self ensureDisplayLink];
-    [self redraw];
-}
-
-- (void)handleSystemBack {
-    if (_pickerVisible) {
-        [self pickerBack];
-        return;
-    }
-    [self cancelTacticalInput];
-    if ([self wheelShowingOrOpening]) {
-        _lastBackMs = -1;
-        if (_wheelConfirmExit) {
-            _wheelConfirmExit = NO;
-            [self updateCoachBar:[self wheelShowingOrOpening]];
-        } else {
-            [self closeRadial];
-        }
-        [self redraw];
-        return;
-    }
-    [self markGestureLearned:OGMD_GESTURE_BACK];
-    const NSInteger now = (NSInteger)OGMDNowMs();
-    if (_lastBackMs >= 0 && (now - _lastBackMs) < 2000) {
-        _lastBackMs = -1;
-        id<OGMDTouchOverlayViewDelegate> d = self.delegate;
-        if ([d respondsToSelector:@selector(touchOverlayDidRequestBackground:)])
-            [d touchOverlayDidRequestBackground:self];
-        return;
-    }
-    _lastBackMs = now;
-    if (!_gamepadAttached) [self triggerBackTabFeedback:@"◄ 返回"];
-    ogmd_ios_input_pulse_buttons(OGMD_PAD_CROSS, 120);
-}
-
-// Returns YES when the event was consumed as a back swipe.
-- (BOOL)tryBackSwipeWithTouch:(UITouch *)touch phase:(NSInteger)phase {
-    // phase 0 = moved, 1 = ended/cancelled
-    if (touch != _backCandidate) return NO;
-    if (_backTriggered) return YES;
-    const CGPoint p = [touch locationInView:self];
-    const CGFloat dx = p.x - _backStart.x, dy = p.y - _backStart.y;
-    if (dx > 28.0 && fabs(dx) > fabs(dy)) {
-        _backTriggered = YES;
-        [self cancelTacticalInput];
-        [self handleSystemBack];
-        return YES;
-    }
-    if (phase == 1) {
-        _backCandidate = nil;
-        return NO;
-    }
-    return NO;
-}
 
 // ---------------------------------------------------------------------------
 // Radial wheel open/close, hold, drag, selection (MainActivity.RadialCommandView)
@@ -1031,7 +961,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 
 - (void)openRadial {
     [self cancelTacticalInput];
-    _lastBackMs = -1;
     _anchorRecessToken++;
     if (_beaconActive) [self dismissBeacon];
     [self markGestureLearned:OGMD_GESTURE_RADIAL];
@@ -1347,7 +1276,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     [self cancelTacticalInput];
     [self.gamepad clearAllInputs];
     [self closeAllPanelsImmediate];
-    _lastBackMs = -1;
     ogmd_direct_touch_set_suppressed(true);
     self.gamepad.pickerActive = YES;
     ogmd_save_model_begin(&_picker, snapshot);
@@ -1518,7 +1446,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     _background = YES;
     _autoSkipToken++;
     _anchorRecessToken++;
-    _lastBackMs = -1;
     _trackGameplayTouch = NO;
     [self cancelTacticalInput];
     [self.gamepad clearAllInputs];
@@ -2299,11 +2226,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
             }
             _tacticalTouchCount++;
 
-            if (_backCandidate == nil && p.x <= 28.0) {
-                _backCandidate = touch;
-                _backStart = p;
-                _backTriggered = NO;
-            }
             if (_forwarding) {
                 [self addForwardTouch:touch atPoint:p timeMs:tms];
             } else if (_suppressContact) {
@@ -2379,7 +2301,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
                 _trackMoved = YES;
                 [self markGestureLearned:OGMD_GESTURE_DRAG];
             }
-            if ([self tryBackSwipeWithTouch:touch phase:0]) break;
             if (_forwarding) {
                 [self forwardTouchMoved:touch];
             } else if (touch == _gameTouch && _tacticalLive) {
@@ -2496,12 +2417,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
                 }
                 _trackGameplayTouch = NO;
             }
-            if (touch == _backCandidate) {
-                const BOOL triggered = _backTriggered;
-                _backCandidate = nil;
-                _backTriggered = NO;
-                if (triggered) break;
-            }
             if (_forwarding) {
                 [self forwardTouchEnded:touch cancelled:NO atPoint:p];
             } else if (_suppressContact) {
@@ -2568,10 +2483,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
             break;
         case OGMDRouteTactical: {
             if (_tacticalTouchCount > 0) _tacticalTouchCount--;
-            if (touch == _backCandidate) {
-                _backCandidate = nil;
-                _backTriggered = NO;
-            }
             [self cancelTacticalInput];
             if (_tacticalTouchCount == 0) _trackGameplayTouch = NO;
             break;
@@ -2787,7 +2698,7 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
 }
 
 // ---------------------------------------------------------------------------
-// Tactile feedback: tap ripple + left-edge back pull-tab + right-edge handle
+// Tactile feedback: tap ripple + right-edge handle
 // ---------------------------------------------------------------------------
 - (void)drawFeedbackLayer:(CGContextRef)ctx {
     if (_rippleActive && _rippleProgress < 0.999) {
@@ -2804,42 +2715,6 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
         og_line(ctx, _rippleX + armIn, _rippleY, _rippleX + armOut, _rippleY);
         og_line(ctx, _rippleX, _rippleY - armOut, _rippleX, _rippleY - armIn);
         og_line(ctx, _rippleX, _rippleY + armIn, _rippleX, _rippleY + armOut);
-    }
-    if (_backActive && _backProgress > 0.01) {
-        // Android ValueAnimator.ofFloat(0,1,1,0) over 460 ms.
-        const CGFloat raw = _backProgress;
-        const CGFloat p = raw < 0.45 ? raw / 0.45 : (raw < 0.62 ? 1.0 : MAX(0.0, 1.0 - (raw - 0.62) / 0.38));
-        if (p > 0.01) {
-            const CGFloat textW = OGMDTextWidth(_backLabel, 14.0, YES);
-            const CGFloat tabW = MAX(72.0, textW + 26.0), tabH = 34.0;
-            const CGFloat cy = self.bounds.size.height * 0.5;
-            const CGFloat tx = -tabW * (1.0 - p), top = cy - tabH * 0.5, bot = cy + tabH * 0.5;
-            const CGFloat notch = 9.0;
-            CGMutablePathRef path = CGPathCreateMutable();
-            CGPathMoveToPoint(path, NULL, tx, top);
-            CGPathAddLineToPoint(path, NULL, tx + tabW - notch, top);
-            CGPathAddLineToPoint(path, NULL, tx + tabW, top + notch);
-            CGPathAddLineToPoint(path, NULL, tx + tabW, bot - notch);
-            CGPathAddLineToPoint(path, NULL, tx + tabW - notch, bot);
-            CGPathAddLineToPoint(path, NULL, tx, bot);
-            CGPathCloseSubpath(path);
-            CGContextAddPath(ctx, path);
-            CGContextSetFillColorWithColor(ctx, OGMDColorAlpha(OGMD_PLATE_SOFT_BOTTOM & 0xffffff, p * 0.80).CGColor);
-            CGContextFillPath(ctx);
-            CGContextAddPath(ctx, path);
-            CGContextSetStrokeColorWithColor(ctx, OGMDColorAlpha(OGMD_BORDER, p * 185.0 / 255.0).CGColor);
-            CGContextSetLineWidth(ctx, 1.1);
-            CGContextStrokePath(ctx);
-            CGPathRelease(path);
-            const CGFloat textH = [_backLabel sizeWithAttributes:@{NSFontAttributeName : OGMDFont(14.0, YES)}].height;
-            [_backLabel drawInRect:CGRectMake(tx + 12.0, cy - textH * 0.5, textW + 4.0, textH)
-                   withAttributes:@{
-                       NSFontAttributeName : OGMDFont(14.0, YES),
-                       NSForegroundColorAttributeName : OGMDColorAlpha(OGMD_TEXT, p * 238.0 / 255.0),
-                       NSParagraphStyleAttributeName : og_paragraph(NSTextAlignmentLeft, NSLineBreakByClipping),
-                       NSShadowAttributeName : og_text_shadow()
-                   }];
-        }
     }
 }
 
@@ -3022,7 +2897,7 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
 
 - (void)drawCoachBar:(CGContextRef)ctx {
     if (!_coachVisible) return;
-    static NSString *items[4] = {@"單指點選確認", @"按住拖曳搖桿", @"左緣滑動返回", @"右緣指令盤"};
+    static NSString *items[4] = {@"單指點選確認", @"按住拖曳搖桿", @"雙指點按取消", @"右緣指令盤"};
     const CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     const CGFloat h = 24.0;
     const CGFloat top = H - 8.0 - h;
