@@ -160,6 +160,42 @@ static void ios_crash_log_signal(int sig, const siginfo_t *si, const void *ucont
   const ssize_t ignored_stderr = write(STDERR_FILENO, line, n);
   (void)ignored_stderr;
 }
+
+// Previous dispositions for the four fatal signals, saved on the first install (from +load).
+// Later re-installs see our own handler again and keep the original saved disposition.
+static const int g_ios_crash_signals[4] = {SIGSEGV, SIGBUS, SIGTRAP, SIGILL};
+static struct sigaction g_ios_old_crash_action[4];
+static int g_ios_old_crash_action_valid[4];
+
+static int ios_crash_signal_slot(int sig) {
+  for (int i = 0; i < 4; i++)
+    if (g_ios_crash_signals[i] == sig) return i;
+  return -1;
+}
+
+// Called at the end of crash_handler after crash.log and runtime.log have the report: put the
+// old disposition back (or SIG_DFL if it was SIG_IGN) and re-raise the signal. raise() leaves
+// the signal pending while this handler is active; returning from the handler lets the kernel
+// deliver it under the restored disposition, so iOS can write the system .ips report. We
+// deliberately do not _exit(1) here: that would swallow the signal and prevent the .ips.
+// If the old disposition was a real handler it runs now (chain); otherwise SIG_DFL kills us.
+static void ios_crash_reraise_signal(int sig) {
+  const int slot = ios_crash_signal_slot(sig);
+  struct sigaction restore;
+  memset(&restore, 0, sizeof restore);
+  restore.sa_handler = SIG_DFL;
+  sigemptyset(&restore.sa_mask);
+  if (slot >= 0 && g_ios_old_crash_action_valid[slot]) restore = g_ios_old_crash_action[slot];
+  if (!(restore.sa_flags & SA_SIGINFO) && restore.sa_handler == SIG_IGN) {
+    // Ignoring would just resume the faulting instruction; force the default action.
+    memset(&restore, 0, sizeof restore);
+    restore.sa_handler = SIG_DFL;
+    sigemptyset(&restore.sa_mask);
+  }
+  sigaction(sig, &restore, NULL);
+  raise(sig);
+  // Return: the pending signal is delivered as this handler returns.
+}
 #endif
 
 // The host thread the crash handler runs on, and what brought the signal. A fault is delivered to
@@ -465,11 +501,13 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
   }
 #endif
 #endif
-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
+#if defined(__ANDROID__)
   // Avoid __cxa_finalize/atexit here: Android render threads may still lock mutexes that exit
-  // handlers destroy, producing a misleading "destroyed mutex" abort after the real fault; on
-  // iOS an atexit handler can likewise block on a lock the faulting thread held.
+  // handlers destroy, producing a misleading "destroyed mutex" abort after the real fault.
   _exit(1);
+#elif defined(__APPLE__) && TARGET_OS_IOS
+  // Restore the old disposition / SIG_DFL and re-raise so the OS still writes its .ips report.
+  ios_crash_reraise_signal(sig);
 #else
   exit(1);
 #endif
@@ -632,10 +670,21 @@ void recomp_install_crash_handler(void) {
   struct sigaction sa = {0};
   sa.sa_flags = SA_SIGINFO;
   sa.sa_sigaction = crash_handler;
+#if defined(__APPLE__) && TARGET_OS_IOS
+  for (int i = 0; i < 4; i++) {
+    struct sigaction old;
+    memset(&old, 0, sizeof old);
+    if (sigaction(g_ios_crash_signals[i], &sa, &old) == 0 && !g_ios_old_crash_action_valid[i]) {
+      g_ios_old_crash_action[i] = old;
+      g_ios_old_crash_action_valid[i] = 1;
+    }
+  }
+#else
   sigaction(SIGSEGV, &sa, NULL);
   sigaction(SIGBUS, &sa, NULL);
   sigaction(SIGTRAP, &sa, NULL);
   sigaction(SIGILL, &sa, NULL);
+#endif
 }
 
 GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,

@@ -99,8 +99,37 @@ void ps4_ios_probe_log(const char *fmt, ...) {
     fprintf(stderr, "[ios-probe] t=%llums %s\n", (unsigned long long)ps4_ios_probe_elapsed_ms(), message);
 }
 
+// Test-only fault injection. OGMD_IOS_BOOT_FAULT is a comma-separated list of stage names
+// ("pre_main", "didFinishLaunching", "bootGuest_start", "sceneActive", "metal_first_flip",
+// "metal_first_presented", ...); the first time a listed stage is reached this raises SIGSEGV
+// so a real device can prove boot.log/crash.log and the system .ips path. Unset by default.
+static int ps4_ios_fault_requested(const char *stage) {
+    const char *list = getenv("OGMD_IOS_BOOT_FAULT");
+    if (!list || !list[0] || !stage) return 0;
+    const size_t want = strlen(stage);
+    const char *p = list;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        const char *q = p;
+        while (*q && *q != ',') q++;
+        size_t len = (size_t)(q - p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len == want && strncmp(p, stage, want) == 0) return 1;
+        p = q;
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
+static void ps4_ios_fault_inject(const char *stage) {
+    if (!ps4_ios_fault_requested(stage)) return;
+    ps4_ios_probe_log("fault_injection stage=%s action=raise(SIGSEGV) env=OGMD_IOS_BOOT_FAULT", stage);
+    raise(SIGSEGV);
+}
+
 void ps4_ios_probe_stage(const char *stage) {
     ps4_ios_probe_log("stage=%s", stage ? stage : "(null)");
+    ps4_ios_fault_inject(stage);
 }
 
 void ps4_ios_probe_error(const char *fmt, ...) {
@@ -290,6 +319,23 @@ static char g_ios_early_log_dir[PATH_MAX];
 static char g_ios_early_boot_log[PATH_MAX];
 static char g_ios_early_runtime_log[PATH_MAX];
 static char g_ios_early_crash_log[PATH_MAX];
+static int g_ios_early_logs_fallback;
+static int g_ios_early_logs_errno;
+static char g_ios_early_primary_log_dir[PATH_MAX];
+
+// The NSException handler is installed from the earliest initializer (main calls this again, a
+// no-op after the first call). Remember the previously installed handler so ours can chain to
+// it after writing crash.log; returning lets Foundation continue its normal uncaught flow.
+static NSUncaughtExceptionHandler *g_ios_previous_exception_handler;
+static int g_ios_exception_handler_installed;
+
+static void ps4_ios_install_exception_handler(void) {
+    if (g_ios_exception_handler_installed) return;
+    g_ios_exception_handler_installed = 1;
+    NSUncaughtExceptionHandler *previous = NSGetUncaughtExceptionHandler();
+    if (previous != &ps4_ios_uncaught_exception_handler) g_ios_previous_exception_handler = previous;
+    NSSetUncaughtExceptionHandler(&ps4_ios_uncaught_exception_handler);
+}
 
 static void ps4_ios_early_mkdir_p(const char *path) {
     char tmp[PATH_MAX];
@@ -318,6 +364,21 @@ static void ps4_ios_early_append(const char *path, const char *line) {
     close(fd);
 }
 
+static int ps4_ios_early_open_log_pair(const char *dir, char *boot_path, size_t boot_cap,
+                                       char *runtime_path, size_t runtime_cap) {
+    ps4_ios_early_mkdir_p(dir);
+    const int nb = snprintf(boot_path, boot_cap, "%s/boot.log", dir);
+    const int nr = snprintf(runtime_path, runtime_cap, "%s/runtime.log", dir);
+    if (nb <= 0 || (size_t)nb >= boot_cap || nr <= 0 || (size_t)nr >= runtime_cap) return 0;
+    int fd = open(boot_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return 0;
+    close(fd);
+    fd = open(runtime_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
 static void ps4_ios_early_init(void) {
     if (g_ios_early_initialized) return;
     g_ios_early_initialized = 1;
@@ -331,47 +392,119 @@ static void ps4_ios_early_init(void) {
         char data[PATH_MAX];
         const int nd = snprintf(docs, sizeof docs, "%s/Documents", home);
         const int na = snprintf(data, sizeof data, "%s/Documents/PS4Recomp", home);
-        const int nl = snprintf(g_ios_early_log_dir, sizeof g_ios_early_log_dir, "%s/logs", data);
-        const int nb = snprintf(g_ios_early_boot_log, sizeof g_ios_early_boot_log, "%s/boot.log",
-                                g_ios_early_log_dir);
-        const int nr = snprintf(g_ios_early_runtime_log, sizeof g_ios_early_runtime_log, "%s/runtime.log",
-                                g_ios_early_log_dir);
+        const int nl = snprintf(g_ios_early_primary_log_dir, sizeof g_ios_early_primary_log_dir,
+                                "%s/logs", data);
         if (nd > 0 && (size_t)nd < sizeof docs && na > 0 && (size_t)na < sizeof data &&
-            nl > 0 && (size_t)nl < sizeof g_ios_early_log_dir && nb > 0 &&
-            (size_t)nb < sizeof g_ios_early_boot_log && nr > 0 &&
-            (size_t)nr < sizeof g_ios_early_runtime_log) {
+            nl > 0 && (size_t)nl < sizeof g_ios_early_primary_log_dir) {
             ps4_ios_early_mkdir_p(docs);
             ps4_ios_early_mkdir_p(data);
-            ps4_ios_early_mkdir_p(g_ios_early_log_dir);
-            have_logs = 1;
 
             // The runtime's crash handler resolves its crash.log from this variable. Setting it
             // here (only if the launch environment did not) gives early crashes a path too.
             if (!getenv("PS4RECOMP_DATA_DIR") || !getenv("PS4RECOMP_DATA_DIR")[0])
                 setenv("PS4RECOMP_DATA_DIR", data, 1);
 
-            char line[1024];
-            const int n = snprintf(line, sizeof line,
-                                   "[ios-probe] boot pre-main t=%llums pid=%d home=%s runtimeLog=%s\n",
-                                   (unsigned long long)ps4_ios_probe_elapsed_ms(), (int)getpid(), home,
-                                   g_ios_early_runtime_log);
-            if (n > 0) ps4_ios_early_append(g_ios_early_boot_log, line);
-
-            // Redirect stdout/stderr directly to runtime.log before anything else in this
-            // initializer can print. main's ps4_ios_open_log() opens the same file again.
-            const int lfd = open(g_ios_early_runtime_log, O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (lfd >= 0) {
-                dup2(lfd, STDOUT_FILENO);
-                dup2(lfd, STDERR_FILENO);
-                if (lfd > STDERR_FILENO) close(lfd);
-                const int m = snprintf(line, sizeof line,
-                                       "[ios-probe] boot pre-main-stderr t=%llums pid=%d\n",
-                                       (unsigned long long)ps4_ios_probe_elapsed_ms(), (int)getpid());
-                if (m > 0) {
-                    const size_t len = (size_t)m < sizeof line ? (size_t)m : sizeof line - 1;
-                    const ssize_t ignored = write(STDERR_FILENO, line, len);
+            have_logs = ps4_ios_early_open_log_pair(g_ios_early_primary_log_dir,
+                                                    g_ios_early_boot_log, sizeof g_ios_early_boot_log,
+                                                    g_ios_early_runtime_log,
+                                                    sizeof g_ios_early_runtime_log);
+            if (have_logs) {
+                snprintf(g_ios_early_log_dir, sizeof g_ios_early_log_dir, "%s",
+                         g_ios_early_primary_log_dir);
+            } else {
+                // Never fail silently. Try a visible sibling directory inside Documents first,
+                // then Library/Caches and tmp; record the failure in the fallback log and keep
+                // stderr-only as the last resort.
+                g_ios_early_logs_errno = errno;
+                static const char *const kFallbacks[] = {
+                    "Documents/PS4Recomp-logs",
+                    "Library/Caches/PS4Recomp/logs",
+                    "tmp/PS4Recomp-logs",
+                };
+                char candidate[PATH_MAX];
+                for (size_t i = 0; i < sizeof kFallbacks / sizeof kFallbacks[0]; i++) {
+                    const int n = snprintf(candidate, sizeof candidate, "%s/%s", home, kFallbacks[i]);
+                    if (n <= 0 || (size_t)n >= sizeof candidate) continue;
+                    if (ps4_ios_early_open_log_pair(candidate, g_ios_early_boot_log,
+                                                    sizeof g_ios_early_boot_log,
+                                                    g_ios_early_runtime_log,
+                                                    sizeof g_ios_early_runtime_log)) {
+                        snprintf(g_ios_early_log_dir, sizeof g_ios_early_log_dir, "%s", candidate);
+                        have_logs = 1;
+                        g_ios_early_logs_fallback = 1;
+                        break;
+                    }
+                }
+                if (have_logs) {
+                    char errline[PATH_MAX + 320];
+                    snprintf(errline, sizeof errline,
+                             "[ios-probe] ERROR boot logs_dir_unavailable primary=%s errno=%d (%s) "
+                             "fallback=%s\n",
+                             g_ios_early_primary_log_dir, g_ios_early_logs_errno,
+                             strerror(g_ios_early_logs_errno), g_ios_early_log_dir);
+                    ps4_ios_early_append(g_ios_early_boot_log, errline);
+                } else {
+                    char errline[PATH_MAX + 320];
+                    snprintf(errline, sizeof errline,
+                             "[ios-probe] ERROR boot logs_dir_unavailable primary=%s errno=%d (%s) "
+                             "fallback=(none) stderr-only\n",
+                             g_ios_early_primary_log_dir, g_ios_early_logs_errno,
+                             strerror(g_ios_early_logs_errno));
+                    const ssize_t ignored = write(STDERR_FILENO, errline, strlen(errline));
                     (void)ignored;
                 }
+            }
+        } else {
+            const char msg[] =
+                "[ios-probe] ERROR boot logs_dir_unavailable home path too long (stderr-only)\n";
+            const ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+            (void)ignored;
+        }
+    } else {
+        const char msg[] =
+            "[ios-probe] ERROR boot HOME is unset; cannot create Documents/PS4Recomp/logs "
+            "(stderr-only)\n";
+        const ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+        (void)ignored;
+    }
+
+    if (have_logs) {
+        // If the primary logs dir failed, point the crash handler at the fallback directory too.
+        if (g_ios_early_logs_fallback) {
+            char fallback_crash[PATH_MAX];
+            const int nc = snprintf(fallback_crash, sizeof fallback_crash, "%s/crash.log",
+                                    g_ios_early_log_dir);
+            if (nc > 0 && (size_t)nc < sizeof fallback_crash &&
+                (!getenv("PS4_CRASH_LOG") || !getenv("PS4_CRASH_LOG")[0]))
+                setenv("PS4_CRASH_LOG", fallback_crash, 1);
+        }
+
+        char line[1024];
+        const int n = snprintf(line, sizeof line,
+                               "[ios-probe] boot pre-main t=%llums pid=%d home=%s runtimeLog=%s\n",
+                               (unsigned long long)ps4_ios_probe_elapsed_ms(), (int)getpid(), home,
+                               g_ios_early_runtime_log);
+        if (n > 0) ps4_ios_early_append(g_ios_early_boot_log, line);
+
+        // Redirect stdout/stderr directly to runtime.log before anything else in this
+        // initializer can print. main's ps4_ios_open_log() opens the same file again.
+        const int lfd = open(g_ios_early_runtime_log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, STDOUT_FILENO);
+            dup2(lfd, STDERR_FILENO);
+            if (lfd > STDERR_FILENO) close(lfd);
+            if (g_ios_early_logs_fallback) {
+                ps4_ios_probe_error("boot logs_dir_unavailable primary=%s errno=%d (%s) fallback=%s",
+                                    g_ios_early_primary_log_dir, g_ios_early_logs_errno,
+                                    strerror(g_ios_early_logs_errno), g_ios_early_log_dir);
+            }
+            const int m = snprintf(line, sizeof line,
+                                   "[ios-probe] boot pre-main-stderr t=%llums pid=%d\n",
+                                   (unsigned long long)ps4_ios_probe_elapsed_ms(), (int)getpid());
+            if (m > 0) {
+                const size_t len = (size_t)m < sizeof line ? (size_t)m : sizeof line - 1;
+                const ssize_t ignored = write(STDERR_FILENO, line, len);
+                (void)ignored;
             }
         }
     }
@@ -389,7 +522,7 @@ static void ps4_ios_early_init(void) {
     // C-callable crash hookup: the NSException handler and the four fatal-signal handlers are
     // installed before main. The signal path writes with write() to the crash.log path that
     // recomp_install_crash_handler resolved from PS4_CRASH_LOG / PS4RECOMP_DATA_DIR.
-    NSSetUncaughtExceptionHandler(&ps4_ios_uncaught_exception_handler);
+    ps4_ios_install_exception_handler();
     recomp_install_crash_handler();
 
     if (have_logs) {
@@ -397,6 +530,10 @@ static void ps4_ios_early_init(void) {
                           "nsExceptionHandler=1 crashLog=%s",
                           g_ios_early_crash_log[0] ? g_ios_early_crash_log : "(unset)");
     }
+
+    // Test-only: OGMD_IOS_BOOT_FAULT=pre_main raises SIGSEGV after the earliest logging and
+    // handler installation are in place (default off).
+    ps4_ios_fault_inject("pre_main");
 }
 
 // +load runs before main. A plain C constructor calls the same idempotent function as a second
@@ -507,8 +644,10 @@ static void ps4_ios_log_device_probe(void) {
         [[bundle objectForInfoDictionaryKey:@"UIFileSharingEnabled"] boolValue] ? 1 : 0;
     const int open_in_place =
         [[bundle objectForInfoDictionaryKey:@"LSSupportsOpeningDocumentsInPlace"] boolValue] ? 1 : 0;
-    NSString *runtime_log = [[docs stringByAppendingPathComponent:@"PS4Recomp"]
-        stringByAppendingPathComponent:@"logs/runtime.log"];
+    NSString *runtime_log = (g_ios_early_logs_fallback && g_ios_early_runtime_log[0])
+                                ? [NSString stringWithUTF8String:g_ios_early_runtime_log]
+                                : [[docs stringByAppendingPathComponent:@"PS4Recomp"]
+                                      stringByAppendingPathComponent:@"logs/runtime.log"];
     const char *shot_env = getenv("PS4_SCREENSHOT_DIR");
     const int engine_shots = (shot_env && shot_env[0]) ? 1 : 0;
     NSString *shots = engine_shots ? [NSString stringWithUTF8String:shot_env]
@@ -723,6 +862,10 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
                 left -= (size_t)written;
             }
         }
+        // Chain to the previously installed handler, then return. Foundation continues its
+        // normal uncaught-exception termination (and the system report) after this returns.
+        NSUncaughtExceptionHandler *previous = g_ios_previous_exception_handler;
+        if (previous && previous != &ps4_ios_uncaught_exception_handler) previous(exception);
     } @catch (NSException *handler_error) {
         (void)handler_error;
         static const char fallback[] = "\n[ios-probe] NSException handler failed\n";
@@ -878,7 +1021,7 @@ int main(int argc, char **argv) {
         ps4_ios_log_launch_header();
         ps4_ios_log_environment();
 
-        NSSetUncaughtExceptionHandler(&ps4_ios_uncaught_exception_handler);
+        ps4_ios_install_exception_handler();
 
         // Arm the four fatal-signal handlers here, long before the guest thread exists. The
         // generated boot calls recomp_init_runtime, which installs the same handlers again;
