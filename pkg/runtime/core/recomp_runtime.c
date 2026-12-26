@@ -110,8 +110,8 @@ static size_t ios_crash_put_u64(char *dst, size_t at, size_t cap, uint64_t v, un
 }
 
 // The first thing a fatal signal does: one write() record to crash.log and the same bytes to
-// fd 2 (runtime.log is unbuffered there because PS4_SYNC_LOG=1 keeps ps4_log from adding a
-// pipe). Uses only stack memory, open/write/close, clock_gettime and
+// fd 2 (on iOS the host points fd 2 directly at runtime.log from its earliest initializer and
+// ps4_log_init returns without adding a pipe). Uses only stack memory, open/write/close, clock_gettime and
 // ps4_ios_probe_elapsed_ms(), which is clock_gettime only. The full human-readable report
 // still follows through the pre-existing crash_handler code.
 static void ios_crash_log_signal(int sig, const siginfo_t *si, const void *ucontext) {
@@ -680,11 +680,23 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
   // vs. [0, size)), so the host mapping must lie above every guest address.
   // MAP_NORESERVE: the arena is sparse, so Linux/Android must not account its full size
   // against overcommit (macOS ignores the flag and demand-pages anyway).
+#if defined(__APPLE__) && TARGET_OS_IOS
+  ps4_ios_probe_log("stage=guest_arena_mmap_begin requestedBytes=%llu requestedGiB=%.2f",
+                    (unsigned long long)guest_mem_sz,
+                    (double)guest_mem_sz / (1024.0 * 1024.0 * 1024.0));
+#endif
   uint8_t *mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
                                  MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
   if (mem == MAP_FAILED) {
+#if defined(__APPLE__) && TARGET_OS_IOS
+    const int mmap_errno = errno;
+#endif
     perror("mmap guest memory");
     PS4M0_MMAP("mmap guest arena failed: size=0x%llx errno=%d", (unsigned long long)guest_mem_sz, errno);
+#if defined(__APPLE__) && TARGET_OS_IOS
+    ps4_ios_probe_error("stage=guest_arena_mmap_failed requestedBytes=%llu errno=%d (%s)",
+                        (unsigned long long)guest_mem_sz, mmap_errno, strerror(mmap_errno));
+#endif
     free(ctx);
     return NULL;
   }
@@ -692,6 +704,11 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
     PS4M0_MMAP("guest arena host %p < arena size 0x%llx", (void *)mem, (unsigned long long)guest_mem_sz);
     fprintf(stderr, "[ps4-recomp] guest memory at host %p overlaps guest addresses below 0x%llx\n",
             (void *)mem, (unsigned long long)guest_mem_sz);
+#if defined(__APPLE__) && TARGET_OS_IOS
+    ps4_ios_probe_error("stage=guest_arena_mmap_failed reason=host_below_size requestedBytes=%llu "
+                        "host=0x%llx",
+                        (unsigned long long)guest_mem_sz, (unsigned long long)(uintptr_t)mem);
+#endif
     munmap(mem, guest_mem_sz);
     free(ctx);
     return NULL;
@@ -702,6 +719,12 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
   PS4M0_MMAP("guest arena host=%p size=0x%llx", (void *)mem, (unsigned long long)guest_mem_sz);
   fprintf(stderr, "[ps4-recomp] guest memory at host %p (0x%llx bytes)\n", (void *)mem,
           (unsigned long long)guest_mem_sz);
+#if defined(__APPLE__) && TARGET_OS_IOS
+  ps4_ios_probe_log("stage=guest_arena_mmap_ok host=0x%llx size=%llu sizeGiB=%.2f",
+                    (unsigned long long)(uintptr_t)mem, (unsigned long long)guest_mem_sz,
+                    (double)guest_mem_sz / (1024.0 * 1024.0 * 1024.0));
+  ps4_ios_probe_mem("guest_arena_mapped");
+#endif
 
   ctx->fpu_cw = 0x037F; // Standard x87 control word default
 

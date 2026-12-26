@@ -13,7 +13,9 @@
 // Output must survive abort(), crashes and exit: ps4_log_drain_sync() points fd 1/2 back at the
 // original files (dup2 closes the last write end of each pipe), the drain threads empty their
 // pipes, see EOF and finish. It only uses async-signal-safe calls, so crash handlers and a
-// SIGABRT handler call it first. PS4_SYNC_LOG=1 keeps direct writes.
+// SIGABRT handler call it first. PS4_SYNC_LOG=1 keeps direct writes. On iOS this pipe is
+// opt-in only (PS4_ASYNC_LOG=1): the iOS host itself redirects fds 1/2 to runtime.log from its
+// earliest initializer and a pipe here would race with that redirect (see ps4_ios_app.m).
 #include "ps4_log.h"
 
 #include <errno.h>
@@ -30,6 +32,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #define LOG_MAX_STREAMS 2
 #define LOG_CHUNK 65536
@@ -157,6 +162,14 @@ static int redirect(const int *fds, int nfds) {
 }
 
 __attribute__((constructor)) static void ps4_log_init(void) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  // iOS: never take over stdout/stderr by default. Mach-O does not order constructors by C
+  // priority, and ps4_ios_app.m redirects fds 1/2 directly to Documents/.../runtime.log from its
+  // earliest +load/constructor. A pipe here used to be torn down again by main's dup2 and
+  // silently restored stderr to /dev/null. Opt in explicitly for async logging if ever needed.
+  const char *async = getenv("PS4_ASYNC_LOG");
+  if (!(async && async[0] == '1')) return;
+#endif
   const char *sync = getenv("PS4_SYNC_LOG");
   if (sync && sync[0] == '1') return;
   int r1 = redirectable(1), r2 = redirectable(2);

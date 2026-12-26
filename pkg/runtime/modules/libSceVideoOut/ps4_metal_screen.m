@@ -521,7 +521,10 @@ static void pstats_presented(id<MTLDrawable> d) {
     ps4_present_stats_on_presented(s, d.presentedTime);
 #if !TARGET_OS_OSX
     static _Atomic bool s_ios_first_presented;
-    if (!atomic_exchange(&s_ios_first_presented, true)) ps4_ios_probe_stage("metal_first_presented");
+    if (!atomic_exchange(&s_ios_first_presented, true)) {
+        ps4_ios_probe_stage("metal_first_presented");
+        ps4_ios_probe_mem("metal_first_presented");
+    }
 #endif
     char line[768];
     if (ps4_present_stats_report(s, line, sizeof(line))) fprintf(stderr, "[metal-screen] present: %s\n", line);

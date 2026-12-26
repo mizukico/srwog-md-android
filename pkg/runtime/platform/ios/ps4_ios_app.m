@@ -11,9 +11,12 @@
 // by the shared runtime; nothing from the build host is baked into the binary.
 //
 // Logging: stdout/stderr go to Documents/PS4Recomp/logs/runtime.log (so the user can export it
-// from Files). On top of the runtime's own lines this file emits [ios-probe] records: a launch
-// header with ISO time/version/device, one device & data inventory probe, and t=<ms> stage marks
-// (didFinishLaunching, bootGuest_start/return, sceneActive). A fatal signal is written to
+// from Files). The earliest initializer (+load / C constructor, before main and independent of
+// constructor order) opens boot.log and redirects fds 1/2 directly there, so a crash between
+// static constructors and main can no longer swallow the log. On top of the runtime's own lines
+// this file emits [ios-probe] records: a launch header with ISO time/version/device, one device
+// & data inventory probe, mem footprint probes, and t=<ms> stage marks (didFinishLaunching,
+// bootGuest_start/return, sceneActive). A fatal signal is written to
 // Documents/PS4Recomp/logs/crash.log with async-signal-safe write() calls by recomp_runtime.c;
 // an uncaught NSException is appended there by the handler below.
 
@@ -27,8 +30,12 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mach/mach.h>
+#include <mach/task_info.h>
 #include <os/proc.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,6 +49,7 @@
 
 extern void ps4_ios_boot_guest(int argc, char **argv);
 extern void ps4_metal_screen_set_active(int active);
+static void ps4_ios_uncaught_exception_handler(NSException *exception);
 
 static int g_boot_argc;
 static char **g_boot_argv;
@@ -77,15 +85,6 @@ static uint64_t ps4_ios_monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-// ps4_log.c installs pipe drain threads from a default-priority constructor. On iOS we want
-// direct writes into Documents/PS4Recomp/logs/runtime.log so a user can export the file. Set
-// PS4_SYNC_LOG early (constructor priority 101 runs before the default constructors). The same
-// constructor records the t=0 anchor of the [ios-probe] lines.
-__attribute__((constructor(101))) static void ps4_ios_early_log_mode(void) {
-    setenv("PS4_SYNC_LOG", "1", 1);
-    g_ios_probe_t0_ms = ps4_ios_monotonic_ms();
-}
-
 uint64_t ps4_ios_probe_elapsed_ms(void) {
     const uint64_t now = ps4_ios_monotonic_ms();
     return now >= g_ios_probe_t0_ms ? now - g_ios_probe_t0_ms : 0;
@@ -111,6 +110,43 @@ void ps4_ios_probe_error(const char *fmt, ...) {
     vsnprintf(message, sizeof message, fmt, ap);
     va_end(ap);
     fprintf(stderr, "[ios-probe] ERROR t=%llums %s\n", (unsigned long long)ps4_ios_probe_elapsed_ms(), message);
+}
+
+// Actual process footprint from the kernel, not the 7.35 GB of files on disk. Low frequency:
+// main, didFinishLaunching, bootGuest_start, metal_first_presented, sceneActive, memory warning.
+void ps4_ios_probe_mem(const char *stage) {
+    struct task_vm_info vm;
+    memset(&vm, 0, sizeof vm);
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    const kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count);
+    const uint64_t available = (uint64_t)os_proc_available_memory();
+    const uint64_t physical = (uint64_t)[NSProcessInfo processInfo].physicalMemory;
+    if (kr == KERN_SUCCESS) {
+        ps4_ios_probe_log("mem stage=%s phys_footprint=%llu phys_footprintMiB=%.2f resident_size=%llu "
+                          "residentMiB=%.2f virtual_size=%llu virtualGiB=%.2f available=%llu physical=%llu",
+                          stage ? stage : "(null)", (unsigned long long)vm.phys_footprint,
+                          (double)vm.phys_footprint / (1024.0 * 1024.0),
+                          (unsigned long long)vm.resident_size,
+                          (double)vm.resident_size / (1024.0 * 1024.0),
+                          (unsigned long long)vm.virtual_size,
+                          (double)vm.virtual_size / (1024.0 * 1024.0 * 1024.0),
+                          (unsigned long long)available, (unsigned long long)physical);
+    } else {
+        ps4_ios_probe_error("mem stage=%s task_info_failed kr=%d available=%llu physical=%llu",
+                            stage ? stage : "(null)", (int)kr, (unsigned long long)available,
+                            (unsigned long long)physical);
+    }
+}
+
+// A memory warning is reported by both the app-delegate callback and the notification; log at
+// most one mem line per warning (they fire back to back for the same memory pressure event).
+static _Atomic uint64_t g_ios_mem_warning_last_ms;
+static void ps4_ios_probe_mem_warning(void) {
+    const uint64_t now = ps4_ios_monotonic_ms();
+    const uint64_t last = atomic_load(&g_ios_mem_warning_last_ms);
+    if (last != 0 && now >= last && now - last < 500) return;
+    atomic_store(&g_ios_mem_warning_last_ms, now);
+    ps4_ios_probe_mem("memoryWarning");
 }
 
 static NSString *ps4_ios_documents_dir(void) {
@@ -153,8 +189,11 @@ static void ps4_ios_prepare_environment(void) {
     ps4_ios_mkdir(shots);
 
     ps4_ios_setenv_default("PS4_APP_DIR", app0);           // /app0 root
-    ps4_ios_setenv_default("PS4RECOMP_DATA_DIR", data);    // saves/settings/mnt/screenshots
-    ps4_ios_setenv_default("PS4_SCREENSHOT_DIR", shots);   // runtime PNGs are user-exportable
+    ps4_ios_setenv_default("PS4RECOMP_DATA_DIR", data);    // saves/settings/mnt
+    // Do NOT default PS4_SCREENSHOT_DIR to Documents/Screenshots: when it is set the runtime's
+    // engine capture cadence reads back Metal textures and encodes PNGs on the frame path,
+    // which can stall presentation. Users take system screenshots/recordings instead. A
+    // developer can still export PS4_SCREENSHOT_DIR explicitly for a one-off debug capture.
 
     if (!getenv("PS4_GUEST_IMAGE")) {
         NSString *docImage = [docs stringByAppendingPathComponent:@"guest_image.bin"];
@@ -235,6 +274,144 @@ static NSString *ps4_ios_crash_log_path(void) {
     NSString *dataDir = (data && data[0]) ? [NSString stringWithUTF8String:data]
                                           : [ps4_ios_documents_dir() stringByAppendingPathComponent:@"PS4Recomp"];
     return [dataDir stringByAppendingPathComponent:@"logs/crash.log"];
+}
+
+// ---------------------------------------------------------------------------
+// Earliest boot logging (+load and a plain C constructor, before main)
+// ---------------------------------------------------------------------------
+// This must not depend on constructor order. On Mach-O the __init_offsets order is not the C
+// constructor priority, so ps4_log_init used to run before the old constructor(101) and could
+// take fds 1/2 into a pipe that later got torn down again. iOS no longer lets ps4_log take the
+// stdio fds (ps4_log_init returns unless PS4_ASYNC_LOG=1); this initializer is called by a
+// +load method and by a plain C constructor, both idempotent, and sets up fds 1/2 directly.
+
+static int g_ios_early_initialized;
+static char g_ios_early_log_dir[PATH_MAX];
+static char g_ios_early_boot_log[PATH_MAX];
+static char g_ios_early_runtime_log[PATH_MAX];
+static char g_ios_early_crash_log[PATH_MAX];
+
+static void ps4_ios_early_mkdir_p(const char *path) {
+    char tmp[PATH_MAX];
+    const size_t len = path ? strlen(path) : 0;
+    if (len == 0 || len >= sizeof tmp) return;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        (void)mkdir(tmp, 0755); // EEXIST when it already exists is the normal case
+        *p = '/';
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static void ps4_ios_early_append(const char *path, const char *line) {
+    const int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    const size_t len = strlen(line);
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t n = write(fd, line + off, len - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+}
+
+static void ps4_ios_early_init(void) {
+    if (g_ios_early_initialized) return;
+    g_ios_early_initialized = 1;
+    // The [ios-probe] t= clock starts here, not in a constructor(101) that may run late.
+    g_ios_probe_t0_ms = ps4_ios_monotonic_ms();
+
+    const char *home = getenv("HOME");
+    int have_logs = 0;
+    if (home && home[0]) {
+        char docs[PATH_MAX];
+        char data[PATH_MAX];
+        const int nd = snprintf(docs, sizeof docs, "%s/Documents", home);
+        const int na = snprintf(data, sizeof data, "%s/Documents/PS4Recomp", home);
+        const int nl = snprintf(g_ios_early_log_dir, sizeof g_ios_early_log_dir, "%s/logs", data);
+        const int nb = snprintf(g_ios_early_boot_log, sizeof g_ios_early_boot_log, "%s/boot.log",
+                                g_ios_early_log_dir);
+        const int nr = snprintf(g_ios_early_runtime_log, sizeof g_ios_early_runtime_log, "%s/runtime.log",
+                                g_ios_early_log_dir);
+        if (nd > 0 && (size_t)nd < sizeof docs && na > 0 && (size_t)na < sizeof data &&
+            nl > 0 && (size_t)nl < sizeof g_ios_early_log_dir && nb > 0 &&
+            (size_t)nb < sizeof g_ios_early_boot_log && nr > 0 &&
+            (size_t)nr < sizeof g_ios_early_runtime_log) {
+            ps4_ios_early_mkdir_p(docs);
+            ps4_ios_early_mkdir_p(data);
+            ps4_ios_early_mkdir_p(g_ios_early_log_dir);
+            have_logs = 1;
+
+            // The runtime's crash handler resolves its crash.log from this variable. Setting it
+            // here (only if the launch environment did not) gives early crashes a path too.
+            if (!getenv("PS4RECOMP_DATA_DIR") || !getenv("PS4RECOMP_DATA_DIR")[0])
+                setenv("PS4RECOMP_DATA_DIR", data, 1);
+
+            char line[1024];
+            const int n = snprintf(line, sizeof line,
+                                   "[ios-probe] boot pre-main t=%llums pid=%d home=%s runtimeLog=%s\n",
+                                   (unsigned long long)ps4_ios_probe_elapsed_ms(), (int)getpid(), home,
+                                   g_ios_early_runtime_log);
+            if (n > 0) ps4_ios_early_append(g_ios_early_boot_log, line);
+
+            // Redirect stdout/stderr directly to runtime.log before anything else in this
+            // initializer can print. main's ps4_ios_open_log() opens the same file again.
+            const int lfd = open(g_ios_early_runtime_log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (lfd >= 0) {
+                dup2(lfd, STDOUT_FILENO);
+                dup2(lfd, STDERR_FILENO);
+                if (lfd > STDERR_FILENO) close(lfd);
+                const int m = snprintf(line, sizeof line,
+                                       "[ios-probe] boot pre-main-stderr t=%llums pid=%d\n",
+                                       (unsigned long long)ps4_ios_probe_elapsed_ms(), (int)getpid());
+                if (m > 0) {
+                    const size_t len = (size_t)m < sizeof line ? (size_t)m : sizeof line - 1;
+                    const ssize_t ignored = write(STDERR_FILENO, line, len);
+                    (void)ignored;
+                }
+            }
+        }
+    }
+
+    const char *crash_override = getenv("PS4_CRASH_LOG");
+    const char *data_env = getenv("PS4RECOMP_DATA_DIR");
+    if (crash_override && crash_override[0]) {
+        snprintf(g_ios_early_crash_log, sizeof g_ios_early_crash_log, "%s", crash_override);
+    } else if (data_env && data_env[0]) {
+        snprintf(g_ios_early_crash_log, sizeof g_ios_early_crash_log, "%s/logs/crash.log", data_env);
+    } else if (have_logs) {
+        snprintf(g_ios_early_crash_log, sizeof g_ios_early_crash_log, "%s/crash.log", g_ios_early_log_dir);
+    }
+
+    // C-callable crash hookup: the NSException handler and the four fatal-signal handlers are
+    // installed before main. The signal path writes with write() to the crash.log path that
+    // recomp_install_crash_handler resolved from PS4_CRASH_LOG / PS4RECOMP_DATA_DIR.
+    NSSetUncaughtExceptionHandler(&ps4_ios_uncaught_exception_handler);
+    recomp_install_crash_handler();
+
+    if (have_logs) {
+        ps4_ios_probe_log("stage=early_handlers_installed signals=SIGSEGV,SIGBUS,SIGTRAP,SIGILL "
+                          "nsExceptionHandler=1 crashLog=%s",
+                          g_ios_early_crash_log[0] ? g_ios_early_crash_log : "(unset)");
+    }
+}
+
+// +load runs before main. A plain C constructor calls the same idempotent function as a second
+// chance (C constructor priorities are not honoured on Mach-O, so neither ordering is assumed).
+@interface PS4IOSEarlyBoot : NSObject
+@end
+
+@implementation PS4IOSEarlyBoot
++ (void)load {
+    ps4_ios_early_init();
+}
+@end
+
+__attribute__((constructor)) static void ps4_ios_early_constructor(void) {
+    ps4_ios_early_init();
 }
 
 // One separator record per launch: ISO wall time, app version/build and the device we can see
@@ -333,12 +510,14 @@ static void ps4_ios_log_device_probe(void) {
     NSString *runtime_log = [[docs stringByAppendingPathComponent:@"PS4Recomp"]
         stringByAppendingPathComponent:@"logs/runtime.log"];
     const char *shot_env = getenv("PS4_SCREENSHOT_DIR");
-    NSString *shots = (shot_env && shot_env[0]) ? [NSString stringWithUTF8String:shot_env]
-                                               : [docs stringByAppendingPathComponent:@"Screenshots"];
+    const int engine_shots = (shot_env && shot_env[0]) ? 1 : 0;
+    NSString *shots = engine_shots ? [NSString stringWithUTF8String:shot_env]
+                                   : [docs stringByAppendingPathComponent:@"Screenshots"];
     ps4_ios_probe_log("filesApp UIFileSharingEnabled=%d LSSupportsOpeningDocumentsInPlace=%d "
-                      "documents=%s runtimeLog=%s crashLog=%s screenshots=%s",
+                      "documents=%s runtimeLog=%s crashLog=%s screenshots=%s engineScreenshots=%s",
                       file_sharing, open_in_place, docs.UTF8String, runtime_log.UTF8String,
-                      ps4_ios_crash_log_path().UTF8String, shots.UTF8String);
+                      ps4_ios_crash_log_path().UTF8String, shots.UTF8String,
+                      engine_shots ? "enabled" : "disabled (use system screenshot)");
 }
 
 static NSString *ps4_ios_sha256_hex(NSString *path) {
@@ -563,6 +742,7 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
 @end
 
 @interface PS4IOSAppDelegate : UIResponder <UIApplicationDelegate>
+- (void)ps4iOSMemoryWarning:(NSNotification *)note;
 @end
 
 @interface PS4IOSSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -574,8 +754,13 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
     ps4_ios_probe_stage("didFinishLaunching");
+    ps4_ios_probe_mem("didFinishLaunching");
     ps4_ios_log_device_probe();
     ps4_ios_log_data_probe();
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(ps4iOSMemoryWarning:)
+                                                 name:UIApplicationDidReceiveMemoryWarningNotification
+                                               object:nil];
     application.idleTimerDisabled = YES;
 
     // The shared audio layer uses AudioToolbox AudioUnits; configure the session once here.
@@ -592,6 +777,16 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
                 error.localizedDescription.UTF8String);
     }
     return YES;
+}
+
+- (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
+    (void)application;
+    ps4_ios_probe_mem_warning();
+}
+
+- (void)ps4iOSMemoryWarning:(NSNotification *)note {
+    (void)note;
+    ps4_ios_probe_mem_warning();
 }
 
 - (UISceneConfiguration *)application:(UIApplication *)application
@@ -635,6 +830,7 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
         g_boot_started = 1;
         ps4_ios_log_screen_probe(self.window);
         ps4_ios_probe_stage("bootGuest_start");
+        ps4_ios_probe_mem("bootGuest_start");
         ps4_ios_boot_guest(g_boot_argc, g_boot_argv);
         ps4_ios_probe_stage("bootGuest_return");
     }
@@ -643,6 +839,7 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     (void)scene;
     ps4_ios_probe_stage("sceneActive");
+    ps4_ios_probe_mem("sceneActive");
     ps4_ios_log_screen_probe(self.window);
     fprintf(stderr, "[ps4-ios] scene did become active\n");
     ps4_metal_screen_set_active(1);
@@ -671,9 +868,11 @@ static void ps4_ios_uncaught_exception_handler(NSException *exception) {
 @end
 
 int main(int argc, char **argv) {
+    ps4_ios_early_init(); // idempotent: usually already ran from +load or the C constructor
     @autoreleasepool {
         g_boot_argc = argc;
         g_boot_argv = argv;
+        ps4_ios_probe_mem("main");
         ps4_ios_prepare_environment();
         ps4_ios_open_log();
         ps4_ios_log_launch_header();
