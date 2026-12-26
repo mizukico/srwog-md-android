@@ -4,6 +4,7 @@
 #include "ogmd_direct_touch.h"
 
 #include <math.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -68,7 +69,7 @@ static bool host_read_presented(OgmdPresentedViewport *vp, uint64_t *revision) {
 
 static void touch_diag(const char *fmt, ...) {
     if (!g_host_installed || !g_host.diag) return;
-    char line[256];
+    char line[640]; // W3093: guest_range detail + extent lines need > 256
     va_list args;
     va_start(args, fmt);
     vsnprintf(line, sizeof(line), fmt, args);
@@ -133,45 +134,103 @@ typedef struct GuestAccess {
     GuestContext *context;
 } GuestAccess;
 
+// W3093 diagnostics: why the last guest_range() returned NULL.  resolve_tap()
+// runs on the root guest thread under vm_mutex, so plain statics are enough.
+// The detail is printed once per tap with MAP_CURSOR_READ_FAIL (not per read).
+static char g_gr_detail[400];
+
 // Returns a host pointer for [addr, addr+len) only when the range is inside one
 // tracked mapping (or the initial heap) with the requested protection and every
 // touched host page is resident.  Never faults in a page.
 static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, int prot) {
+    g_gr_detail[0] = '\0';
     if (!ctx->mem_base || ctx->mem_size < 0x20000000ULL || addr < 0x100000ULL ||
-        addr >= ctx->mem_size || len > ctx->mem_size - addr)
+        addr >= ctx->mem_size || len > ctx->mem_size - addr) {
+        snprintf(g_gr_detail, sizeof(g_gr_detail),
+                 "bounds addr=0x%llx len=%zu prot=0x%x mem_base=%p mem_size=0x%llx heap=0x%llx",
+                 (unsigned long long)addr, len, prot, (void *)ctx->mem_base,
+                 (unsigned long long)ctx->mem_size, (unsigned long long)ctx->heap_ptr);
         return NULL;
+    }
 
-    bool permitted = false;
     bool tracked = false;
     for (const GuestVMExtent *extent = ctx->vm_extents; extent; extent = extent->next) {
         if (addr < extent->addr) {
             // A range must not cross into the next extent.
-            if (len > extent->addr - addr) return NULL;
+            if (len > extent->addr - addr) {
+                snprintf(g_gr_detail, sizeof(g_gr_detail),
+                         "gap addr=0x%llx len=%zu next=0x%llx next_size=0x%zx", (unsigned long long)addr,
+                         len, (unsigned long long)extent->addr, extent->size);
+                return NULL;
+            }
             break;
         }
         if (addr - extent->addr >= extent->size) continue;
         tracked = true;
-        permitted = !extent->is_free && !extent->is_reserved &&
-                    len <= extent->size - (addr - extent->addr) &&
-                    (extent->prot & prot) == prot;
+        if (extent->is_free || extent->is_reserved) {
+            snprintf(g_gr_detail, sizeof(g_gr_detail),
+                     "%s addr=0x%llx len=%zu ext=0x%llx ext_size=0x%zx ext_prot=0x%x flags=0x%x name=%s",
+                     extent->is_free ? "free_extent" : "reserved_extent", (unsigned long long)addr, len,
+                     (unsigned long long)extent->addr, extent->size, extent->prot, extent->flags,
+                     extent->name);
+            return NULL;
+        }
+        if (len > extent->size - (addr - extent->addr)) {
+            snprintf(g_gr_detail, sizeof(g_gr_detail),
+                     "cross_end addr=0x%llx len=%zu ext=0x%llx ext_size=0x%zx ext_prot=0x%x name=%s",
+                     (unsigned long long)addr, len, (unsigned long long)extent->addr, extent->size,
+                     extent->prot, extent->name);
+            return NULL;
+        }
+        if ((extent->prot & prot) != prot) {
+            snprintf(g_gr_detail, sizeof(g_gr_detail),
+                     "prot addr=0x%llx len=%zu want=0x%x ext=0x%llx ext_size=0x%zx ext_prot=0x%x flags=0x%x "
+                     "name=%s",
+                     (unsigned long long)addr, len, prot, (unsigned long long)extent->addr, extent->size,
+                     extent->prot, extent->flags, extent->name);
+            return NULL;
+        }
         break;
     }
-    if (!tracked) permitted = addr < ctx->heap_ptr && len <= ctx->heap_ptr - addr;
-    if (!permitted) return NULL;
+    if (!tracked && !(addr < ctx->heap_ptr && len <= ctx->heap_ptr - addr)) {
+        snprintf(g_gr_detail, sizeof(g_gr_detail),
+                 "untracked addr=0x%llx len=%zu prot=0x%x heap=0x%llx extents=%p", (unsigned long long)addr,
+                 len, prot, (unsigned long long)ctx->heap_ptr, (void *)ctx->vm_extents);
+        return NULL;
+    }
+    (void)tracked;
 
     const long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) return NULL;
+    if (page_size <= 0) {
+        snprintf(g_gr_detail, sizeof(g_gr_detail), "page_size=%ld errno=%d", page_size, errno);
+        return NULL;
+    }
     const uintptr_t ptr = (uintptr_t)(ctx->mem_base + addr);
     const uintptr_t page_start = ptr & ~(uintptr_t)(page_size - 1);
     const size_t span = (size_t)(ptr - page_start) + len;
     const size_t pages = (span + (size_t)page_size - 1) / (size_t)page_size;
     unsigned char residence[2];
     memset(residence, 0, sizeof(residence));
-    if (pages == 0 || pages > sizeof(residence) ||
-        mincore((void *)page_start, pages * (size_t)page_size, residence) != 0)
+    if (pages == 0 || pages > sizeof(residence)) {
+        snprintf(g_gr_detail, sizeof(g_gr_detail), "mincore_pages=%zu page_size=%ld len=%zu", pages,
+                 page_size, len);
         return NULL;
+    }
+    errno = 0;
+    const int mc = mincore((void *)page_start, pages * (size_t)page_size, residence);
+    if (mc != 0) {
+        snprintf(g_gr_detail, sizeof(g_gr_detail),
+                 "mincore_fail ret=%d errno=%d pages=%zu page_size=%ld addr=0x%llx page_start=0x%llx", mc,
+                 errno, pages, page_size, (unsigned long long)addr, (unsigned long long)page_start);
+        return NULL;
+    }
     for (size_t i = 0; i < pages; ++i)
-        if ((residence[i] & 1u) == 0) return NULL;
+        if ((residence[i] & 1u) == 0) {
+            snprintf(g_gr_detail, sizeof(g_gr_detail),
+                     "nonresident pages=%zu page_size=%ld addr=0x%llx vec=%02x%02x", pages, page_size,
+                     (unsigned long long)addr, residence[0], residence[1]);
+            return NULL;
+        }
     return ctx->mem_base + addr;
 }
 
@@ -212,6 +271,46 @@ static bool guest_commit_cursor(const GuestAccess *guest, const CursorPoint *ori
                                        __ATOMIC_RELAXED);
 }
 
+// W3093: one-time dump of the root context's VM extents, and the extents
+// around the map cursor.  Printed only when a tap reaches the resolver so a
+// normal (non-tap) run logs nothing.
+static void diag_vm_extents_once(const GuestAccess *guest) {
+    static bool dumped = false;
+    if (dumped) return;
+    dumped = true;
+    int n = 0;
+    for (const GuestVMExtent *e = guest->context->vm_extents; e; e = e->next) {
+        if (n < 24)
+            touch_diag("VM_EXTENT[%d] addr=0x%llx size=0x%zx prot=0x%x flags=0x%x mtype=%d free=%d res=%d name=%s",
+                       n, (unsigned long long)e->addr, e->size, e->prot, e->flags, e->mtype,
+                       e->is_free ? 1 : 0, e->is_reserved ? 1 : 0, e->name);
+        n++;
+    }
+    touch_diag("VM_EXTENT count=%d (first 24 shown) ctx=%p", n, (void *)guest->context);
+}
+
+static void diag_extent_for_cursor(const GuestAccess *guest, uint64_t addr) {
+    int n = 0;
+    for (const GuestVMExtent *e = guest->context->vm_extents; e; e = e->next, n++) {
+        if (addr >= e->addr && addr < e->addr + e->size) {
+            touch_diag("MAP_EXTENT cursor idx=%d addr=0x%llx size=0x%zx prot=0x%x flags=0x%x mtype=%d free=%d "
+                       "res=%d name=%s",
+                       n, (unsigned long long)e->addr, e->size, e->prot, e->flags, e->mtype,
+                       e->is_free ? 1 : 0, e->is_reserved ? 1 : 0, e->name);
+            if (e->prev)
+                touch_diag("MAP_EXTENT prev addr=0x%llx size=0x%zx prot=0x%x flags=0x%x free=%d res=%d name=%s",
+                           (unsigned long long)e->prev->addr, e->prev->size, e->prev->prot, e->prev->flags,
+                           e->prev->is_free ? 1 : 0, e->prev->is_reserved ? 1 : 0, e->prev->name);
+            if (e->next)
+                touch_diag("MAP_EXTENT next addr=0x%llx size=0x%zx prot=0x%x flags=0x%x free=%d res=%d name=%s",
+                           (unsigned long long)e->next->addr, e->next->size, e->next->prot, e->next->flags,
+                           e->next->is_free ? 1 : 0, e->next->is_reserved ? 1 : 0, e->next->name);
+            return;
+        }
+    }
+    touch_diag("MAP_EXTENT cursor addr=0x%llx not in any of %d extents", (unsigned long long)addr, n);
+}
+
 static bool is_half_tile(float v) {
     if (!isfinite(v) || fabsf(v) > 256.0f) return false;
     const float snapped = floorf(v) + 0.5f;
@@ -222,6 +321,7 @@ static bool is_half_tile(float v) {
 // Tap resolution.  Mirrors ResolveTap() line for line.
 // ---------------------------------------------------------------------------
 static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t0) {
+    diag_vm_extents_once(guest);
     // Branch A: Intermission root menu (7 rows on the left).
     uint64_t interm_vt = 0;
     uint32_t interm_sub = 0;
@@ -345,7 +445,8 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     _Static_assert(OGMD_ADDR_MAP_CURSOR_Y == OGMD_ADDR_MAP_CURSOR_X + sizeof(float), "cursor Y");
     _Static_assert(OGMD_ADDR_MAP_CURSOR_Z == OGMD_ADDR_MAP_CURSOR_X + 2 * sizeof(float), "cursor Z");
     if (!guest_read(guest, OGMD_ADDR_MAP_CURSOR_X, &cursor, sizeof(cursor))) {
-        touch_diag("MAP_CURSOR_READ_FAIL gx=%.3f gy=%.3f", gx, gy);
+        touch_diag("MAP_CURSOR_READ_FAIL gx=%.3f gy=%.3f range: %s", gx, gy, g_gr_detail);
+        diag_extent_for_cursor(guest, OGMD_ADDR_MAP_CURSOR_X);
         return false;
     }
     const float cx = cursor.x, cy = cursor.y, cz = cursor.z;
@@ -427,6 +528,8 @@ static bool resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t
     // it into an unrelated confirm on the current selection.
     touch_diag("MAP_CAS_FAIL (%.1f,%.1f)->(%.1f,%.1f) dt=%.2fms", cx, cz, tx, tz,
                (double)(host_now_us() - t0) * 0.001);
+    if (g_gr_detail[0])
+        touch_diag("MAP_CAS_RANGE_FAIL range: %s", g_gr_detail);
     return true;
 }
 

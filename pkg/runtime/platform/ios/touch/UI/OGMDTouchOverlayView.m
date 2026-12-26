@@ -1876,6 +1876,88 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     }];
 }
 
+// ---------------------------------------------------------------------------
+// W3093: map classifier sample diagnostics / opt-in PNG capture
+//
+// Default off: set PS4_GNM_TOUCH_SAMPLE_CAPTURE=1 in Documents/PS4Recomp/diag.env
+// (the app's existing PS4_GNM_* diag switch mechanism) and relaunch.  Only a
+// tap the classifier flags MAP + BLOCK is saved, at most 16 PNGs per run, to
+// Documents/PS4Recomp/captures/tap_<epoch_ms>.png.  The 384x216 image is the
+// content sample the classifier consumed (whole presented frame cut with the
+// published viewport, then resampled), RGBA8 -> PNG, top-left first.
+// ---------------------------------------------------------------------------
+static int OGMDTapSampleCaptureOn(void) {
+    const char *v = getenv("PS4_GNM_TOUCH_SAMPLE_CAPTURE");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+- (void)logMapSampleStats {
+    const size_t n = (size_t)OGMD_TOUCH_SAMPLE_W * (size_t)OGMD_TOUCH_SAMPLE_H;
+    uint64_t sr = 0, sg = 0, sb = 0;
+    int lumMin = 255, lumMax = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t *p = _sampleRGBA + i * 4;
+        sr += p[0];
+        sg += p[1];
+        sb += p[2];
+        const int lum = (77 * (int)p[0] + 150 * (int)p[1] + 29 * (int)p[2]) >> 8;
+        if (lum < lumMin) lumMin = lum;
+        if (lum > lumMax) lumMax = lum;
+    }
+    fprintf(stderr, "[ios-touch] tap sample stats: %dx%d mean=(%.1f,%.1f,%.1f) lum=(%d..%d) scene=%ld\n",
+            OGMD_TOUCH_SAMPLE_W, OGMD_TOUCH_SAMPLE_H, (double)sr / (double)n, (double)sg / (double)n,
+            (double)sb / (double)n, lumMin, lumMax, (long)_sceneState);
+}
+
+- (void)captureTapSampleIfEnabled {
+    if (!OGMDTapSampleCaptureOn() || _sceneState != OGMD_SCENE_MAP) return;
+    static int s_saved = 0;
+    if (s_saved >= 16) return;
+    @autoreleasepool {
+        NSArray<NSString *> *docsDirs =
+            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *docs = docsDirs.firstObject;
+        if (docs.length == 0) return;
+        NSString *dir =
+            [[docs stringByAppendingPathComponent:@"PS4Recomp"] stringByAppendingPathComponent:@"captures"];
+        NSError *err = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                         withIntermediateDirectories:YES
+                                                          attributes:nil
+                                                               error:&err]) {
+            fprintf(stderr, "[ios-touch] tap sample save FAILED dir=%s err=%s\n", dir.UTF8String,
+                    err.localizedDescription.UTF8String ?: "?");
+            return;
+        }
+        const long long epochMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+        NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"tap_%lld.png", epochMs]];
+        const size_t w = OGMD_TOUCH_SAMPLE_W, h = OGMD_TOUCH_SAMPLE_H;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, _sampleRGBA, w * h * 4, NULL);
+        CGImageRef image = NULL;
+        if (cs && provider)
+            image = CGImageCreate(w, h, 8, 32, w * 4, cs,
+                                  kCGImageAlphaPremultipliedLast | kCGBitmapByteOrderDefault, provider, NULL,
+                                  false, kCGRenderingIntentDefault);
+        NSData *png = nil;
+        if (image) {
+            UIImage *ui = [UIImage imageWithCGImage:image];
+            png = UIImagePNGRepresentation(ui);
+        }
+        if (image) CGImageRelease(image);
+        if (provider) CGDataProviderRelease(provider);
+        if (cs) CGColorSpaceRelease(cs);
+        if (png.length > 0 && [png writeToFile:path atomically:YES]) {
+            s_saved++;
+            fprintf(stderr, "[ios-touch] tap sample saved=%s n=%d/16 bytes=%lu\n", path.UTF8String, s_saved,
+                    (unsigned long)png.length);
+        } else {
+            fprintf(stderr, "[ios-touch] tap sample save FAILED path=%s png=%lu\n", path.UTF8String,
+                    (unsigned long)png.length);
+        }
+    }
+}
+
 - (void)sampleDidCompleteWithRGBA:(const uint8_t *)rgba width:(int)width height:(int)height
                            ticket:(NSInteger)ticket retries:(int)retries {
     _captureInFlight = NO;
@@ -1975,6 +2057,12 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         // guest-memory direct-tap resolver a chance first.  It uses the
         // published viewport + guest view-projection, so it can still teleport
         // to the tapped tile, or its own gate falls back to CIRCLE.
+        if (_target->on_map) {
+            // W3093: default-on pixel statistics of the content sample; the PNG
+            // dump is opt-in via PS4_GNM_TOUCH_SAMPLE_CAPTURE=1 (diag.env).
+            [self logMapSampleStats];
+            [self captureTapSampleIfEnabled];
+        }
         if (_target->on_map && _upPresent) {
             fprintf(stderr, "[ios-touch] tap BLOCK(on_map) -> direct_on_tap fallback\n");
             [self forwardSinglePassTap];

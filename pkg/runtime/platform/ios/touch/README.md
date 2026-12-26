@@ -148,3 +148,42 @@ never 2; map tap does not move the cursor):
   (Android just forgets).  If the tap was classified PASS, the existing
   direct-tap path is unchanged.  `OgmdTouchTarget.map_best` keeps the scan
   score for the diagnostic line.
+
+W3093 (2026-12-26, device log: map tap -> `MAP on_map=1 BLOCK best=0` ->
+direct fallback -> `MAP_CURSOR_READ_FAIL` -> CIRCLE; scene counters work):
+
+- `ogmd_direct_touch.c`'s `guest_range()` now records why it refused the range:
+  `bounds` (address/len outside the arena or `mem_size`), `gap` (range crosses
+  an extent gap), `free_extent` / `reserved_extent` (with addr/size/prot/
+  flags/name), `cross_end` (len crosses the extent), `prot` (want vs
+  extent->prot, with name), `untracked` (no extent and outside the initial
+  heap), `mincore_fail` (ret + errno + pages + page_size + page_start) and
+  `nonresident` (vec bytes).  The detail is appended to
+  `[ios-touch] MAP_CURSOR_READ_FAIL gx=.. gy=.. range: <detail>` once per tap
+  (not per read; the `touch_diag` buffer is 640 bytes now).  A failed cursor
+  write prints `MAP_CAS_RANGE_FAIL range: <detail>` too.
+- On the first tap that reaches the resolver, `VM_EXTENT[0..23]` +
+  `VM_EXTENT count=N ctx=..` are logged once (addr/size/prot/flags/mtype/
+  free/reserved/name); a cursor read failure also prints `MAP_EXTENT cursor
+  idx=.. ...` plus its prev/next neighbours.  No tap, no logs.
+- The overlay logs `[ios-touch] tap sample stats: 384x216 mean=(r,g,b)
+  lum=(min..max) scene=..` for every `on_map` + BLOCK sample (to compare gamma
+  / brightness with Android's PixelCopy).
+- Opt-in classifier sample dump (default OFF): set
+  `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1` in `Documents/PS4Recomp/diag.env` (the
+  app's existing `PS4_GNM_*` diag mechanism) and relaunch.  Then each
+  `on_map && action==BLOCK` tap (scene map only) writes the 384x216 content
+  sample the classifier consumed to `Documents/PS4Recomp/captures/
+  tap_<epoch_ms>.png` (RGBA8, top-left first; at most 16 PNGs per run) and
+  logs `[ios-touch] tap sample saved=<path> n=<n>/16 bytes=<n>`.  Without the
+  env var nothing is written; the normal per-frame path has no extra work
+  (sampling is only the on-demand tap sample).
+- Why a cursor read fails is not yet known: the logged guess is decided by the
+  new `range:` detail.  Candidates: (a) `prot` - the 2 GB direct_mem extent at
+  0xfa00000..0x8fa00000 is not PROT_READ (guest protection bookkeeping), (b)
+  `nonresident` / `mincore_fail` - the iOS 16 KiB page residency rule is too
+  strict, (c) `untracked`/`free_extent` - extent list disagreement.  The arena
+  is one mmap(PROT_READ|PROT_WRITE) covering all 6 GiB and sceKernelMprotect is
+  bookkeeping only, so "drop the mincore check and read the arena directly"
+  is a safe candidate fix to try once the log confirms the reason; the W3093
+  commit keeps the original gate + diagnostics only.
