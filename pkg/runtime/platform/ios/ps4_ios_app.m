@@ -255,6 +255,60 @@ static void ps4_ios_log_environment(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostics without a launch environment (a Home-screen launch cannot set one).
+//
+// A text file in the app's Documents (visible in Files) or a string in Info.plist
+// supplies extra GNM debug switches for A/B tests on the device. Only PS4_GNM_*
+// keys are accepted. Examples:
+//   PS4_GNM_GPU_UPLOAD_MIN_KB=-1
+//   PS4_GNM_VERIFY_GPU_UPLOAD=1
+// This runs in main after the log files are open and before the runtime creates
+// the renderer; every GNM option is read lazily on its first use.
+// ---------------------------------------------------------------------------
+static void ps4_ios_diag_apply_text(NSString *text, const char *source, int *applied) {
+    if (text.length == 0) return;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+    NSCharacterSet *nl = [NSCharacterSet newlineCharacterSet];
+    NSString *normalized = [text stringByReplacingOccurrencesOfString:@";" withString:@"\n"];
+    for (NSString *raw in [normalized componentsSeparatedByCharactersInSet:nl]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:ws];
+        if (line.length == 0 || [line hasPrefix:@"#"]) continue;
+        NSRange eq = [line rangeOfString:@"="];
+        if (eq.location == NSNotFound) {
+            fprintf(stderr, "[ios-diag] source=%s ignored=no_equals\n", source);
+            continue;
+        }
+        NSString *key = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:ws];
+        NSString *value = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:ws];
+        if (![key hasPrefix:@"PS4_GNM_"] || key.length > 80 || value.length == 0) {
+            fprintf(stderr, "[ios-diag] source=%s ignored key=%s (only non-empty PS4_GNM_* values are accepted)\n",
+                    source, key.UTF8String);
+            continue;
+        }
+        if (setenv(key.UTF8String, value.UTF8String, 1) == 0) {
+            (*applied)++;
+            fprintf(stderr, "[ios-diag] source=%s applied key=%s value=%s\n", source, key.UTF8String,
+                    value.UTF8String);
+        } else {
+            fprintf(stderr, "[ios-diag] source=%s setenv_failed key=%s errno=%d\n", source, key.UTF8String, errno);
+        }
+    }
+}
+
+static void ps4_ios_apply_diag_environment(void) {
+    NSString *path = [[ps4_ios_documents_dir() stringByAppendingPathComponent:@"PS4Recomp"]
+        stringByAppendingPathComponent:@"diag.env"];
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    id plist = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"OGMDGNMEnv"];
+    const int has_plist = [plist isKindOfClass:[NSString class]] && [(NSString *)plist length] > 0;
+    int applied = 0;
+    ps4_ios_diag_apply_text(text, "Documents/PS4Recomp/diag.env", &applied);
+    if (has_plist) ps4_ios_diag_apply_text((NSString *)plist, "Info.plist:OGMDGNMEnv", &applied);
+    fprintf(stderr, "[ios-diag] diag_env=%s present=%d plist_env=%d applied=%d prefix=PS4_GNM_\n",
+            path.UTF8String, text.length > 0 ? 1 : 0, has_plist, applied);
+}
+
+// ---------------------------------------------------------------------------
 // [ios-probe] helpers
 // ---------------------------------------------------------------------------
 
@@ -1346,6 +1400,7 @@ int main(int argc, char **argv) {
         ps4_ios_open_log();
         ps4_ios_log_launch_header();
         ps4_ios_log_environment();
+        ps4_ios_apply_diag_environment();
 
         ps4_ios_install_exception_handler();
 
