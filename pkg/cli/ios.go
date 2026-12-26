@@ -86,7 +86,7 @@ func iosInfoPlist(appName string, meta bundleMeta) string {
     <string>%s</string>
     <key>CFBundleVersion</key>
     <string>%s</string>
-    <key>CFBundleSupportedPlatforms</key>
+%s    <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>iPhoneOS</string>
     </array>
@@ -155,7 +155,7 @@ func iosInfoPlist(appName string, meta bundleMeta) string {
 </dict>
 </plist>
 `, xmlEscape(appName), xmlEscape(meta.BundleID), xmlEscape(meta.DisplayName), xmlEscape(meta.DisplayName),
-		xmlEscape(meta.Version), xmlEscape(meta.Version), iosDeploymentTarget)
+		xmlEscape(meta.Version), xmlEscape(meta.Version), iosIconsPlistXML(), iosDeploymentTarget)
 }
 
 // packageIOSApp writes the flat iOS device bundle: <app>.app/<app>, Info.plist and the AOT
@@ -191,6 +191,12 @@ func packageIOSApp(cfg *Config, appName, compiledBin string) (string, error) {
 		if err := copyFile(guestImage, filepath.Join(bundleDir, "guest_image.bin")); err != nil {
 			return "", fmt.Errorf("copy guest_image.bin into iOS bundle: %w", err)
 		}
+	}
+
+	// Loose PNG app icons at the bundle root; iosInfoPlist lists every one of these names under
+	// CFBundleIcons/CFBundlePrimaryIcon/CFBundleIconFiles (no asset catalog in this build).
+	if err := writeIOSIcons(bundleDir); err != nil {
+		return "", err
 	}
 
 	meta := bundleMetaFor(cfg.AppDir, appName)

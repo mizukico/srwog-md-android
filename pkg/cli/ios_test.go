@@ -3,7 +3,9 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/xml"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,6 +95,70 @@ func TestIOSInfoPlist(t *testing.T) {
 			t.Errorf("iOS Info.plist carries macOS-only key/word %q", unwanted)
 		}
 	}
+	for _, want := range []string{
+		"<key>CFBundleIcons</key>\n    <dict>\n        <key>CFBundlePrimaryIcon</key>\n        <dict>\n            <key>CFBundleIconFiles</key>\n            <array>\n                <string>AppIcon-20.png</string>",
+		"<key>CFBundleIcons~ipad</key>",
+		"<key>CFBundleIconFiles</key>\n    <array>\n        <string>AppIcon-20.png</string>",
+		"<string>AppIcon-1024.png</string>",
+		"<string>AppIcon-180.png</string>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("iOS Info.plist lacks icon block %q", want)
+		}
+	}
+	// No asset catalog is compiled in this build, so the plist must not name an Assets.car icon.
+	if strings.Contains(plist, "CFBundleIconName") {
+		t.Error("iOS Info.plist names CFBundleIconName without an asset catalog")
+	}
+	// The same list is repeated under CFBundleIcons, CFBundleIcons~ipad and legacy CFBundleIconFiles.
+	if got := strings.Count(plist, "<string>AppIcon-"); got != 3*len(iosIconSizes) {
+		t.Errorf("iOS Info.plist lists %d icon names, want %d (3 arrays x %d sizes)", got, 3*len(iosIconSizes), len(iosIconSizes))
+	}
+}
+
+func TestIOSAppIconSet(t *testing.T) {
+	want := map[int]bool{20: true, 29: true, 40: true, 58: true, 60: true, 76: true, 80: true,
+		87: true, 120: true, 152: true, 167: true, 180: true, 1024: true}
+	if len(iosIconSizes) != len(want) {
+		t.Fatalf("iosIconSizes has %d entries, want %d", len(iosIconSizes), len(want))
+	}
+	for _, size := range iosIconSizes {
+		if !want[size] {
+			t.Errorf("unexpected icon size %d", size)
+			continue
+		}
+		name := iosIconName(size)
+		data, err := iosIconPNGs.ReadFile("iosicons/" + name)
+		if err != nil {
+			t.Errorf("embedded icon %s: %v", name, err)
+			continue
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Errorf("%s is not a valid PNG: %v", name, err)
+			continue
+		}
+		if b := img.Bounds(); b.Dx() != size || b.Dy() != size {
+			t.Errorf("%s is %dx%d, want %dx%d", name, b.Dx(), b.Dy(), size, size)
+		}
+		// The source ICON0 is RGB without alpha; every shipped icon must stay opaque.
+		if opaque, ok := img.(interface{ Opaque() bool }); !ok || !opaque.Opaque() {
+			t.Errorf("%s has transparent pixels or an unexpected alpha model", name)
+		}
+	}
+	entries, err := iosIconPNGs.ReadDir("iosicons")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngs := 0
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".png") {
+			pngs++
+		}
+	}
+	if pngs != len(iosIconSizes) {
+		t.Errorf("embedded iosicons/*.png count = %d, want %d", pngs, len(iosIconSizes))
+	}
 }
 
 func TestPackageIOSAppFlatBundle(t *testing.T) {
@@ -118,6 +184,17 @@ func TestPackageIOSAppFlatBundle(t *testing.T) {
 			t.Errorf("flat bundle lacks %s: %v", rel, err)
 		}
 	}
+	for _, name := range iosIconNames() {
+		got, err := os.ReadFile(filepath.Join(bundle, name))
+		if err != nil {
+			t.Errorf("flat bundle lacks iOS icon %s: %v", name, err)
+			continue
+		}
+		want, _ := iosIconPNGs.ReadFile("iosicons/" + name)
+		if !bytes.Equal(got, want) {
+			t.Errorf("bundle icon %s differs from the embedded icon", name)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(bundle, "Contents")); !os.IsNotExist(err) {
 		t.Error("iOS bundle must be flat, not a macOS Contents/ bundle")
 	}
@@ -136,6 +213,12 @@ func TestPackageIOSAppFlatBundle(t *testing.T) {
 	for _, want := range []string{"<string>eboot</string>", "<string>27.0</string>", "<key>UIFileSharingEnabled</key>"} {
 		if !strings.Contains(plist, want) {
 			t.Errorf("bundle Info.plist lacks %q", want)
+		}
+	}
+	for _, want := range []string{"<key>CFBundleIcons</key>", "<key>CFBundlePrimaryIcon</key>",
+		"<key>CFBundleIconFiles</key>", "<string>AppIcon-1024.png</string>"} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("bundle Info.plist lacks icon key %q", want)
 		}
 	}
 
