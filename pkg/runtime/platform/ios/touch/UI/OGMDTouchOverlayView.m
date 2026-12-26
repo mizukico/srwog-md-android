@@ -2022,9 +2022,12 @@ static int OGMDTapSampleCaptureOn(void) {
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
         fprintf(stderr,
                 "[ios-touch] tap confirm-recheck tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
-                "scene=%ld attempts=%d\n",
+                "scene=%ld attempts=%d best=%d cand=(%d,%d,%d)\n",
                 _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
-                OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts);
+                OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts,
+                _target->map_best, _target->on_map ? _target->center_x : -1,
+                _target->on_map ? _target->center_y : -1,
+                _target->on_map ? _target->map_best_radius : 0);
         if (_target->on_map && !reached && _attempts++ < 2) {
             [self scheduleResampleAfterMs:64.0 epoch:ticket queueGen:_queueGen];
             return;
@@ -2053,12 +2056,14 @@ static int OGMDTapSampleCaptureOn(void) {
     const int action = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
     fprintf(stderr,
             "[ios-touch] tap tile=(%d,%d) menu=%s on_map=%d action=%s scene=%ld dx=%d dy=%d radar=%d "
-            "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d)\n",
+            "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d) cand=(%d,%d,%d)\n",
             _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
             OGMDActionName(action), (long)_sceneState, _target->dx, _target->dy,
             ogmd_touch_target_radar(_target) ? 1 : 0, _target->map_best, (double)_fingerPoint.x,
             (double)_fingerPoint.y, (double)size.width, (double)size.height, viewport.left,
-            viewport.top, viewport.right, viewport.bottom, viewport.width, viewport.height);
+            viewport.top, viewport.right, viewport.bottom, viewport.width, viewport.height,
+            _target->on_map ? _target->center_x : -1, _target->on_map ? _target->center_y : -1,
+            _target->on_map ? _target->map_best_radius : 0);
     // A weak pulse can hide the cursor for a frame.  A retry must never
     // confirm a different menu or fall through to direct touch.
     if (_retryMenu != OGMD_MENU_NONE && _target->menu != (OgmdTouchMenu)_retryMenu) {

@@ -247,3 +247,73 @@ prot evidence above):
   `ogmd_touch_sample_geometry` / `ogmd_touch_sample_source_coord` tests cover
   the 1920x1080 -> 384x216 single-pass mapping and the three-mode tile edges.
   The host C suite is 931 checks, 0 failures.
+
+W3108 (2026-12-26; build 2026122605: W3102 content-only sampling works, but
+the map cursor still scores below 16 on real frames):
+
+- **Evidence (2605, three content-only captures)**.  File names below are
+  under `...\PS4Recomp\captures\`; each was replayed through the production
+  `ogmd_touch_target.c`:
+  * `tap_1798273142032.png` (tap tile 311,125): old best **0** (clear white
+    four-arrow cursor, yet no candidate).  Arrow pixels measure neutral grey
+    (123,125,126) with a (201,200,205) core and edges around 116.  The old
+    white gate `r>150` kept only the brightest core: of the four arrowheads
+    only the top one was marked, so no 3-corner candidate could form.
+  * `tap_1798273245992.png` (tap tile 160,156): old best **8/8/12** (log
+    retries).  Cyan arrows peak at (0,90,137) with dim edges (0,72,114).  The
+    old `ally` gate `b>135, b-r>110, g-r>68` kept only the brightest line;
+    the right/bottom corners scored 4+4 (one-arrow normalised 12), below 16.
+  * `tap_1798273250058.png` (tap tile 197,112): old best **9/7/7**.  The same
+    cyan cursor over the highlighted (blue) movement-range tiles: dim pixels
+    fall below the old gate and a 3-corner candidate only reaches 7.
+  * Later tap (190,122) was `MOVE best=19 dx=-1 dy=-3`; its three
+    confirm-recheck frames were not saved (capture is only for BLOCK), and
+    the recheck could not form a candidate under the old gates (best < 16).
+- **Recoloured thresholds (measured, not just lowered `best<16`)**:
+  * `white`: `r > 150` -> **`r > 80`**, the same upper bound `r < 253`,
+    `b >= r-12`, `b <= r+34`, `|g-r| < 18`.  Observed white-arrow range is
+    r 116..201 (pulse dim-to-core); r>80 keeps the dim arrows and still
+    excludes the dark-blue map background (r<=30).  A 0.8x dimmed capture
+    still detects (best 26), 0.6x still 17.
+  * `ally`: `b>135, b-r>110, g-r>68` -> **`b>96, b-r>74, g-r>41`**, same
+    `r<62, g<163`.  Observed cyan-arrow range b 113..192, g 60..133; the
+    highlighted map fill is b<=56, g<=23.  0.8x dimmed captures still detect
+    (best 19/18), 0.9x gives the original 21/20.
+  * The `ally_card` bright-cyan fallback, `enemy` red rule, radius 11..21,
+    tilt -4..4, corner arithmetic, one-arrow occlusion normalisation, and
+    `best < 16` block gate are unchanged.  The white `+peak` stays for color 1.
+- **Results on the three captures** (production C, real `tap` tile):
+  * 2032: best **26**, cand centre (191,116) r16 -> `MOVE dx=4 dy=-3`
+    (was BLOCK best=0).  This is the far-tap negative: it is a move, not a
+    confirm; recheck with expand=false also reports MOVE.
+  * 245992: best **21**, cand (154,157) r18 -> `CONFIRM` for tile (160,156)
+    (was BLOCK best=8/8/12).
+  * 250058: best **20**, cand (155,159) r17 -> `MOVE dx=-1 dy=-3` for tile
+    (197,112) (was BLOCK best=9/7/7).
+- **False-positive checks**: replaying all 16 real captures (13 old W3098
+  whole-surface samples + these 3) gives exactly one candidate cluster per
+  image where a cursor exists and none for `tap_1798265213500` (no cursor).
+  11 of the 13 old captures now also detect their real cursor (was 3); the
+  existing no-cursor sample stays BLOCK.  Threshold sweep: white-only
+  relaxation down to r>60 stayed single-cluster; lowering the cyan floor to
+  b>80 produced extra clusters near the bottom HUD bar (y~197..202), so 96
+  keeps a margin above that.  Synthetic solid blue range tile (0,60,100),
+  bright cyan block (0,120,180), grey block (123,125,126), radar corners and
+  a grey grid all stay BLOCK (<16).  A synthetic white or cyan rhombus made
+  from the measured colours (and 80% pulse-dimmed / top-arrow-occluded
+  variants) is CONFIRM at its centre; the white variant reports a non-zero
+  dx/dy MOVE for a far tap.  Residual: the old water-tinted pale-blue cursor
+  in `tap_1798265185268` is still below threshold (best 10 with a dimmer test
+  rule, best 0 at the shipped rule) - no false positive, but a future
+  content-only sample over water is still evidence to collect.
+- **Diagnostics**: `OgmdTouchTarget` gained `map_best_radius` (the radius of
+  the best candidate even when `map_best < 16`; `center_x/center_y` already
+  hold that candidate).  The always-on `tap tile=...` line and the
+  `tap confirm-recheck ...` line now append `best=.. cand=(x,y,r)`; the
+  recheck line also prints `best`.  No pixel dumps, no extra sampling, no
+  change to W3102's map semantics (BLOCK is still terminal, MOVE only
+  confirms when the recheck is reached).
+- **Tests**: host C suite **963 checks, 0 failures**; new sections cover
+  white cursor real colours, 80% pulse dim, top-arrow occlusion, cyan cursor
+  real colours, and blue-tile / bright-cyan / grey-block negatives plus the
+  preserved `map_best_radius`.

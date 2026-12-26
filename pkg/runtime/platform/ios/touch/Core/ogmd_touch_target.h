@@ -57,6 +57,8 @@ typedef struct OgmdTouchTarget {
     OgmdTouchMenu menu;
     bool retry_highlight;
     int map_best; // W3086 diagnostic: cursor-detection score of the last map tap (0 elsewhere)
+    int map_best_radius; // W3108 diagnostic: best candidate's radius even when map_best < 16
+                         // (center_x/center_y also keep the best candidate in that case)
 
     // --- private: map cursor tracking ---
     int center_x;

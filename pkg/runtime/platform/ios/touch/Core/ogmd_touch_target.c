@@ -355,15 +355,28 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
         }
         const uint32_t p = t->pixels[i];
         const int r = red(p), g = green_of(p), b = blue_of(p);
-        // Translucent white arrows pick up a blue cast over water and Earth.
-        const bool white = r > 150 && r < 253 && b >= r - 12 && b <= r + 34 && iabs(g - r) < 18;
-        bool ally = b > 135 && b - r > 110 && g - r > 68 && r < 62 && g < 163;
+        // W3108: the 2605 content-only captures showed the cursor carries the
+        // brightness of the game's pulse.  The white four-arrow cursor peaks at
+        // r~201 but its dim arrows are neutral grey r=116..145 (pulse phase);
+        // the old r>150 gate cut the arrow heads in half (clear cursor, best=0).
+        // r>80 still sits far above the dark-blue map background (r<=30) and
+        // was checked over all 16 real 2604/2605 captures: no candidate cluster
+        // appears anywhere except at a visible cursor (one water-tinted old
+        // cursor stays below threshold).  The neutral cast constraints stay.
+        const bool white = r > 80 && r < 253 && b >= r - 12 && b <= r + 34 && iabs(g - r) < 18;
+        // The cyan arrows peak at (0,90,137) and dim to (0,72,114).  The old
+        // b>135 gate kept only the brightest line, so the corner score stalled
+        // at 7/12.  b>96 / b-r>74 / g-r>41 include the measured arrow body but
+        // still reject the blue map fill (b<=56, g<=23); the bottom help-bar
+        // cyan only starts matching below about b=80 in the scan.
+        bool ally = b > 96 && b - r > 74 && g - r > 41 && r < 62 && g < 163;
         if (ally_card && b > 175 && b - r > 110 && g - r > 50 && b - g > 24 && r < 89) ally = true;
         const bool enemy = r > 118 && r - g > 65 && r - b > 60;
         t->marks[i] = (int8_t)(white ? 1 : ally ? 2 : enemy ? 3 : 0);
     }
-    int best = 0;
+    int best = 0, best_radius = 0;
     t->center_x = t->center_y = t->radius = 0;
+    t->map_best_radius = 0;
     for (int y = 28; y < H - 7; ++y) {
         for (int x = 28; x < W - 28; ++x) {
             const int bottom = y * W + x;
@@ -406,6 +419,7 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
                         t->center_x = x;
                         t->center_y = middle / W;
                         t->radius = r;
+                        best_radius = r;
                     }
                 }
             }
@@ -413,6 +427,9 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
     }
     // A missing cursor must never turn a distant tap into a blind confirm.
     t->map_best = best;
+    // W3108 diagnostic: keep the best candidate's radius even when it is
+    // rejected, so the overlay can log cand=(x,y,r) next to best.
+    t->map_best_radius = best_radius;
     if (best < 16) {
         t->radius = 0;
         return OGMD_HIT_BLOCK;
@@ -434,6 +451,7 @@ int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) 
     t->retry_highlight = false;
     t->radius = 0;
     t->map_best = 0;
+    t->map_best_radius = 0;
     if (x < 0 || y < 0 || x >= W || y >= H) return OGMD_HIT_BLOCK;
 
     // Modal yes/no: changing the highlighted answer is never a confirmation.
