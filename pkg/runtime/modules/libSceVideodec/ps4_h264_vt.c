@@ -8,6 +8,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+#include <time.h>
+
+// Scene classifier input (the Android ps4_h264_is_video_active equivalent):
+// milliseconds of the last picture handed to VideoToolbox successfully, on
+// CLOCK_MONOTONIC.  ps4_gnm_draw.mm reads it once per flip; a movie, title
+// movie or CG therefore keeps the iOS touch scene at 0.
+static _Atomic int64_t g_vt_last_decoded_ms = 0;
+
+static int64_t vt_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+int ps4_h264_is_video_active(void) {
+    const int64_t last = atomic_load_explicit(&g_vt_last_decoded_ms, memory_order_relaxed);
+    if (last <= 0) return 0;
+    return (vt_now_ms() - last) < 1200 ? 1 : 0;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Bitstream parsing (portable)
@@ -1017,6 +1037,8 @@ int h264vt_decode(H264VtDecoder *d, const uint8_t *au, size_t size, int64_t pts,
     }
     if (sb) CFRelease(sb);
     if (bb) CFRelease(bb);
+    if (submitted && st == noErr)
+        atomic_store_explicit(&g_vt_last_decoded_ms, vt_now_ms(), memory_order_relaxed);
     pthread_mutex_lock(&d->q_lock);
     if (!submitted) t->refs--; // VideoToolbox never saw the tag
     if (st != noErr && deliver_locked(d, t, NULL)) d->errors++;

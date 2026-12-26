@@ -1,0 +1,15 @@
+address	用途	来源 code_NNN.s 文件:行	x86 注释摘录	HLE 锚点/arena diff 报告 sha256	等级	是否启用
+0x01047090	view-proj float[16] 列主序 (static ELF .bss)	Android 源 android/native/aot_direct_touch.cpp:33（常量）, :307（读取）；iOS build-ios-src/code_*.s 精确字面 0 命中（2026-12-26）	—	—（无 iOS Anchor Trace / Arena Diff 原件）	Unconfirmed（iOS）；Android 源注释称 Verified，未附原始证据	是（继承 Android CUSA04712 01.01；真机确认待做）
+0x1037b320	地图光标 X 瓦片坐标 float（tile N + 0.5f）	Android 源 :34（常量）, :287-289（读取）；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+0x1037b324	地图光标 Y 高程 float（ground elevation）	Android 源 :35（常量）, :287-289；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+0x1037b328	地图光标 Z 瓦片坐标 float（tile M + 0.5f）	Android 源 :36（常量）, :287-289；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+0x1037b330	光标 16B CAS 保留的第 4 个 word（不写，原样保留）	Android 源 :118-140（kAddrMapCursorX..+15 的 CAS）；iOS code_*.s 未定位	—	—（无原件）	Unconfirmed（iOS）	是（继承；只保留不解释）
+0x19a3d690	待机（intermission）根菜单 vtable 槽，期望 0x00e675f8	Android 源 :38-39（常量）, :183（判等）；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+0x19a3d6a8	待机根菜单子状态 u32，必须 == 0	Android 源 :40（常量）, :184（判等）；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+0x19a3d6ac	待机根菜单当前行 i32 [0..6]	Android 源 :41（常量）, :191-199（读取/写 row-1）；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+0x19a87838	战术菜单根指针 -> heap 对象（需 0x20000000<=p<0x80000000、8 对齐）	Android 源 :43（常量）, :215（读取）；iOS code_*.s 精确字面 0 命中	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+obj+0x0	战术对象 vtable 槽：0x00e69798 -> 机体菜单；0 为空格菜单	Android 源 :44（常量）, :251（判等）；iOS code_*.s 未定位对象归属	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+obj+0x120	空格菜单可用条件：u32 低 8 位 == 1	Android 源 :224（读取）；iOS code_*.s 未定位对象归属	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+obj+0x124	空格菜单当前行 i32 [0..6]	Android 源 :225, :238（读取/写 row-1）；iOS code_*.s 未定位对象归属	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+obj+0x128	空格菜单可用条件：u32 == 1	Android 源 :223（读取）；iOS code_*.s 未定位对象归属	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）
+obj+0x6c28	机体菜单当前行 i32 [0..5]	Android 源 :252（读取）；iOS code_*.s 有通用 0x6c28 立即数，未验证对象归属	—	—（无原件）	Unconfirmed（iOS）	是（继承；真机确认待做）

@@ -162,6 +162,11 @@ int h264vt_queued(H264VtDecoder *d);
 int h264vt_drop_errors(H264VtDecoder *d);
 void h264vt_frame_free(H264VtFrame *f);
 
+// Scene-classifier input, the Android ps4_h264_is_video_active() equivalent:
+// 1 while a picture was handed to VideoToolbox within the last 1200 ms (a
+// movie, title movie or CG), else 0.  Thread safe.
+int ps4_h264_is_video_active(void);
+
 // Linear NV12 geometry of a picture.
 static inline uint32_t h264vt_pitch(uint32_t width) { return (width + 63u) & ~63u; }
 static inline uint32_t h264vt_aligned_height(uint32_t height) { return (height + 15u) & ~15u; }

@@ -5,22 +5,21 @@
 // ps4_ios_app.m calls ps4_ios_touch_host_attach() after the root view exists
 // and before the guest thread starts.  The Metal presenter calls the
 // presented/lost functions with the drawable lifecycle; the overlay's own
-// root read hook (ogmd_ios_input.c) keeps the direct-touch viewport revision
-// and a provisional scene hint up to date.  Until the engine grows a real
-// scene classifier, the hint (guest-memory state that the resolver itself can
-// act on: intermission root menu, open command/unit menu, or a neutral map
-// with a readable half-tile cursor and invertible view-projection) is polled
-// at 5 Hz with 3-sample hysteresis and published to -[setSceneState:].
+// root read hook (ogmd_ios_input.c) keeps the direct-touch viewport revision up
+// to date.
 //
-// Known I2 limits (see docs/触屏模块设计.md §13 and the I2 report):
-//   * no Metal frame sampler yet: pixel-classified menus are not available,
-//     single taps use the guest-memory direct-touch path or fall back to CIRCLE;
-//   * the presenter only fits the frame (16:9 letterbox), so the overlay starts
-//     in that display-scale mode; the scale wheel logs a mode change but the
-//     presenter does not stretch/smart-crop yet;
-//   * scene hint is conservative and provisional, not the Android draw-metric
-//     classifier: battle/video scenes can only be marked 0 by external
-//     ps4_ios_touch_host_set_scene_state() until that classifier lands.
+// W3076 wiring:
+//   * the GNM/Metal draw-metric scene classifier (ogmd_scene.c, Android
+//     m1c_host.cpp thresholds) pushes 0/1/2 through set_scene_state; the first
+//     flip announces it as the owner and the provisional guest-memory hint
+//     poller (5 Hz, 3-sample hysteresis) stops.  The hint stays as a fallback
+//     only until that first flip;
+//   * frameSampler is ps4_metal_screen_sample_frame: an on-demand 384x216 RGBA8
+//     sample of the whole presented picture (bars included), called back on the
+//     main thread after the GPU finished the sampled frame's command buffer;
+//   * displayScaleHandler sets the presenter's Stretch/Smart/Fit16x9 mode (the
+//     overlay's persisted value, Android default Stretch) so the next frame is
+//     blitted and published in that rectangle.
 #import <UIKit/UIKit.h>
 
 #import "ps4_ios_touch_host.h"
@@ -33,6 +32,7 @@
 #include "ogmd_direct_touch.h"
 #include "ogmd_viewport.h"
 #include "ps4_ios_probe.h"
+#include "ps4_metal_screen.h"
 #include "ps4_vblank_clock.h"
 
 extern void ps4_ios_enable_save_picker(void);
@@ -71,17 +71,31 @@ static _Atomic int g_touch_surface_fresh = 0;
     };
     overlay.displayScaleHandler = ^(NSInteger mode) {
         (void)weakSelf;
-        // The I2 presenter presents an aspect-preserving fitted frame only.
-        ps4_ios_probe_log("touch display_scale_mode=%ld (presenter Fit in I2)", (long)mode);
+        // Hot display scale in the Metal presenter: the next frame is blitted
+        // into the new rectangle (Stretch / Smart / Fit16x9) and publishes it.
+        ps4_metal_screen_set_display_scale((int)mode);
+        ps4_ios_probe_log("touch display_scale_mode=%ld", (long)mode);
     };
-    // I2: no Metal 384x216 readback sampler yet; taps use guest direct touch.
-    overlay.frameSampler = nil;
+    // On-demand 384x216 RGBA8 sample of the picture the game just presented
+    // (display-scale rectangle + black bars, no overlay).  Only a tap that
+    // needs pixel classification asks for it; completion is on the main thread.
+    overlay.frameSampler = ^(void (^completion)(const uint8_t *rgba, int width, int height)) {
+        ps4_metal_screen_sample_frame(completion);
+    };
     overlay.surfaceFresh = NO;
-    // The presenter draws the frame centred at its native aspect (Fit 16:9).
-    // Keep the overlay's sampling/label geometry on the same mode.
-    overlay.displayScaleMode = OGMD_SCALE_FIT_16X9;
+    // The overlay loaded the persisted mode (Android default Stretch = 0 when
+    // no value was ever stored).  Its handler pushes it to the presenter when
+    // the view joins the window; push once more here because attach runs
+    // before the first didMoveToWindow.
+    ps4_metal_screen_set_display_scale((int)overlay.displayScaleMode);
     [rootView addSubview:overlay];
-    [overlay setSceneState:0];
+    {
+        // The GNM/Metal scene classifier may already have published a state
+        // before the root view existed (first flip happens during boot).
+        const int initial = atomic_load_explicit(&g_touch_scene_atomic, memory_order_relaxed);
+        g_touch_scene_published = initial;
+        [overlay setSceneState:(NSInteger)initial];
+    }
 
     g_touch_overlay = overlay;
     ps4_ios_enable_save_picker();
@@ -92,9 +106,9 @@ static _Atomic int g_touch_surface_fresh = 0;
                                                  repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:g_touch_scene_timer forMode:NSRunLoopCommonModes];
 
-    ps4_ios_probe_log("touch_host attached bounds=%.1fx%.1f scale=%.2f fit=16:9 sampler=0",
+    ps4_ios_probe_log("touch_host attached bounds=%.1fx%.1f scale=%.2f display_scale=%ld sampler=1",
                       rootView.bounds.size.width, rootView.bounds.size.height,
-                      UIScreen.mainScreen.scale);
+                      UIScreen.mainScreen.scale, (long)overlay.displayScaleMode);
 }
 
 - (void)applyScene:(int)state {

@@ -116,6 +116,25 @@ void ps4_metal_screen_destroy(void);
 void ps4_metal_screen_request_close(void);
 void ps4_metal_screen_request_terminate(void);
 
+// iOS display scale of the presented picture (ogmd_viewport.h values):
+// 0 = Stretch, 1 = SmartStretch (at most 12% aspect distortion), 2 = Fit16x9.
+// Android's default is Stretch; a guest frame that is not 16:9 (title/movie
+// frames keeping their own raster aspect) is always fitted.  Hot: the next
+// presented frame uses the new rectangle and publishes it for touch.
+void ps4_metal_screen_set_display_scale(int mode);
+int ps4_metal_screen_display_scale(void);
+
+#ifdef __OBJC__
+// iOS only: on-demand sample of the picture the game last presented, for the
+// touch pixel classifier.  384x216 RGBA8, row-major, top-left first, the whole
+// presented surface (display-scale rectangle plus its black letterbox bars),
+// output gamma applied, no HUD and no UIKit overlay.  `completion` runs on the
+// main thread exactly once per call, with a pointer valid only during the
+// call; it is NULL when no frame could be sampled within the request's budget.
+// Nothing is sampled without a request and no bytes are written to disk.
+void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *rgba, int width, int height));
+#endif
+
 #ifdef __cplusplus
 }
 #endif

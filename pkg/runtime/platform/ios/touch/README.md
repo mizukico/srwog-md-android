@@ -34,12 +34,18 @@ Married to the iOS host:
 - `platform/ios/ps4_ios_app.m` attaches the overlay to the root view before
   booting the guest and reports background surface loss.
 - `platform/ios/ps4_ios_touch_host.m/.h` owns the overlay instance, the
-  provisional scene state (0/1/2, 5 Hz poll with 3-tick hysteresis), surface
-  freshness, the speed multiplier handler (ps4_vblank_set_speed) and the
-  exit/background delegate callbacks.
+  scene hand-over (the GNM/Metal classifier state is pushed here), surface
+  freshness, the speed multiplier handler (ps4_vblank_set_speed), the on-demand
+  frame sampler and display-scale handler, and the exit/background delegate
+  callbacks.  The old guest-memory hint poller only runs until the first flip
+  announces the real classifier (or an external `set_scene_state` call).
 - `modules/libSceVideoOut/ps4_metal_screen.m` inserts its Metal view below the
   overlay, publishes/invalidates `OgmdPresentedViewport` for the frame actually
   encoded/presented (GPU and CPU present paths) and reports surface freshness.
+  Since W3076 its drawable is the whole screen backing and every present path
+  blits the game image into the `ogmd_present_rect_for_scale` rectangle
+  (Stretch / Smart 12% / Fit16x9; non-16:9 guest frames always Fit); the bars
+  are cleared black and the same rectangle is what touch unprojection uses.
 - `platform/ios/ps4_ios_save_dialog.c` is the Cocoa-free port of the Android
   headless `ps4_null_dialog.c` interactive LIST save/load dialog, plus the
   `ogmd_save_dialog_pending/snapshot/choose` bridge.  It replaces the excluded
@@ -50,28 +56,53 @@ Exclusions in `pkg/cli/ios.go`: `modules/libScePad/ps4_pad.m` and
 `Core/ogmd_ios_input.c` defines the same ScePad/SceKeyboard strong symbols (the
 AppKit keyboard caller is macOS-only anyway).
 
-State at I2 (2026-12-26): compiles cleanly against iPhoneOS 27.1 for all 16 new
-or changed units (`-c`, arm64-apple-ios27.0).  A local regeneration with the
-previous generator binary produced a 452-unit iOS source set (it still
-contained `ps4_keyboard.m`, which the updated ios.go now excludes) and all 452
-units passed `-fsyntax-only` with that SDK.  Not yet linked locally (no
-Go/Xcode in the authoring sandbox).  Known limits of this first integration:
+State at W3076 (2026-12-26): the three pieces left open at I2 are implemented.
 
-- no Metal 384x216 frame sampler yet (`overlay.frameSampler = nil`): single taps
-  use guest direct touch or fall back to CIRCLE; pixel-classified-only menus are
-  not available until a sampler is wired;
-- the scene state is a provisional guest-memory hint (intermission root menu,
-  open command/unit menu, or neutral map with valid cursor/view-proj); the
-  Android draw-metric classifier for battle/video scenes (state 2) is not ported
-  yet, so smart speed never sees battle state and direct touch can stay enabled
-  during a battle if the map cursor/image fields remain valid.  An engine
-  classifier can override via `ps4_ios_touch_host_set_scene_state(0|1|2)`;
-- the presenter currently presents an aspect-fit frame only; the overlay starts
-  in that FIT_16X9 scale mode and the wheel's scale-cycle only changes the label
-  and overlay mode (presenter stretch/smart modes are a follow-up);
-- direct-touch guest addresses are inherited from the Android 01.01 work and
-  still need the iOS `direct_touch_evidence.tsv` + on-device confirmation (see
-  验收/iOS测试方案-借鉴Android.md); do not treat them as device-confirmed yet.
+- **Frame sampler**: `ps4_metal_screen_sample_frame()` (iOS) samples the picture
+  the game just presented on demand: 384x216 RGBA8, row-major, top-left first,
+  the whole presented surface (display-scale rectangle plus black bars), output
+  gamma applied, no HUD and no overlay.  A request only sets a pending flag;
+  the next present pass encodes one small linear-sampled render pass from the
+  same `img` and rectangle and its completed handler reads the shared texture
+  once, after the GPU is done, then calls the completion on the main thread
+  (`NULL` when no frame served it in 150 ms).  Nothing is read back per frame
+  and nothing is written to disk.  `overlay.frameSampler` is wired to it.  The
+  overlay cuts the game content out of the whole-surface sample with the
+  published viewport (`ogmd_touch_sample_extract_content`) before handing the
+  Android-layout 384x216 pixels to `ogmd_touch_target_set_rgba`, and maps the
+  finger with `ogmd_touch_sample_tile` (bars reject as tile -1).
+- **Scene classifier 0/1/2**: `Core/ogmd_scene.c` is the Android
+  `m1c_host.cpp:742-799` state machine with the same thresholds, candidates and
+  frame counts.  `ps4_gnm_draw.mm` counts, at every encoded draw, the frame's
+  draws (cumulative delta), depth-write draws, MRT>1 draws and the three battle
+  pixel-shader hashes; at the flip (`ps4draw::Present`) it exchanges the
+  per-flip counters and adds `ps4_h264_is_video_active()` (VideoToolbox decode
+  within 1200 ms, `ps4_h264_vt.c`).  A committed transition calls
+  `ps4_ios_touch_host_set_scene_state(0|1|2)`, so Smart speed can reach 2x and
+  auto-skip can trigger.  The first flip announces the classifier as the scene
+  owner and stops the provisional hint poller.  Hot path cost: five relaxed
+  atomics per draw and one state-machine step per flip; transitions only log.
+- **Display scale**: `ps4_metal_screen_set_display_scale(0|1|2)` is applied on
+  the next present in both the GPU (`present_encode`) and CPU
+  (`present_frame` / `present_texture`) paths.  The overlay's persisted
+  `displayScaleMode` (Android default Stretch when unset) drives it through
+  `displayScaleHandler`; labels/badges come from the same value.  The drawable
+  now covers the screen backing, so Stretch/Smart/Fit are real changes in the
+  picture, `ogmd_viewport_publish` reports the exact blitted rectangle, and
+  touch + pixel sampling use it.  A frame whose raster aspect is not 16:9
+  (guest-only title/movie frames) is always fitted, per Android's
+  `original_aspect -> Fit16x9`.
+- **Not done**: iOS has no ultrawide projection patch (Android's
+  `Ps4RtUltrawide` only matches CUSA03219 anyway, not CUSA04712), so
+  `original_aspect` is approximated from the frame's own raster aspect.  The
+  presenter/classifier have not been exercised on a device.  The direct-touch
+  guest addresses are still inherited from the Android 01.01 work: see
+  `direct_touch_evidence.tsv` at the repository root (all rows Unconfirmed on
+  iOS; no Anchor Trace / Arena Diff has been run).  An Android host
+  `anchor/arena` artifact is not present in this repository either.
 
-The host-agnostic C tests under `iOS-touch/TouchLayer/Tests/` (562 checks,
-0 failures) cover the portable logic; run them after editing `Core/`.
+Local evidence: 7 changed units compile with `-c` (arm64-apple-ios27.0,
+iPhoneOS 27.1 SDK, upstream clang 23.1.4); the host C tests under
+`iOS-touch/TouchLayer/Tests/` pass (805 checks, 0 failures; includes the
+Android classifier thresholds and the whole-surface sample mapping).  No Go
+toolchain or ld64 link was available locally.

@@ -90,6 +90,33 @@ OgmdPresentedTouch ogmd_viewport_read(void);
 // Convenience callback shaped for OgmdTouchHost.read_presented.
 bool ogmd_viewport_read_into(OgmdPresentedViewport *vp, uint64_t *revision);
 
+// ---- whole-surface classifier sample ---------------------------------------
+// The iOS frame sampler returns a 384x216 RGBA8 sample of the whole presented
+// surface: the display-scale rectangle plus its black letterbox bars.  The
+// pixel classifier (ogmd_touch_target.c, the Android TouchTarget.java layout)
+// expects a 384x216 sample of the game content alone.  These helpers derive
+// that content sample from the published drawable-pixel viewport, so the
+// classifier viewport is the rectangle the presenter really blitted.
+
+// Content rectangle of the game picture inside a sample_w x sample_h sample
+// of the whole presented surface.  Fractional sample pixels.
+bool ogmd_touch_sample_content(const OgmdPresentedViewport *vp, int sample_w, int sample_h,
+                               float *x, float *y, float *w, float *h);
+
+// Resample the content rectangle out of a whole-surface RGBA8 sample into a
+// content-only RGBA8 sample (dst_w x dst_h, row-major, top-left first) with
+// bilinear filtering.  Returns false for invalid arguments.
+bool ogmd_touch_sample_extract_content(const uint8_t *src, int src_w, int src_h,
+                                       const OgmdPresentedViewport *vp,
+                                       uint8_t *dst, int dst_w, int dst_h);
+
+// Tile of a touch point normalized to the whole presented surface (nx, ny in
+// [0,1), origin top-left) in the content sample above (0..dst_w-1,
+// 0..dst_h-1).  False for a point in the letterbox bars or outside a valid
+// presented viewport.
+bool ogmd_touch_sample_tile(const OgmdPresentedViewport *vp, float nx, float ny,
+                            int dst_w, int dst_h, int *tile_x, int *tile_y);
+
 #ifdef __cplusplus
 }
 #endif

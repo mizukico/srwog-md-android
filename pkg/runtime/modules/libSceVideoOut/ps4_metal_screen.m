@@ -103,6 +103,7 @@ static void window_place_check(void) {
 // iOS: the host is a UIKit UIWindow + root UIViewController created by ps4_ios_app.m.
 // PS4MetalView's layer is a CAMetalLayer (UIView owns it); CADisplayLink keeps the display
 // refresh hint current. Touch input is intentionally not wired in this I1 shell.
+static void ios_refresh_drawable_size(void);
 @interface PS4MetalView : UIView
 - (void)displayLinkTick:(CADisplayLink *)link;
 @end
@@ -110,6 +111,12 @@ static void window_place_check(void) {
 @implementation PS4MetalView
 + (Class)layerClass { return [CAMetalLayer class]; }
 - (BOOL)canBecomeFirstResponder { return YES; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    // The drawable is the whole screen backing (see ios_refresh_drawable_size):
+    // rotation and any other bounds change must follow the view.
+    ios_refresh_drawable_size();
+}
 - (void)displayLinkTick:(CADisplayLink *)link { (void)link; query_display_main(); }
 @end
 
@@ -128,6 +135,75 @@ static BOOL g_inited = NO;
 
 #if !TARGET_OS_OSX
 static CADisplayLink *g_displayLink = nil;
+
+// ---------------------------------------------------------------------------
+// iOS display scale + full-screen composition (Android Android 1.5.0 display
+// scale modes: 0 = Stretch, 1 = SmartStretch (max 12% distortion), 2 = Fit16x9)
+//
+// Android's swapchain fills the surface and the presenter blits the game image
+// into the integer rectangle picked by Ps4RtGraphics::SelectDisplayBlit.  On iOS
+// the CAMetalLayer drawable is now the full screen backing (bounds * scale,
+// gravity Resize) and every present path encodes the same rectangle as its
+// viewport, clearing the rest black.  That rectangle is what
+// ogmd_viewport_publish() reports, so touch unprojection and the pixel
+// classifier sampling stay on the picture that is really shown.
+// ---------------------------------------------------------------------------
+static _Atomic int g_ios_display_scale = OGMD_SCALE_STRETCH; // Android default (window_android.cpp)
+static _Atomic uint64_t g_ios_drawable_px = 0;               // w | h << 32, main thread caches it
+static const char *const kIosScaleNames[OGMD_SCALE_COUNT] = {"stretch", "smart", "fit16x9"};
+
+static int ios_display_scale(void) {
+    const int v = atomic_load_explicit(&g_ios_display_scale, memory_order_relaxed);
+    return v < OGMD_SCALE_STRETCH ? OGMD_SCALE_STRETCH
+           : (v > OGMD_SCALE_FIT_16X9 ? OGMD_SCALE_FIT_16X9 : v);
+}
+
+int ps4_metal_screen_display_scale(void) { return ios_display_scale(); }
+
+void ps4_metal_screen_set_display_scale(int mode) {
+    if (mode < OGMD_SCALE_STRETCH || mode > OGMD_SCALE_FIT_16X9) return;
+    const int prev = atomic_exchange_explicit(&g_ios_display_scale, mode, memory_order_relaxed);
+    if (prev != mode)
+        fprintf(stderr, "[ios-touch] display scale %d (%s) -> %d (%s)\n", prev, kIosScaleNames[prev], mode,
+                kIosScaleNames[mode]);
+}
+
+// Android frame->original_aspect (vk_presenter_android.cpp:446-447): a guest-only
+// title/movie frame that has no ultrawide scene override keeps its raster aspect
+// and the final blit is always Fit16x9.  iOS has no ultrawide projection patch,
+// so the flag is the frame's own aspect: a non-16:9 raster frame is fitted.
+static bool ios_frame_original_aspect(NSUInteger w, NSUInteger h) {
+    if (!w || !h) return false;
+    const double aspect = (double)w / (double)h;
+    return fabs(aspect - 16.0 / 9.0) > 0.02;
+}
+
+static void ios_refresh_drawable_size(void) {
+    if (!g_view || !g_metalLayer) return;
+    const CGSize b = g_view.bounds.size;
+    const CGFloat scale = g_view.contentScaleFactor > 0 ? g_view.contentScaleFactor : UIScreen.mainScreen.scale;
+    const uint64_t w = (uint64_t)llround(b.width * scale), h = (uint64_t)llround(b.height * scale);
+    if (!w || !h) return;
+    const uint64_t packed = w | (h << 32);
+    if (atomic_load_explicit(&g_ios_drawable_px, memory_order_relaxed) == packed) return;
+    g_metalLayer.drawableSize = CGSizeMake((CGFloat)w, (CGFloat)h);
+    atomic_store_explicit(&g_ios_drawable_px, packed, memory_order_relaxed);
+    fprintf(stderr, "[ios-touch] drawable %llux%llu (bounds %.1fx%.1f @%.2f)\n", (unsigned long long)w,
+            (unsigned long long)h, (double)b.width, (double)b.height, (double)scale);
+}
+
+// Integer destination rectangle of the frame in the drawable, from the shared
+// Android formula.  `original_aspect` follows the frame's raster aspect (see
+// ios_frame_original_aspect) and forces Fit16x9.
+static OgmdPresentedViewport ios_present_rect(NSUInteger frame_w, NSUInteger frame_h, NSUInteger surface_w,
+                                               NSUInteger surface_h) {
+    OgmdPresentedViewport vp;
+    memset(&vp, 0, sizeof vp);
+    const bool original_aspect = ios_frame_original_aspect(frame_w, frame_h);
+    ogmd_present_rect_for_scale(ios_display_scale(), original_aspect, (int)frame_w, (int)frame_h, (int)surface_w,
+                                (int)surface_h, &vp);
+    return vp;
+}
 #endif
 
 // The host UI must be driven from the main thread. Guest code runs on other host threads
@@ -459,7 +535,10 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_metalLayer.device = g_device;
         g_metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
         g_metalLayer.framebufferOnly = YES;
-        g_metalLayer.contentsGravity = kCAGravityResizeAspect;
+        // The drawable covers the whole screen backing; the game image is
+        // placed inside it by the display-scale rectangle (the old
+        // ResizeAspect gravity only ever did Fit).
+        g_metalLayer.contentsGravity = kCAGravityResize;
         g_metalLayer.backgroundColor = [UIColor blackColor].CGColor;
         const char *cs_env = getenv("PS4_COLORSPACE");
         if (!(cs_env && strcmp(cs_env, "native") == 0)) {
@@ -467,7 +546,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
             g_metalLayer.colorspace = srgb;
             CGColorSpaceRelease(srgb);
         }
-        g_metalLayer.drawableSize = CGSizeMake(g_width, g_height);
+        ios_refresh_drawable_size();
         g_metalLayer.maximumDrawableCount = 3;
         // displaySyncEnabled is macOS/MacCatalyst-only (not declared by the iPhoneOS SDK);
         // iOS CAMetalLayer presents in sync with the display by default.
@@ -531,21 +610,10 @@ static void pstats_presented(id<MTLDrawable> d) {
 }
 
 #if !TARGET_OS_OSX
-// iOS touch layer: publish the exact drawable-pixel rectangle of the game
-// image presented by this Metal screen (ogmd_viewport reads it in the touch
-// layer), and tell the overlay host whether a presentable surface exists.
-static OgmdPresentedViewport touch_make_viewport(int left, int top, int right, int bottom, int width,
-                                                 int height) {
-    OgmdPresentedViewport vp;
-    vp.left = left;
-    vp.top = top;
-    vp.right = right;
-    vp.bottom = bottom;
-    vp.width = width;
-    vp.height = height;
-    return vp;
-}
-
+// iOS touch layer: publish the exact rectangle (in screen backing pixels) of
+// the game picture presented by this Metal screen (ogmd_viewport reads it in
+// the touch layer), and tell the overlay host whether a presentable surface
+// exists.  All present paths call this with the rect they actually blitted.
 static void touch_note_present_viewport(const OgmdPresentedViewport *vp) {
     if (vp && ogmd_viewport_valid(vp)) {
         ogmd_viewport_publish(vp);
@@ -756,8 +824,19 @@ static void presenter_drain(void);
 static void presented_one(void); // counts a frame put on a drawable (see the presenter)
 
 static id<MTLRenderPipelineState> gamma_pipeline(bool copy);
+static float current_gamma(void);
+#if !TARGET_OS_OSX
+static id<MTLRenderPipelineState> ios_scaled_pipeline(void);
+static bool ios_encode_game_blit(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<MTLTexture> img,
+                                 float gamma, OgmdPresentedViewport *out_vp);
+static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img, const OgmdPresentedViewport *vp,
+                                    float gamma);
+#endif
 
-static bool draw_screen_texture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+static bool draw_screen_texture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
+                                OgmdPresentedViewport *out_vp) {
+#if TARGET_OS_OSX
+    (void)out_vp;
     id<MTLRenderPipelineState> pso = gamma_pipeline(true);
     if (!pso) return false;
 
@@ -777,6 +856,11 @@ static bool draw_screen_texture(id<MTLCommandBuffer> cb, id<CAMetalDrawable> dra
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     return true;
+#else
+    // The iOS CPU present paths use the same display-scale blit as the GPU
+    // path: the old 1:1 top-left copy could not stretch, smart-fit or letterbox.
+    return ios_encode_game_blit(cb, drawable, g_screenTexture, current_gamma(), out_vp);
+#endif
 }
 
 int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, int height) {
@@ -802,9 +886,11 @@ int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, 
             texDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             texDesc.storageMode = MTLStorageModeShared;
             g_screenTexture = [g_device newTextureWithDescriptor:texDesc];
+#if TARGET_OS_OSX
             run_on_main(^{
                 g_metalLayer.drawableSize = CGSizeMake(g_width, g_height);
             });
+#endif
         }
         if (pixels && g_screenTexture) {
             MTLRegion region = MTLRegionMake2D(0, 0, g_width, g_height);
@@ -815,27 +901,24 @@ int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, 
         }
 
 #if !TARGET_OS_OSX
-        // The CPU present path fills the drawable from its top-left with the
-        // fitted screen texture; publish that exact rectangle for touch.
+        // The CPU present path uses the same display-scale blit as the GPU
+        // path; publish the actual picture rectangle for touch.
         OgmdPresentedViewport presented_vp;
         memset(&presented_vp, 0, sizeof presented_vp);
 #endif
         id<CAMetalDrawable> drawable = next_drawable_timed();
         if (drawable) {
             id<MTLCommandBuffer> commandBuffer = [g_commandQueue commandBuffer];
-            if (!draw_screen_texture(commandBuffer, drawable)) {
+#if TARGET_OS_OSX
+            if (!draw_screen_texture(commandBuffer, drawable, NULL)) {
+#else
+            if (!draw_screen_texture(commandBuffer, drawable, &presented_vp)) {
+#endif
 #if !TARGET_OS_OSX
                 touch_note_present_viewport(NULL);
 #endif
                 return -1;
             }
-#if !TARGET_OS_OSX
-            {
-                const int tw = (int)drawable.texture.width, th = (int)drawable.texture.height;
-                const int iw = (int)g_screenTexture.width, ih = (int)g_screenTexture.height;
-                presented_vp = touch_make_viewport(0, 0, iw < tw ? iw : tw, ih < th ? ih : th, tw, th);
-            }
-#endif
 
             [commandBuffer presentDrawable:drawable];
             ps4_present_stats_on_submit(pstats(), CACurrentMediaTime());
@@ -872,9 +955,11 @@ int ps4_metal_screen_present_texture(void *texture) {
             texDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
             texDesc.storageMode = MTLStorageModeShared;
             g_screenTexture = [g_device newTextureWithDescriptor:texDesc];
+#if TARGET_OS_OSX
             run_on_main(^{
                 g_metalLayer.drawableSize = CGSizeMake(g_width, g_height);
             });
+#endif
         }
         id<MTLCommandBuffer> commandBuffer = [g_commandQueue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
@@ -893,7 +978,11 @@ int ps4_metal_screen_present_texture(void *texture) {
         memset(&presented_vp, 0, sizeof presented_vp);
 #endif
         id<CAMetalDrawable> drawable = next_drawable_timed();
-        if (drawable && !draw_screen_texture(commandBuffer, drawable)) {
+#if TARGET_OS_OSX
+        if (drawable && !draw_screen_texture(commandBuffer, drawable, NULL)) {
+#else
+        if (drawable && !draw_screen_texture(commandBuffer, drawable, &presented_vp)) {
+#endif
 #if !TARGET_OS_OSX
             touch_note_present_viewport(NULL);
 #endif
@@ -907,11 +996,6 @@ int ps4_metal_screen_present_texture(void *texture) {
         if (drawable) presented_one();
         [commandBuffer waitUntilCompleted];
 #if !TARGET_OS_OSX
-        if (drawable) {
-            const int tw = (int)drawable.texture.width, th = (int)drawable.texture.height;
-            const int iw = (int)g_screenTexture.width, ih = (int)g_screenTexture.height;
-            presented_vp = touch_make_viewport(0, 0, iw < tw ? iw : tw, ih < th ? ih : th, tw, th);
-        }
         touch_note_present_viewport(&presented_vp);
 #endif
         maybe_save_screenshot(g_screenTexture);
@@ -1126,6 +1210,282 @@ static bool is_srgb_format(MTLPixelFormat f) {
     return f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB;
 }
 
+#if !TARGET_OS_OSX
+// ---------------------------------------------------------------------------
+// iOS display-scale blit
+//
+// A linear-sampled, gamma-aware full-screen triangle for the display-scale
+// rectangle.  Unlike the 1:1 copy_fs/gamma_fs (which index the source with
+// uint2(pos - origin)), this maps the destination rectangle onto the whole
+// source, so Stretch and SmartStretch really change the presented geometry.
+// prm = destination origin in the render target, gamma exponent, sRGB flag;
+// geo = destination size (xy), source texture size (zw).  The rest of the
+// drawable was cleared black by the caller's render pass (letterbox bars).
+// ---------------------------------------------------------------------------
+static id<MTLRenderPipelineState> ios_scaled_pipeline(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static id<MTLRenderPipelineState> pso;
+    pthread_mutex_lock(&lock);
+    if (pso) {
+        id<MTLRenderPipelineState> r = pso;
+        pthread_mutex_unlock(&lock);
+        return r;
+    }
+    NSString *const src = @"#include <metal_stdlib>\n"
+                          "using namespace metal;\n"
+                          "struct VOut { float4 pos [[position]]; };\n"
+                          "vertex VOut scale_vs(uint vid [[vertex_id]]) {\n"
+                          "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+                          "    VOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+                          "}\n"
+                          "fragment float4 scale_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+                          "                         constant float4& prm [[buffer(0)]], constant float4& geo [[buffer(1)]]) {\n"
+                          "    constexpr sampler linear_sampler(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+                          "    float2 dest = (in.pos.xy - prm.xy) / max(geo.xy, float2(1.0));\n"
+                          "    float2 uv = clamp(dest, float2(0.0), float2(1.0));\n"
+                          "    float4 c = src.sample(linear_sampler, uv);\n"
+                          "    float3 e = c.rgb;\n"
+                          "    if (prm.w > 0.5)\n"
+                          "        e = select(1.055 * pow(e, 1.0 / 2.4) - 0.055, 12.92 * e, e <= 0.0031308);\n"
+                          "    float3 o = pow(e, prm.z);\n"
+                          "    return float4(saturate(o), 1.0);\n"
+                          "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:nil error:&err];
+    if (lib) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"scale_vs"];
+        d.fragmentFunction = [lib newFunctionWithName:@"scale_fs"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        pso = [g_device newRenderPipelineStateWithDescriptor:d error:&err];
+    }
+    if (!pso)
+        fprintf(stderr, "[metal-screen] display-scale pipeline: %s\n",
+                err ? err.localizedDescription.UTF8String : "Metal library unavailable");
+    id<MTLRenderPipelineState> r = pso;
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+
+// Blit `img` into the whole-screen `drawable` at the rectangle picked by the
+// current display-scale mode (Stretch / Smart / Fit16x9; original-aspect frames
+// always Fit).  Clears the bars black.  ios_encode_game_blit is the single
+// geometry used by the GPU (present_encode) and CPU (present_frame/texture)
+// paths, so the viewport published to the touch layer is the real picture.
+static bool ios_encode_game_blit(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, id<MTLTexture> img,
+                                 float gamma, OgmdPresentedViewport *out_vp) {
+    if (!cb || !drawable || !img) return false;
+    const NSUInteger iw = img.width, ih = img.height;
+    const NSUInteger tw = drawable.texture.width, th = drawable.texture.height;
+    if (!iw || !ih || !tw || !th) return false;
+    OgmdPresentedViewport vp = ios_present_rect(iw, ih, tw, th);
+    if (!ogmd_viewport_valid(&vp)) return false;
+    const NSUInteger ow = (NSUInteger)(vp.right - vp.left), oh = (NSUInteger)(vp.bottom - vp.top);
+    const bool one_to_one = (ow == iw && oh == ih);
+    id<MTLRenderPipelineState> pso = one_to_one
+        ? (fabsf(gamma - 1.0f) > 0.001f ? gamma_pipeline(false) : gamma_pipeline(true))
+        : ios_scaled_pipeline();
+    if (!pso) return false;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = drawable.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:pso];
+    [enc setViewport:(MTLViewport){(double)vp.left, (double)vp.top, (double)ow, (double)oh, 0.0, 1.0}];
+    const float prm[4] = {(float)vp.left, (float)vp.top, ps4_output_gamma_param(gamma),
+                          is_srgb_format(img.pixelFormat) ? 1.0f : 0.0f};
+    [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
+    [enc setFragmentTexture:img atIndex:0];
+    if (!one_to_one) {
+        const float geo[4] = {(float)ow, (float)oh, (float)iw, (float)ih};
+        [enc setFragmentBytes:geo length:sizeof(geo) atIndex:1];
+    }
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    if (out_vp) *out_vp = vp;
+    // One tap asked for the pixel classifier's sample: encode its small pass
+    // behind the frame work on the same command buffer (never per frame).
+    ios_sample_maybe_encode(cb, img, &vp, gamma);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// On-demand 384x216 RGBA8 frame sample for the touch pixel classifier
+//
+// The sampler is the picture that was just presented: the whole drawable
+// (display-scale rectangle from ios_present_rect + black letterbox bars), with
+// the same output gamma and without the HUD or the UIKit overlay.  A request
+// only sets a pending flag; the next present pass encodes one 384x216 render
+// pass (linear-sampled from img into a shared RGBA8 texture) into its command
+// buffer.  The completed handler reads the texture once, after the GPU is
+// done, and calls the request's completion on the main thread.  No frame is
+// read back without a request and nothing is written to disk.
+// ---------------------------------------------------------------------------
+enum { kOGMDFrameSampleW = 384, kOGMDFrameSampleH = 216 };
+static pthread_mutex_t g_sample_mu = PTHREAD_MUTEX_INITIALIZER;
+static void (^g_sample_done)(const uint8_t *, int, int) = nil;
+static bool g_sample_pending = false;
+static bool g_sample_inflight = false;
+static uint64_t g_sample_serial = 0;
+static id<MTLTexture> g_sample_tex = nil;
+static uint8_t *g_sample_bytes = NULL;
+static id<MTLRenderPipelineState> g_sample_pso = nil;
+
+static id<MTLRenderPipelineState> ios_sample_pipeline(void) {
+    if (g_sample_pso) return g_sample_pso;
+    NSString *const src = @"#include <metal_stdlib>\n"
+                          "using namespace metal;\n"
+                          "struct VOut { float4 pos [[position]]; };\n"
+                          "vertex VOut sample_vs(uint vid [[vertex_id]]) {\n"
+                          "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+                          "    VOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); return o;\n"
+                          "}\n"
+                          "// prm: xy = dest origin in the 384x216 target, z = gamma exponent, w = sRGB-flag\n"
+                          "// geo: xy = dest size in the target, zw = source texture size\n"
+                          "fragment float4 sample_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+                          "                          constant float4& prm [[buffer(0)]], constant float4& geo [[buffer(1)]]) {\n"
+                          "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+                          "    float2 uv = clamp((in.pos.xy - prm.xy) / max(geo.xy, float2(1.0)), float2(0.0), float2(1.0));\n"
+                          "    float4 c = src.sample(s, uv);\n"
+                          "    float3 e = c.rgb;\n"
+                          "    if (prm.w > 0.5)\n"
+                          "        e = select(1.055 * pow(e, 1.0 / 2.4) - 0.055, 12.92 * e, e <= 0.0031308);\n"
+                          "    return float4(saturate(pow(e, prm.z)), 1.0);\n"
+                          "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:nil error:&err];
+    if (lib) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = [lib newFunctionWithName:@"sample_vs"];
+        d.fragmentFunction = [lib newFunctionWithName:@"sample_fs"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        g_sample_pso = [g_device newRenderPipelineStateWithDescriptor:d error:&err];
+    }
+    if (!g_sample_pso)
+        fprintf(stderr, "[ios-touch] frame sample pipeline: %s\n",
+                err ? err.localizedDescription.UTF8String : "Metal library unavailable");
+    return g_sample_pso;
+}
+
+// main thread: a request that no presented frame served within its budget is
+// completed as failure so the caller's in-flight flag can never stick.
+static void ios_sample_timeout(uint64_t serial) {
+    void (^done)(const uint8_t *, int, int) = nil;
+    pthread_mutex_lock(&g_sample_mu);
+    if (g_sample_pending && g_sample_serial == serial) {
+        done = g_sample_done;
+        g_sample_done = nil;
+        g_sample_pending = false;
+    }
+    pthread_mutex_unlock(&g_sample_mu);
+    if (done) done(NULL, 0, 0);
+}
+
+void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *, int, int)) {
+    if (!completion) return;
+    if (![NSThread isMainThread]) {
+        void (^copied)(const uint8_t *, int, int) = [completion copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          ps4_metal_screen_sample_frame(copied);
+        });
+        return;
+    }
+    void (^old)(const uint8_t *, int, int) = nil;
+    uint64_t serial = 0;
+    pthread_mutex_lock(&g_sample_mu);
+    old = g_sample_done; // a second request replaces an unserved one
+    g_sample_done = [completion copy];
+    g_sample_pending = true;
+    serial = ++g_sample_serial;
+    pthread_mutex_unlock(&g_sample_mu);
+    if (old) old(NULL, 0, 0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+      ios_sample_timeout(serial);
+    });
+}
+
+static void ios_sample_maybe_encode(id<MTLCommandBuffer> cb, id<MTLTexture> img, const OgmdPresentedViewport *vp,
+                                    float gamma) {
+    if (!cb || !img || !vp) return;
+    void (^done)(const uint8_t *, int, int) = nil;
+    pthread_mutex_lock(&g_sample_mu);
+    if (g_sample_pending && !g_sample_inflight && g_sample_done) {
+        done = g_sample_done;
+        g_sample_done = nil;
+        g_sample_pending = false;
+        g_sample_inflight = true;
+    }
+    pthread_mutex_unlock(&g_sample_mu);
+    if (!done) return;
+
+    if (!g_sample_tex) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:kOGMDFrameSampleW
+                                                                                     height:kOGMDFrameSampleH
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        g_sample_tex = [g_device newTextureWithDescriptor:td];
+    }
+    if (!g_sample_bytes) g_sample_bytes = (uint8_t *)malloc(kOGMDFrameSampleW * kOGMDFrameSampleH * 4);
+    id<MTLRenderPipelineState> pso = ios_sample_pipeline();
+    if (!g_sample_tex || !g_sample_bytes || !pso) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          pthread_mutex_lock(&g_sample_mu);
+          g_sample_inflight = false;
+          pthread_mutex_unlock(&g_sample_mu);
+          done(NULL, 0, 0);
+        });
+        return;
+    }
+
+    // Presented rectangle (drawable pixels) -> 384x216 sample pixels.  The
+    // bars around it are left clear (black), so the sample covers the whole
+    // presented surface.
+    const float sx = (float)vp->left * (float)kOGMDFrameSampleW / (float)vp->width;
+    const float sy = (float)vp->top * (float)kOGMDFrameSampleH / (float)vp->height;
+    const float sw = (float)(vp->right - vp->left) * (float)kOGMDFrameSampleW / (float)vp->width;
+    const float sh = (float)(vp->bottom - vp->top) * (float)kOGMDFrameSampleH / (float)vp->height;
+    const NSUInteger iw = img.width, ih = img.height;
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = g_sample_tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    [enc setRenderPipelineState:pso];
+    [enc setViewport:(MTLViewport){(double)sx, (double)sy, (double)sw, (double)sh, 0.0, 1.0}];
+    const float prm[4] = {sx, sy, ps4_output_gamma_param(gamma), is_srgb_format(img.pixelFormat) ? 1.0f : 0.0f};
+    const float geo[4] = {sw, sh, (float)iw, (float)ih};
+    [enc setFragmentBytes:prm length:sizeof(prm) atIndex:0];
+    [enc setFragmentBytes:geo length:sizeof(geo) atIndex:1];
+    [enc setFragmentTexture:img atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+      const bool ok = buffer.status == MTLCommandBufferStatusCompleted;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        const uint8_t *rgba = NULL;
+        if (ok && g_sample_tex && g_sample_bytes) {
+            [g_sample_tex getBytes:g_sample_bytes
+                       bytesPerRow:kOGMDFrameSampleW * 4
+                        fromRegion:MTLRegionMake2D(0, 0, kOGMDFrameSampleW, kOGMDFrameSampleH)
+                       mipmapLevel:0];
+            rgba = g_sample_bytes;
+        }
+        pthread_mutex_lock(&g_sample_mu);
+        g_sample_inflight = false;
+        pthread_mutex_unlock(&g_sample_mu);
+        done(rgba, rgba ? kOGMDFrameSampleW : 0, rgba ? kOGMDFrameSampleH : 0);
+      });
+    }];
+}
+#endif
+
 // Performance overlay: frame rate and frame time drawn by the presenter into the corner of
 // the drawable (the screenshot path copies the frame before it, so captures stay clean).
 // It replaces the system Metal HUD, which does not appear for an app started from Finder.
@@ -1283,6 +1643,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
         NSUInteger dw = src.width, dh = src.height;
         id<MTLTexture> up = upscale_encode(cb, src, &dw, &dh);
         id<MTLTexture> img = up ? up : src;
+#if TARGET_OS_OSX
         if ((int)dw != g_width || (int)dh != g_height) {
             g_width = (int)dw;
             g_height = (int)dh;
@@ -1290,6 +1651,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
                 g_metalLayer.drawableSize = CGSizeMake(dw, dh);
             });
         }
+#endif
         const NSUInteger iw = img.width, ih = img.height;
         const float gamma = current_gamma();
         const float gamma_prm_z = ps4_output_gamma_param(gamma);
@@ -1305,6 +1667,7 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             if (shot_gamma) td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             shot = [g_device newTextureWithDescriptor:td];
         }
+#if TARGET_OS_OSX
         // The drawable was taken before the frame's size was known: a resize needs a new one. A nil
         // drawable (window minimized or closed; nextDrawable already waited its 1 s) is not asked
         // for again: this frame is not shown.
@@ -1333,11 +1696,16 @@ static void present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, long sho
             [enc setFragmentTexture:img atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
-#if !TARGET_OS_OSX
-            presented_vp = touch_make_viewport((int)ox, (int)oy, (int)(ox + MIN(iw, tw)),
-                                               (int)(oy + MIN(ih, th)), (int)tw, (int)th);
-#endif
         }
+#else
+        // iOS: the drawable is the whole screen backing (init / layoutSubviews).
+        // Blit the game image into the display-scale rectangle; Stretch, Smart
+        // and Fit really change the picture, the rest is cleared black and the
+        // same rectangle is published for touch.
+        if (drawable) {
+            if (!ios_encode_game_blit(cb, drawable, img, gamma, &presented_vp)) drawable = nil;
+        }
+#endif
         if (shot_gamma) {
             MTLRenderPassDescriptor *sp = [MTLRenderPassDescriptor renderPassDescriptor];
             sp.colorAttachments[0].texture = shot;
@@ -2501,5 +2869,18 @@ void ps4_metal_screen_set_active(int active) {
         ps4_ios_touch_host_surface_lost();
     }
     fprintf(stderr, "[metal-screen] iOS app active=%d\n", active ? 1 : 0);
+}
+#endif
+
+#if TARGET_OS_OSX
+// The iOS touch host is the only caller of the display-scale and frame-sample
+// API.  macOS keeps its existing window presentation: Fit16x9, no sampler.
+void ps4_metal_screen_set_display_scale(int mode) { (void)mode; }
+int ps4_metal_screen_display_scale(void) { return 2; }
+void ps4_metal_screen_sample_frame(void (^completion)(const uint8_t *, int, int)) {
+    if (!completion) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      completion(NULL, 0, 0);
+    });
 }
 #endif

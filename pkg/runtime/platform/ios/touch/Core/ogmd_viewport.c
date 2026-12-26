@@ -3,6 +3,7 @@
 // iOS touch layer: display-scale viewports and the presented-touch record.
 #include "ogmd_viewport.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -159,4 +160,75 @@ bool ogmd_viewport_read_into(OgmdPresentedViewport *vp, uint64_t *revision) {
     if (vp) *vp = state.viewport;
     if (revision) *revision = state.revision;
     return ogmd_viewport_valid(&state.viewport);
+}
+
+// ---- whole-surface classifier sample (see ogmd_viewport.h) -----------------
+bool ogmd_touch_sample_content(const OgmdPresentedViewport *vp, int sample_w, int sample_h,
+                               float *x, float *y, float *w, float *h) {
+    if (!ogmd_viewport_valid(vp) || sample_w <= 0 || sample_h <= 0) return false;
+    if (x) *x = (float)vp->left * (float)sample_w / (float)vp->width;
+    if (y) *y = (float)vp->top * (float)sample_h / (float)vp->height;
+    if (w) *w = (float)(vp->right - vp->left) * (float)sample_w / (float)vp->width;
+    if (h) *h = (float)(vp->bottom - vp->top) * (float)sample_h / (float)vp->height;
+    return true;
+}
+
+static uint8_t ogmd_bilinear(const uint8_t *src, int src_w, int src_h, float sx, float sy, int c) {
+    int x0 = (int)floorf(sx), y0 = (int)floorf(sy);
+    const float tx = sx - (float)x0, ty = sy - (float)y0;
+    int x1 = x0 + 1, y1 = y0 + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= src_w) x1 = src_w - 1;
+    if (y1 >= src_h) y1 = src_h - 1;
+    if (x0 >= src_w) x0 = src_w - 1;
+    if (y0 >= src_h) y0 = src_h - 1;
+    const uint8_t *p00 = src + ((size_t)y0 * (size_t)src_w + (size_t)x0) * 4;
+    const uint8_t *p10 = src + ((size_t)y0 * (size_t)src_w + (size_t)x1) * 4;
+    const uint8_t *p01 = src + ((size_t)y1 * (size_t)src_w + (size_t)x0) * 4;
+    const uint8_t *p11 = src + ((size_t)y1 * (size_t)src_w + (size_t)x1) * 4;
+    const float a = (float)p00[c] * (1.0f - tx) + (float)p10[c] * tx;
+    const float b = (float)p01[c] * (1.0f - tx) + (float)p11[c] * tx;
+    float v = a * (1.0f - ty) + b * ty;
+    if (v < 0.0f) v = 0.0f;
+    if (v > 255.0f) v = 255.0f;
+    return (uint8_t)(v + 0.5f);
+}
+
+bool ogmd_touch_sample_extract_content(const uint8_t *src, int src_w, int src_h,
+                                       const OgmdPresentedViewport *vp,
+                                       uint8_t *dst, int dst_w, int dst_h) {
+    if (!src || !dst || !ogmd_viewport_valid(vp) || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+        return false;
+    const float vw = (float)vp->width, vh = (float)vp->height;
+    for (int dy = 0; dy < dst_h; ++dy) {
+        const float v = ((float)dy + 0.5f) / (float)dst_h;
+        const float sy = ((float)vp->top + v * (float)(vp->bottom - vp->top)) * (float)src_h / vh - 0.5f;
+        for (int dx = 0; dx < dst_w; ++dx) {
+            const float u = ((float)dx + 0.5f) / (float)dst_w;
+            const float sx =
+                ((float)vp->left + u * (float)(vp->right - vp->left)) * (float)src_w / vw - 0.5f;
+            uint8_t *o = dst + ((size_t)dy * (size_t)dst_w + (size_t)dx) * 4;
+            for (int c = 0; c < 4; ++c) o[c] = ogmd_bilinear(src, src_w, src_h, sx, sy, c);
+        }
+    }
+    return true;
+}
+
+bool ogmd_touch_sample_tile(const OgmdPresentedViewport *vp, float nx, float ny,
+                            int dst_w, int dst_h, int *tile_x, int *tile_y) {
+    if (!ogmd_viewport_valid(vp) || dst_w <= 0 || dst_h <= 0) return false;
+    if (!(nx == nx) || !(ny == ny)) return false; // NaN
+    const float x = nx * (float)vp->width, y = ny * (float)vp->height;
+    if (x < (float)vp->left || x >= (float)vp->right || y < (float)vp->top || y >= (float)vp->bottom)
+        return false; // letterbox bars and anything outside the presented picture
+    int tx = (int)floorf((x - (float)vp->left) * (float)dst_w / (float)(vp->right - vp->left));
+    int ty = (int)floorf((y - (float)vp->top) * (float)dst_h / (float)(vp->bottom - vp->top));
+    if (tx >= dst_w) tx = dst_w - 1;
+    if (ty >= dst_h) ty = dst_h - 1;
+    if (tx < 0) tx = 0;
+    if (ty < 0) ty = 0;
+    if (tile_x) *tile_x = tx;
+    if (tile_y) *tile_y = ty;
+    return true;
 }

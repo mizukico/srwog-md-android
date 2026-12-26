@@ -26,6 +26,7 @@
 #import <Metal/Metal.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <TargetConditionals.h>
 
 #include <dispatch/dispatch.h>
 #include <dirent.h>
@@ -84,6 +85,7 @@
 #include "ps4_gnm_vertex_layout.h"
 #include "ps4_metal_screen.h"
 #include "ps4_hitch.h"
+#include "ogmd_scene.h"
 
 extern "C" uint64_t ps4_gnm_take_cp_ns(void);
 extern "C" void ps4_gnm_print_sync_stats(void);
@@ -98,11 +100,84 @@ volatile int g_ps4_gnm_dump_request;
 
 extern "C" void ps4_host_quit(int code) __attribute__((noreturn));
 extern "C" int32_t sceKernelIsNeoMode(void);
+// iOS scene classifier (ogmd_scene.h, Android m1c_host.cpp:742-799): the shared
+// VideoToolbox decoder core reports a recent picture, and the touch host owns
+// the overlay state the classifier feeds.
+extern "C" int ps4_h264_is_video_active(void);
+#if TARGET_OS_IPHONE
+extern "C" void ps4_ios_touch_host_set_scene_state(int state);
+#endif
 
 namespace ps4draw {
 using namespace ps4gnm;
 
 struct DrawRec;
+
+// =====================================================================================
+// Per-flip scene classifier inputs (ogmd_scene.h)
+//
+// Android counts the same five values in its Vulkan rasterizer and runs the
+// state machine at ps4_gnm_metal_present (m1c_host.cpp:742-799).  The iOS
+// backend is GNM/Metal, so the counters are taken where this file encodes a
+// draw (SceneNoteDraw below) and exchanged at the flip in Present().
+// =====================================================================================
+std::atomic<uint64_t> g_scene_total_draws{0};
+std::atomic<uint32_t> g_scene_depth_draws{0};
+std::atomic<uint32_t> g_scene_mrt_draws{0};
+std::atomic<uint32_t> g_scene_battle_ps_draws{0};
+OgmdSceneClassifier g_scene_classifier{};
+int g_scene_published = 0;
+
+// Android's three battle pixel-shader program hashes (vk_rasterizer_android.cpp:1101).
+inline bool SceneBattlePsHash(uint64_t pgm_hash) {
+    const uint32_t ps32 = static_cast<uint32_t>(pgm_hash & 0xffffffffull);
+    return ps32 == 0xe6ed2918u || ps32 == 0x76059976u || ps32 == 0xc4cd8a25u;
+}
+
+inline void SceneNoteDraw(uint64_t pgm_hash, bool depth_write, uint32_t color_attachments) {
+    g_scene_total_draws.fetch_add(1, std::memory_order_relaxed);
+    if (depth_write) g_scene_depth_draws.fetch_add(1, std::memory_order_relaxed);
+    if (color_attachments > 1) g_scene_mrt_draws.fetch_add(1, std::memory_order_relaxed);
+    if (SceneBattlePsHash(pgm_hash)) g_scene_battle_ps_draws.fetch_add(1, std::memory_order_relaxed);
+}
+
+template <typename PassKeyT>
+inline uint32_t SceneColorCount(const PassKeyT& key) {
+    uint32_t n = 0;
+    for (int i = 0; i < 8; ++i)
+        if (key.color[i]) ++n;
+    return n;
+}
+
+// Encoder thread, once per flip: run the Android M6 thresholds and publish a
+// changed state to the touch host (scene 2 enables Smart 2x and auto-skip).
+void SceneClassifyFlip() {
+    OgmdSceneMetrics m{};
+    m.total_draws = g_scene_total_draws.load(std::memory_order_relaxed);
+    m.depth_draws = g_scene_depth_draws.exchange(0, std::memory_order_relaxed);
+    m.mrt_draws = g_scene_mrt_draws.exchange(0, std::memory_order_relaxed);
+    m.battle_ps_draws = g_scene_battle_ps_draws.exchange(0, std::memory_order_relaxed);
+    m.vdec_active = ps4_h264_is_video_active() != 0;
+    bool changed = false;
+    const int before = g_scene_classifier.state;
+    const int state = ogmd_scene_flip(&g_scene_classifier, &m, &changed);
+    if (changed) {
+        fprintf(stderr, "[ios-touch] scene %d -> %d (draws=%u dd=%u md=%u bps=%u vdec=%d flip=%llu)\n",
+                before, state, g_scene_classifier.last_draws, m.depth_draws, m.mrt_draws,
+                m.battle_ps_draws, m.vdec_active ? 1 : 0, (unsigned long long)g_scene_classifier.flips);
+    }
+    // The first flip announces the classifier as the owner of the scene state
+    // (the host's provisional guest-memory hint poller stops), even when the
+    // state is still 0.  Later calls happen only on a committed transition.
+    static bool announced = false;
+    if (!announced || state != g_scene_published) {
+        announced = true;
+        g_scene_published = state;
+#if TARGET_OS_IPHONE
+        ps4_ios_touch_host_set_scene_state(state);
+#endif
+    }
+}
 
 namespace {
 
@@ -12253,6 +12328,8 @@ void FlushPendingTess() {
         }
         S.pending = true;
         S.n_draws++;
+        SceneNoteDraw(p.ps ? p.ps->info.pgm_hash : 0, p.rs.ds.depth_write && p.key.depth != nil,
+                      SceneColorCount(p.key));
         FlushBufferStores();
         if (cap::g_pass) cap::Encoded(p.indirect_addr);
         {
@@ -13421,6 +13498,7 @@ void EncodeGsDraw(DrawRec& r) {
     S.be->Draw(d);
     S.pending = true;
     S.n_draws++;
+    SceneNoteDraw(ps ? ps->info.pgm_hash : 0, rs.ds.depth_write && key.depth != nil, SceneColorCount(key));
     FlushBufferStores();
     if (cap::g_pass) cap::Encoded(args.indirect_addr);
     {
@@ -14525,6 +14603,7 @@ void DrawEncode(DrawRec& r) {
         }
         S.pending = true;
         S.n_draws++;
+        SceneNoteDraw(ps ? ps->info.pgm_hash : 0, rs.ds.depth_write && key.depth != nil, SceneColorCount(key));
         FlushBufferStores(); // the draw is encoded: its buffer stores happen
         if (cap::g_pass) cap::Encoded(args.indirect_addr);
         {
@@ -16421,6 +16500,8 @@ bool Present(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, 
     // PresentImpl returns false only when the renderer cannot present at all; the CPU then reads
     // the buffer, and the flip still completes in order behind the renderer's flips
     auto run = [=](std::function<void()> f) {
+        // One flip's worth of the Android M6 scene classifier inputs (ogmd_scene.h).
+        SceneClassifyFlip();
         ps4_metal_screen_next_frame(g_flip_next, pace_word);
         if (!dbg_cpu_present && PresentImpl(ctx, addr, width, height, pitch, tiling_mode, pixel_format, f)) return;
         PresentFromGuestMemory(ctx, addr, width, height, pitch, tiling_mode, pixel_format);

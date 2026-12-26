@@ -197,6 +197,10 @@ enum { kOGMDMaxTouches = 8, kOGMDWingCount = OGMD_WHEEL_WING_COUNT };
     BOOL _tacticalLive;
     __unsafe_unretained UITouch *_gameTouch;
     BOOL _captureInFlight;
+    // The frame sampler returns the whole presented surface (letterbox bars
+    // included); this holds its game-content rectangle resampled to the
+    // classifier's 384x216 layout for the duration of one sample.
+    uint8_t _sampleRGBA[OGMD_TOUCH_SAMPLE_W * OGMD_TOUCH_SAMPLE_H * 4];
 
     // legacy multi-touch forwarding engine (window_android.cpp Touch*)
     OGMDFwdTouch _fwd[kOGMDMaxTouches];
@@ -1858,7 +1862,19 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         [self retrySampleTicket:ticket retries:retries];
         return;
     }
-    ogmd_touch_target_set_rgba(_target, rgba);
+    // The sampler returns the whole presented surface (the display-scale
+    // rectangle plus its black letterbox bars).  The pixel classifier is the
+    // Android 384x216 content layout, so cut the game rectangle out with the
+    // viewport the presenter really published (ogmd_viewport_read) instead of
+    // the old 16:9 window formula.
+    const OgmdPresentedTouch presented = ogmd_viewport_read();
+    if (!ogmd_viewport_valid(&presented.viewport) ||
+        !ogmd_touch_sample_extract_content(rgba, width, height, &presented.viewport, _sampleRGBA,
+                                           OGMD_TOUCH_SAMPLE_W, OGMD_TOUCH_SAMPLE_H)) {
+        [self retrySampleTicket:ticket retries:retries];
+        return;
+    }
+    ogmd_touch_target_set_rgba(_target, _sampleRGBA);
 
     if (_checkingHold) {
         _checkingHold = NO;
@@ -1881,14 +1897,17 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     }
     if (!_upPresent && !_wheelFallback) return;
 
-    // Tile coordinates use the DOWN location and the same sample-rectangle
-    // convention as TouchTarget.viewport(w, h, scale).
+    // Tile coordinates use the DOWN location and the presented viewport: a
+    // point normalized to the whole surface maps linearly into the content
+    // sample (bars are rejected -> tile -1, which the classifier treats as
+    // BLOCK, exactly like a tap in Android's letterbox area).
     const CGSize size = self.bounds.size;
-    const OgmdRect vp = ogmd_touch_sample_viewport((int)_displayScaleMode, (int)lround(size.width),
-                                                   (int)lround(size.height));
-    if (vp.w <= 0 || vp.h <= 0) return;
-    _tileX = (int)floor((_fingerPoint.x - vp.x) * (double)OGMD_TOUCH_SAMPLE_W / (double)vp.w);
-    _tileY = (int)floor((_fingerPoint.y - vp.y) * (double)OGMD_TOUCH_SAMPLE_H / (double)vp.h);
+    if (size.width <= 0.0 || size.height <= 0.0) return;
+    _tileX = -1;
+    _tileY = -1;
+    ogmd_touch_sample_tile(&presented.viewport, (float)(_fingerPoint.x / size.width),
+                           (float)(_fingerPoint.y / size.height), OGMD_TOUCH_SAMPLE_W,
+                           OGMD_TOUCH_SAMPLE_H, &_tileX, &_tileY);
     const int action = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
     // A weak pulse can hide the cursor for a frame.  A retry must never
     // confirm a different menu or fall through to direct touch.
