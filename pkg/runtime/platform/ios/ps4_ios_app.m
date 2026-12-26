@@ -50,6 +50,7 @@
 
 extern void ps4_ios_boot_guest(int argc, char **argv);
 extern void ps4_metal_screen_set_active(int active);
+extern volatile int g_ps4_gnm_dump_request;
 static void ps4_ios_uncaught_exception_handler(NSException *exception);
 
 static int g_boot_argc;
@@ -306,6 +307,75 @@ static void ps4_ios_apply_diag_environment(void) {
     if (has_plist) ps4_ios_diag_apply_text((NSString *)plist, "Info.plist:OGMDGNMEnv", &applied);
     fprintf(stderr, "[ios-diag] diag_env=%s present=%d plist_env=%d applied=%d prefix=PS4_GNM_\n",
             path.UTF8String, text.length > 0 ? 1 : 0, has_plist, applied);
+}
+
+// Default-off, user-triggered GNM diagnostic: creating
+//   Documents/PS4Recomp/gnm_capture_next.flag
+// while the game runs arms the existing PS4_PAD_CTL dump request for the next present:
+// bit 0 dumps every GPU-owned color/depth target, bit 2 traces every draw of that present
+// ([gnm-trace] lines: VS/PS hashes, primitives, MRTs, viewport/scissor). DumpTargets calls
+// Commit/WaitAll before reading, so this is not a synchronous-encode full pass capture. The flag
+// is consumed; files go to Documents/PS4Recomp/captures/gnm_<epoch>/ and DONE is written there
+// by DumpTargets when the dump has finished. Nothing is polled unless didFinishLaunching ran.
+static void ps4_ios_dump_poll(void) {
+    static int flag_seen = 0;
+    NSString *data = [ps4_ios_documents_dir() stringByAppendingPathComponent:@"PS4Recomp"];
+    NSString *flag = [data stringByAppendingPathComponent:@"gnm_capture_next.flag"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:flag]) {
+        flag_seen = 0;
+        return;
+    }
+    if (flag_seen) return;
+    flag_seen = 1;
+    NSString *captures = [data stringByAppendingPathComponent:@"captures"];
+    ps4_ios_mkdir(captures);
+    NSString *dir = [captures stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"gnm_%lld", (long long)[[NSDate date] timeIntervalSince1970]]];
+    ps4_ios_mkdir(dir);
+    NSDictionary *fs = [fm attributesOfFileSystemForPath:dir error:NULL];
+    const unsigned long long free_bytes = [fs[NSFileSystemFreeSize] unsignedLongLongValue];
+    const unsigned long long reserve_bytes = 512ULL << 20;
+    if (free_bytes > 0 && free_bytes < reserve_bytes) {
+        fprintf(stderr, "[ios-diag] dump_refused reason=low_space free=%llu reserve=%llu dir=%s "
+                "flag_kept=1 (free space, delete this flag and create it again)\n",
+                free_bytes, reserve_bytes, dir.UTF8String);
+        return;
+    }
+    NSString *done = [dir stringByAppendingPathComponent:@"DONE"];
+    const int unlinked = unlink(flag.fileSystemRepresentation) == 0;
+    const int env_dir = setenv("PS4_SCREENSHOT_DIR", dir.fileSystemRepresentation, 1);
+    const int env_done = setenv("OGMD_IOS_DUMP_DONE_FILE", done.fileSystemRepresentation, 1);
+    if (env_dir != 0 || env_done != 0) {
+        fprintf(stderr, "[ios-diag] dump_arm_failed setenv errno=%d dir=%s done=%s\n", errno,
+                dir.UTF8String, done.UTF8String);
+        return;
+    }
+    // The request is consumed by DumpTargets at the end of the current present; it then arms
+    // its render-target dump and one-present trace for the following present.
+    g_ps4_gnm_dump_request |= 1 | 4;
+    fprintf(stderr, "[ios-diag] dump_armed targets=1 trace=1 dir=%s done=%s free=%llu "
+            "flag_consumed=%d\n", dir.UTF8String, done.UTF8String, free_bytes, unlinked);
+}
+
+static void ps4_ios_dump_watch_start(void) {
+    static int started = 0;
+    static dispatch_queue_t queue;
+    static dispatch_source_t timer;
+    if (started) return;
+    started = 1;
+    queue = dispatch_queue_create("org.ps4recomp.ios.gnm-dump-watch",
+                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                                          QOS_CLASS_UTILITY, 0));
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50ull * NSEC_PER_MSEC),
+                              100ull * NSEC_PER_MSEC, 50ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool {
+            ps4_ios_dump_poll();
+        }
+    });
+    dispatch_resume(timer);
 }
 
 // ---------------------------------------------------------------------------
@@ -1300,6 +1370,7 @@ static void ps4_ios_gamedata_gate(UIWindow *window, UIView *host_view) {
         fprintf(stderr, "[ps4-ios] AVAudioSession setActive failed: %s\n",
                 error.localizedDescription.UTF8String);
     }
+    ps4_ios_dump_watch_start();
     return YES;
 }
 

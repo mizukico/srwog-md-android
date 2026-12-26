@@ -10053,7 +10053,9 @@ void TraceVertexStream(uint64_t addr) { s_traced_streams.insert(addr); }
 
 void DumpTargets(uint64_t present_idx) {
     static const char* env = getenv("PS4_GNM_DUMP_RT");
-    static const char* dir = getenv("PS4_SCREENSHOT_DIR");
+    // Read the directory on each call: the iOS user-triggered dump (ps4_ios_app.m) sets
+    // PS4_SCREENSHOT_DIR without a launch environment, long after the first present.
+    const char* dir = getenv("PS4_SCREENSHOT_DIR");
     if (const int req = g_ps4_gnm_dump_request) {
         g_ps4_gnm_dump_request = 0;
         if (req & 1) s_req_rt_present = present_idx + 1;
@@ -10203,6 +10205,14 @@ void DumpTargets(uint64_t present_idx) {
         CGColorSpaceRelease(cs);
     });
     fprintf(stderr, "[gnm-draw] dumped render targets of present %llu\n", (unsigned long long)present_idx);
+    if (const char* done = getenv("OGMD_IOS_DUMP_DONE_FILE"); done && *done) {
+        if (FILE* f = fopen(done, "w")) {
+            fprintf(f, "present=%llu\n", (unsigned long long)present_idx);
+            fclose(f);
+        } else {
+            fprintf(stderr, "[ios-diag] dump_done_write_failed path=%s errno=%d\n", done, errno);
+        }
+    }
     if (const char* peek = getenv("PS4_GNM_PEEK")) { // hex address: print 16 floats there
         const uint64_t a = strtoull(peek, nullptr, 16);
         float f[16];
