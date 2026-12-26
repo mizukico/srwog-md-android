@@ -1016,6 +1016,8 @@ public:
         uint64_t sampled_count = 0, sampled_bytes = 0; // detiled from guest memory (re-creatable)
         uint64_t gpu_count = 0, gpu_bytes = 0;         // render targets, depth, storage (GPU-owned)
         uint64_t cpu_uploads_skipped = 0;              // unchanged sampled binds skipped after submission invalidation
+        uint64_t cpu_pages_checked = 0;                // full-page checks made (every page of each checked texture)
+        uint64_t cpu_page_bytes_checked = 0;           // bytes hashed by those checks (including a differing page)
     };
     MemStats GetMemStats() const;
 
@@ -1090,7 +1092,9 @@ private:
     bool UploadLocked(Entry* e);
     bool UploadLockedImpl(Entry* e);
     bool UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed);
-    bool ComputeGuestDigestLocked(Entry* e, uint64_t* out);
+    // The contiguous readable prefix of the entry's guest range (cached when the whole range was
+    // readable; re-probed when a PROT_NONE hole was seen before).
+    bool EnsureReadableLocked(Entry* e);
     id<MTLTexture> GetTextureImpl(const ImageDesc& img, const uint64_t* gpu_epochs, GpuUpload* up,
                                   uint64_t refresh_min_bytes = 0);
     // Waits for the work committed so far on the cache's queue (queue_: the backend's SideQueue).
@@ -1178,6 +1182,7 @@ private:
     mutable uint64_t gpu_index_version_ = ~0ull;
     std::atomic<uint64_t> sampled_count_{0}, sampled_bytes_{0}, gpu_count_{0}, gpu_bytes_{0};
     std::atomic<uint64_t> cpu_submit_epoch_{1}, cpu_uploads_skipped_{0};
+    std::atomic<uint64_t> cpu_pages_checked_{0}, cpu_page_bytes_checked_{0};
     std::atomic<uint64_t> evicted_count_{0}, evicted_bytes_{0}, evicted_gpu_count_{0}, evicted_gpu_bytes_{0};
     // GPU-owned entries sorted by address, with their superseded flags (SupersededLocked)
     void SupersededLocked(std::vector<Entry*>* v, std::vector<char>* sup) const;

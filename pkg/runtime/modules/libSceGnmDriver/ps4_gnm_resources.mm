@@ -19,6 +19,7 @@
 #include "ps4_apple_vm_compat.h"
 #endif
 #include "ps4_gnm_resources.h"
+#include "ps4_gnm_texcheck.h"
 #include "ps4_hitch.h"
 
 #include <math.h>
@@ -3074,16 +3075,13 @@ struct TextureCache::Entry {
     // Kept separately from sampled aliases so sampling cannot replace the cached attachment view.
     id<MTLTexture> color_twin = nil;
     bool dirty = true;
-    uint64_t cpu_digest = 0;       // sampled: digest of guest bytes at last CPU/GPU-refresh upload
-    uint64_t cpu_check_epoch = 0;  // sampled: last cpu_submit_epoch_ verified against cpu_digest
+    uint64_t cpu_check_epoch = 0;  // sampled: last cpu_submit_epoch_ checked against page_hashes
     uint64_t readable_bytes = 0;   // sampled: contiguous VM_PROT_READ bytes from address
-    bool cpu_digest_valid = false;
-    // The digest samples a large surface. These hash every page of it as uploaded; one page is
-    // compared every kPageCheckEpochs submissions (PageUnchangedLocked), so that a CPU write the
-    // samples miss is found after at most pages * kPageCheckEpochs submissions.
+    bool cpu_digest_valid = false; // sampled: page_hashes covers readable_bytes from the last upload/refresh
+    // Exact CPU-write detection: one 8-lane hash per readable 4 KiB page, made at upload/refresh
+    // and compared for EVERY page at the next check (PageUnchangedLocked). There is no sampled
+    // digest and no page rotation: a write to any byte changes its page's hash.
     std::vector<uint64_t> page_hashes;
-    size_t page_next = 0;
-    uint64_t page_epoch = 0;
     bool readable_known = false;
     bool atomic = false; // tex was made with ShaderAtomic, which MTLTexture.usage does not report
     uint64_t generation = 0;    // bumped each time a render target is (re)bound
@@ -3447,6 +3445,8 @@ TextureCache::MemStats TextureCache::GetMemStats() const {
     m.gpu_count = gpu_count_.load(std::memory_order_relaxed);
     m.gpu_bytes = gpu_bytes_.load(std::memory_order_relaxed);
     m.cpu_uploads_skipped = cpu_uploads_skipped_.load(std::memory_order_relaxed);
+    m.cpu_pages_checked = cpu_pages_checked_.load(std::memory_order_relaxed);
+    m.cpu_page_bytes_checked = cpu_page_bytes_checked_.load(std::memory_order_relaxed);
     return m;
 }
 
@@ -3487,111 +3487,50 @@ static uint64_t ReadablePrefixBytes(const uint8_t* p, uint64_t max_len) {
 #endif
 }
 
-constexpr uint64_t kDigestPage = 4096;
-constexpr uint64_t kPageCheckEpochs = 32;
-
-// Eight independent lanes: in one chain each word waits for the one before it, which made hashing
-// what a frame uploads (30 MB in the menu of Uncharted: The Nathan Drake Collection) most of the encoder thread.
-static uint64_t HashGuestPage(const uint8_t* p, uint64_t n) {
-    constexpr uint64_t kMul = 0x9e3779b97f4a7c15ULL;
-    uint64_t h[8];
-    for (uint64_t l = 0; l < 8; ++l) h[l] = (n ^ 0x517cc1b727220a95ULL) + l * kMul;
-    uint64_t i = 0, w;
-    for (; i + 64 <= n; i += 64)
-        for (uint64_t l = 0; l < 8; ++l) {
-            memcpy(&w, p + i + l * 8, 8);
-            h[l] = (h[l] ^ w) * kMul;
-            h[l] ^= h[l] >> 32;
-        }
-    uint64_t r = n;
-    for (uint64_t l = 0; l < 8; ++l) {
-        r = (r ^ h[l]) * kMul;
-        r ^= r >> 32;
-    }
-    for (; i < n; i += 8) {
-        w = 0;
-        memcpy(&w, p + i, (size_t)std::min<uint64_t>(8, n - i));
-        r = (r ^ w) * kMul;
-        r ^= r >> 32;
-    }
-    return r;
-}
-
-void TextureCache::HashPagesLocked(Entry* e) {
-    // A linear texture is uploaded again at every lookup (GetTextureImpl), so its hashes are never
-    // compared.
-    const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
-                        e->surf.tile_mode == TileMode::DisplayLinearGeneral;
-    const uint64_t n = e->cpu_digest_valid && !linear ? e->readable_bytes : 0;
-    e->page_hashes.resize(n > kDigestPage ? (size_t)((n + kDigestPage - 1) / kDigestPage) : 0); // else fully digested
-    for (size_t k = 0; k < e->page_hashes.size(); ++k)
-        e->page_hashes[k] = HashGuestPage(mem_base_ + e->address + k * kDigestPage,
-                                          std::min<uint64_t>(kDigestPage, n - k * kDigestPage));
-    e->page_next = 0;
-    e->page_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
-}
-
-bool TextureCache::PageUnchangedLocked(Entry* e) {
-    const uint64_t epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
-    if (e->page_hashes.empty() || epoch - e->page_epoch < kPageCheckEpochs) return true;
-    e->page_epoch = epoch;
-    const size_t k = e->page_next++ % e->page_hashes.size();
-    const uint64_t off = k * kDigestPage;
-    return off < e->readable_bytes &&
-           HashGuestPage(mem_base_ + e->address + off, std::min<uint64_t>(kDigestPage, e->readable_bytes - off)) ==
-               e->page_hashes[k];
-}
-
-bool TextureCache::ComputeGuestDigestLocked(Entry* e, uint64_t* out) {
+bool TextureCache::EnsureReadableLocked(Entry* e) {
     if (!mem_base_ || e->address >= mem_size_ || !e->layout.total_size) return false;
     const uint64_t max_avail = std::min<uint64_t>(mem_size_ - e->address, e->layout.total_size);
     if (!e->readable_known) {
         e->readable_bytes = ReadablePrefixBytes(mem_base_ + e->address, max_avail);
         e->readable_known = (e->readable_bytes == max_avail);
     }
+    return e->readable_bytes != 0;
+}
+
+void TextureCache::HashPagesLocked(Entry* e) {
+    e->page_hashes.clear();
+    e->cpu_digest_valid = false;
+    // MSAA and GPU-only sampled entries are not CPU uploads (UploadLockedImpl refuses them).
+    if (e->kind != Entry::Sampled || e->samples > 1) return;
+    // A linear texture is uploaded again at every lookup (GetTextureImpl), so it does not need
+    // page hashes and never takes the skip branch.
+    const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
+                        e->surf.tile_mode == TileMode::DisplayLinearGeneral;
+    if (linear) return;
+    if (!EnsureReadableLocked(e)) return;
     const uint64_t n = e->readable_bytes;
-    if (!n) return false;
-    const uint8_t* p = mem_base_ + e->address;
-    auto mix64 = [](uint64_t h, uint64_t v) -> uint64_t {
-        v ^= v >> 33;
-        v *= 0xff51afd7ed558ccdULL;
-        v ^= v >> 33;
-        v *= 0xc4ceb9fe1a85ec53ULL;
-        v ^= v >> 33;
-        return (h ^ v) * 0x9e3779b97f4a7c15ULL;
-    };
-    uint64_t h = n ^ 0x517cc1b727220a95ULL;
-    const bool full_scan = (n <= 4096);
-    if (full_scan) {
-        uint64_t i = 0;
-        for (; i + 8 <= n; i += 8) {
-            uint64_t w;
-            memcpy(&w, p + i, 8);
-            h = mix64(h, w);
-        }
-        if (i < n) {
-            uint64_t tail = 0;
-            memcpy(&tail, p + i, (size_t)(n - i));
-            h = mix64(h, tail);
-        }
-    } else {
-        const uint64_t probes = (!e->surf.is_block && e->levels == 1) ? 64 : 16;
-        constexpr uint64_t kBlock = 64;
-        const uint64_t span = n - kBlock;
-        for (uint64_t k = 0; k < probes; ++k) {
-            const uint64_t off = ((k * span) / (probes - 1)) & ~7ull;
-            for (uint64_t j = 0; j < kBlock; j += 8) {
-                uint64_t w;
-                memcpy(&w, p + off + j, 8);
-                h = mix64(h, w);
-            }
-        }
-        uint64_t last;
-        memcpy(&last, p + n - 8, 8);
-        h = mix64(h, last);
+    const size_t pages = (size_t)((n + ps4gnm_texcheck::kPage - 1) / ps4gnm_texcheck::kPage);
+    e->page_hashes.resize(pages);
+    for (size_t k = 0; k < pages; ++k) {
+        const uint64_t off = (uint64_t)k * ps4gnm_texcheck::kPage;
+        e->page_hashes[k] = ps4gnm_texcheck::PageHash(
+            mem_base_ + e->address + off, std::min<uint64_t>(ps4gnm_texcheck::kPage, n - off));
     }
-    *out = h;
-    return true;
+    e->cpu_digest_valid = pages != 0;
+}
+
+bool TextureCache::PageUnchangedLocked(Entry* e) {
+    if (!e->cpu_digest_valid || e->page_hashes.empty()) return false;
+    if (e->kind != Entry::Sampled || e->samples > 1) return false;
+    const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
+                        e->surf.tile_mode == TileMode::DisplayLinearGeneral;
+    if (linear || !EnsureReadableLocked(e)) return false;
+    uint64_t checked = 0;
+    const bool same = ps4gnm_texcheck::PagesUnchanged(
+        mem_base_ + e->address, e->readable_bytes, e->page_hashes.data(), e->page_hashes.size(), &checked);
+    cpu_pages_checked_.fetch_add(1, std::memory_order_relaxed);
+    cpu_page_bytes_checked_.fetch_add(checked, std::memory_order_relaxed);
+    return same;
 }
 
 bool TextureCache::UploadLocked(Entry* e) {
@@ -3760,11 +3699,11 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
     stats.upload_bytes += e->layout.total_size;
     e->dirty = false;
     if (e->kind == Entry::Sampled && complete) {
-        e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
         HashPagesLocked(e);
         e->cpu_check_epoch = cpu_submit_epoch_.load(std::memory_order_relaxed);
     } else {
         e->cpu_digest_valid = false;
+        e->page_hashes.clear();
     }
     return true;
 }
@@ -4315,9 +4254,11 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             e->surf.width == sd.width && e->surf.height == sd.height && e->surf.depth == sd.depth &&
             e->surf.levels == sd.levels && e->surf.layers == sd.layers && e->surf.is_block == sd.is_block &&
             e->surf.alt_tile == sd.alt_tile && e->surf.bank_swizzle == sd.bank_swizzle) {
-            // CPU-written linear textures (e.g. Scaleform glyph cache) change dynamically without GPU barriers
-            if (e->surf.tile_mode == TileMode::DisplayLinearAligned ||
-                e->surf.tile_mode == TileMode::DisplayLinearGeneral) {
+            // CPU-written linear textures (e.g. Scaleform glyph cache) change dynamically without
+            // GPU barriers and keep their existing upload-every-lookup path.
+            const bool linear = e->surf.tile_mode == TileMode::DisplayLinearAligned ||
+                                e->surf.tile_mode == TileMode::DisplayLinearGeneral;
+            if (linear) {
                 e->dirty = true;
                 e->cpu_digest_valid = false;
             }
@@ -4326,16 +4267,14 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                 // stale contents: big surfaces are copied on the GPU, small ones by the CPU
                 // (MSAA entries take the CPU path, which only clears their dirty flag)
                 if (need_cpu_check) {
-                    uint64_t dig = 0;
-                    const bool dig_ok = ComputeGuestDigestLocked(e, &dig);
-                    if (e->cpu_digest_valid && dig_ok && dig == e->cpu_digest && PageUnchangedLocked(e)) {
+                    // Both the GPU-refresh and the ordinary branch use the same exact check:
+                    // page_hashes is only valid when every readable byte was compared.
+                    if (!linear && e->cpu_digest_valid && PageUnchangedLocked(e)) {
                         e->dirty = false;
                         e->cpu_check_epoch = sub_epoch;
                         cpu_uploads_skipped_.fetch_add(1, std::memory_order_relaxed);
                     } else if (e->samples <= 1 && e->layout.total_size >= refresh_min_bytes) {
                         gpu_upload(e);
-                        e->cpu_digest = dig;
-                        e->cpu_digest_valid = dig_ok;
                         HashPagesLocked(e);
                         e->cpu_check_epoch = sub_epoch;
                     } else {
@@ -4347,11 +4286,10 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                 if ((e->dirty || e->gpu_upload_epoch <= gpu_epochs[0]) && e->samples <= 1) {
                     gpu_upload(e);
                     e->cpu_digest_valid = false;
+                    e->page_hashes.clear();
                 }
             } else if (need_cpu_check) {
-                uint64_t dig = 0;
-                if (e->cpu_digest_valid && ComputeGuestDigestLocked(e, &dig) && dig == e->cpu_digest &&
-                    PageUnchangedLocked(e)) {
+                if (!linear && e->cpu_digest_valid && PageUnchangedLocked(e)) {
                     e->dirty = false;
                     e->cpu_check_epoch = sub_epoch;
                     cpu_uploads_skipped_.fetch_add(1, std::memory_order_relaxed);
@@ -4409,11 +4347,11 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         if (gpu_epochs && (!refresh_min_bytes || e->layout.total_size >= refresh_min_bytes)) {
             gpu_upload(e);
             if (refresh_min_bytes) {
-                e->cpu_digest_valid = ComputeGuestDigestLocked(e, &e->cpu_digest);
                 HashPagesLocked(e);
                 e->cpu_check_epoch = sub_epoch;
             } else {
                 e->cpu_digest_valid = false;
+                e->page_hashes.clear();
             }
         } else {
             UploadLocked(e);

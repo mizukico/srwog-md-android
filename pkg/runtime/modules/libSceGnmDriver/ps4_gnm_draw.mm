@@ -1783,7 +1783,7 @@ void StartGpuMemSampler(uint64_t mem_size) {
                 if (tc) {
                     fprintf(stderr, "[gnm-mem] texture cache at %llu s: sampled %llu (%llu MiB, peak %llu MiB, budget %llu MiB), "
                                     "GPU-owned %llu (%llu MiB); evicted %llu (%llu MiB), superseded GPU-owned %llu (%llu MiB), "
-                                    "unchanged uploads skipped %llu\n",
+                                    "unchanged uploads skipped %llu, full page checks %llu (%llu MiB)\n",
                             (unsigned long long)((s.t_ns - t_start) / 1000000000ull),
                             (unsigned long long)ts.sampled_count, (unsigned long long)(ts.sampled_bytes >> 20),
                             (unsigned long long)(peak_tex >> 20),
@@ -1791,7 +1791,9 @@ void StartGpuMemSampler(uint64_t mem_size) {
                             (unsigned long long)ts.gpu_count, (unsigned long long)(ts.gpu_bytes >> 20),
                             (unsigned long long)tc->EvictedCount(), (unsigned long long)(tc->EvictedBytes() >> 20),
                             (unsigned long long)tc->EvictedGpuCount(), (unsigned long long)(tc->EvictedGpuBytes() >> 20),
-                            (unsigned long long)ts.cpu_uploads_skipped);
+                            (unsigned long long)ts.cpu_uploads_skipped,
+                            (unsigned long long)ts.cpu_pages_checked,
+                            (unsigned long long)(ts.cpu_page_bytes_checked >> 20));
                 }
                 if (tc) {
                     const TextureCache::GpuOwnedStats go = tc->GetGpuOwnedStats(10000000000ull);
