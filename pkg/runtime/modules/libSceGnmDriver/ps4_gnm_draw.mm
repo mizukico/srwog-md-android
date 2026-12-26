@@ -75,6 +75,7 @@
 #include "ps4_gnm_pipeline_archive.h"
 #include "ps4_gnm_library_store.h"
 #include "ps4_gnm_loop_budget.h"
+#include "ps4_gnm_lookahead_policy.h"
 #include "ps4_gnm_capture.h"
 #include "ps4_gnm_kernel_compile.h"
 #include "ps4_gnm_backend.h"
@@ -13720,8 +13721,13 @@ bool EncodeTriangleIndirect(const DrawRec& r, ps4gnm_rect::Assembly how, uint32_
 // draws into one Metal RenderPass without mid-frame load/store splits.
 void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture> hold[9], uint32_t color_fmt[8],
                         uint32_t& depth_fmt, const MTLScissorRect& cur_sc, uint32_t max_lookahead = 16) {
-    static const bool no_lookahead = getenv("PS4_GNM_NO_PASS_LOOKAHEAD") != nullptr;
-    if (no_lookahead) return;
+    // W3117 mitigation: default off. 2605 A/B: NO_PASS_LOOKAHEAD=1 gave lookahead calls=0
+    // and pass-split hazard=0 (normally ~22/frame), and the user felt less VFX block corruption.
+    // The root cause is not proven, so this is a mitigation; diagnostics can opt back in with
+    // PS4_GNM_PASS_LOOKAHEAD=1 (unless PS4_GNM_NO_PASS_LOOKAHEAD is also present, which wins).
+    static const bool lookahead_enabled = ps4gnm::PassLookaheadEnabledByEnv(
+        getenv("PS4_GNM_PASS_LOOKAHEAD"), getenv("PS4_GNM_NO_PASS_LOOKAHEAD"));
+    if (!lookahead_enabled) return;
     g_pass_splits.la_calls++;
     if (!encq::t_batch || encq::t_batch_idx + 1 >= encq::t_batch->size()) {
         g_pass_splits.la_no_next++;
