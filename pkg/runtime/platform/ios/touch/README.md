@@ -36,8 +36,13 @@ Married to the iOS host:
 - `platform/ios/ps4_ios_touch_host.m/.h` owns the overlay instance, the
   scene hand-over (the GNM/Metal classifier state is pushed here), surface
   freshness, the speed multiplier handler (ps4_vblank_set_speed), the on-demand
-  frame sampler and display-scale handler, and the exit/background delegate
-  callbacks.  The old guest-memory hint poller only runs until the first flip
+  frame sampler and display-scale handler, and the exit delegate callback.
+  W3088: the iOS-only "second left-edge back within 2 s requests background"
+  branch was removed (the Home indicator already backgrounds the app), so every
+  left-edge right swipe just sends CROSS 120 ms and the 460 ms "◄ 返回" tab.
+  The tab's vertical centre is `bounds.height * 0.30` (W3088) to clear the
+  Dynamic Island on either landscape side; the 28 pt edge hot zone is unchanged.
+  The old guest-memory hint poller only runs until the first flip
   announces the real classifier (or an external `set_scene_state` call).
 - `modules/libSceVideoOut/ps4_metal_screen.m` inserts its Metal view below the
   overlay, publishes/invalidates `OgmdPresentedViewport` for the frame actually

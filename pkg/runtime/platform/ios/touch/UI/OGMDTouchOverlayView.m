@@ -264,7 +264,6 @@ enum { kOGMDMaxTouches = 8, kOGMDWingCount = OGMD_WHEEL_WING_COUNT };
     BOOL _backTriggered;
 
     // timers / animation
-    NSInteger _lastBackMs;
     NSInteger _autoSkipToken;
     NSInteger _beaconToken;
     NSInteger _anchorRecessToken;
@@ -352,7 +351,6 @@ static void ogmd_h_diag(void *user, const char *line) {
                                    valueOptions:NSPointerFunctionsStrongMemory];
     _backLabel = @"◄ 返回";
     _fwdGestureMult = 1.0f; // ps4_android_set_gesture_sensitivity(1) in MainActivity.onCreate
-    _lastBackMs = -1;
     _surfaceFresh = YES;
     _active = YES;
     _nextPadId = 1;
@@ -932,7 +930,7 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 }
 
 // ---------------------------------------------------------------------------
-// Back (Cancel), slide-from-left-edge and double-back-to-background
+// Back (Cancel) and the slide-from-left-edge gesture
 // ---------------------------------------------------------------------------
 - (void)triggerBackTabFeedback:(NSString *)label {
     _backLabel = label ?: @"◄ 返回";
@@ -949,7 +947,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     }
     [self cancelTacticalInput];
     if ([self wheelShowingOrOpening]) {
-        _lastBackMs = -1;
         if (_wheelConfirmExit) {
             _wheelConfirmExit = NO;
             [self updateCoachBar:[self wheelShowingOrOpening]];
@@ -960,15 +957,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         return;
     }
     [self markGestureLearned:OGMD_GESTURE_BACK];
-    const NSInteger now = (NSInteger)OGMDNowMs();
-    if (_lastBackMs >= 0 && (now - _lastBackMs) < 2000) {
-        _lastBackMs = -1;
-        id<OGMDTouchOverlayViewDelegate> d = self.delegate;
-        if ([d respondsToSelector:@selector(touchOverlayDidRequestBackground:)])
-            [d touchOverlayDidRequestBackground:self];
-        return;
-    }
-    _lastBackMs = now;
     if (!_gamepadAttached) [self triggerBackTabFeedback:@"◄ 返回"];
     ogmd_ios_input_pulse_buttons(OGMD_PAD_CROSS, 120);
 }
@@ -1065,7 +1053,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 
 - (void)openRadial {
     [self cancelTacticalInput];
-    _lastBackMs = -1;
     _anchorRecessToken++;
     if (_beaconActive) [self dismissBeacon];
     [self markGestureLearned:OGMD_GESTURE_RADIAL];
@@ -1381,7 +1368,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     [self cancelTacticalInput];
     [self.gamepad clearAllInputs];
     [self closeAllPanelsImmediate];
-    _lastBackMs = -1;
     ogmd_direct_touch_set_suppressed(true);
     self.gamepad.pickerActive = YES;
     ogmd_save_model_begin(&_picker, snapshot);
@@ -1552,7 +1538,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     _background = YES;
     _autoSkipToken++;
     _anchorRecessToken++;
-    _lastBackMs = -1;
     _trackGameplayTouch = NO;
     [self cancelTacticalInput];
     [self.gamepad clearAllInputs];
@@ -2875,7 +2860,10 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
         if (p > 0.01) {
             const CGFloat textW = OGMDTextWidth(_backLabel, 14.0, YES);
             const CGFloat tabW = MAX(72.0, textW + 26.0), tabH = 34.0;
-            const CGFloat cy = self.bounds.size.height * 0.5;
+            // W3088: the left-edge tab sits in the upper third, clear of the
+            // Dynamic Island when it is on the left side in landscape (it is at
+            // the vertical centre of the side; the safe-area insets are 62 pt).
+            const CGFloat cy = self.bounds.size.height * 0.30;
             const CGFloat tx = -tabW * (1.0 - p), top = cy - tabH * 0.5, bot = cy + tabH * 0.5;
             const CGFloat notch = 9.0;
             CGMutablePathRef path = CGPathCreateMutable();
