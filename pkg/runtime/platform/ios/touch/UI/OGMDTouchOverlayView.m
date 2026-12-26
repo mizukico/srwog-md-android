@@ -1698,7 +1698,8 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     _inputEpoch++;
     _singleGen++;
     _pendingAction = -1;
-    // _confirmTile is kept for the queued map-move confirmation
+    // _confirmTile is kept for the queued map-move arrival check (W3091: the
+    // check no longer confirms; it only logs that the cursor reached the tile)
     _downPresent = NO;
     _upPresent = NO;
     _gameTouch = nil;
@@ -1778,6 +1779,12 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         _horizontal = _target->dx;
         _vertical = _target->dy;
         _attempts = 0;
+        // W3091 (user-specified iOS semantics): a single tap on another map
+        // tile only moves the cursor there.  _confirmTile now means "await the
+        // arrival check", not "confirm on arrival"; no CIRCLE is sent when the
+        // cursor reaches the tile.  Confirmation stays on double-tap
+        // (TapSequence CIRCLE) and on tapping the cursor's current cell
+        // (OGMD_HIT_CONFIRM here, or direct resolve_tap same-tile -> CIRCLE).
         _confirmTile = _target->on_map;
         if (_confirmTile) ogmd_touch_target_remember_cell(_target);
         [self stepQueue];
@@ -1907,12 +1914,13 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     }
     if (_confirmTile) {
         // The map may have scrolled, an event may have started or the cursor
-        // may be blocked.  Never confirm an unrelated selection.
+        // may be blocked.  Never report an unrelated cursor position as the
+        // reached tile (W3091: this check only logs; it sends no CIRCLE).
         const int tileAction = ogmd_touch_target_tap(_target, _tileX, _tileY, false);
         const BOOL reached = _target->on_map &&
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
         fprintf(stderr,
-                "[ios-touch] tap confirm-recheck tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
+                "[ios-touch] tap arrival-check tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
                 "scene=%ld attempts=%d\n",
                 _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
                 OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts);
@@ -1921,7 +1929,12 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
             return;
         }
         _confirmTile = NO;
-        if (reached) [self pressTacticalMask:OGMD_PAD_CIRCLE];
+        if (reached) {
+            // W3091: the cursor reached the tapped tile.  Do NOT press CIRCLE:
+            // a single tap on another map tile is move-only on iOS now.
+            fprintf(stderr, "[ios-touch] map cursor moved tile=(%d,%d) single_tap_move_only=1\n",
+                    _tileX, _tileY);
+        }
         return;
     }
     if (!_upPresent && !_wheelFallback) return;

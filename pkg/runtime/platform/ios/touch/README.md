@@ -133,8 +133,8 @@ never 2; map tap does not move the cursor):
 - default-on single-tap diagnostics (`host.diag` is always installed now):
   after the pixel classifier: `[ios-touch] tap tile=(x,y) menu=.. on_map=..
   action=.. scene=.. dx=.. dy=.. radar=.. best=.. finger=(..) bounds=..
-  vp=(left,top,right,bottom WxH)`; for the map-confirm resample a
-  `tap confirm-recheck ... reached=..` line; at the direct-tap call
+vp=(left,top,right,bottom WxH)`; for the map-move arrival resample a
+`tap arrival-check ... reached=..` line; at the direct-tap call
   `[ios-touch] direct_on_tap ret=.. norm=(..) bounds=.. win=.. rev=..`; and a
   `tap PASS -> CIRCLE fallback` line when the guest-memory resolver rejected.
   `ogmd_direct_touch.c` logs every rejection of `on_tap`/`consume`/`resolve_tap`
@@ -148,3 +148,26 @@ never 2; map tap does not move the cursor):
   (Android just forgets).  If the tap was classified PASS, the existing
   direct-tap path is unchanged.  `OgmdTouchTarget.map_best` keeps the scan
   score for the diagnostic line.
+
+W3091 (user-specified iOS map tap semantics; differs from Android):
+
+- On the tactical map, a **single tap on another tile only moves the cursor**
+  there.  After the d-pad step queue ends, the existing 95 ms resample checks
+  that the cursor reached the tapped tile (`ogmd_touch_target_reached_cell` /
+  `OGMD_HIT_CONFIRM`) and then logs
+  `[ios-touch] map cursor moved tile=(x,y) single_tap_move_only=1` — it does
+  **not** press CIRCLE.  The arrival-check line is `[ios-touch] tap
+  arrival-check ... reached=..` (was `tap confirm-recheck` before W3091).
+- **Confirm** is now: double-tap on the same spot (`ogmd_tap_sequence` ->
+  CIRCLE immediately, unchanged), or a tap on the cell the cursor already
+  occupies (`map_tap` -> `OGMD_HIT_CONFIRM`, or the guest-memory direct
+  resolver's same-tile -> CIRCLE 110 ms).  Menu rows (non-map MOVE only moves
+  the highlight and never auto-confirmed), long-press fast-forward, the
+  two-finger CROSS, and `forwardSinglePassTap` / direct_on_tap teleports
+  (never confirm) are unchanged.
+- Android's README says "tap another tile moves the cursor and then confirms"
+  plus "double-tap confirms"; the iOS behaviour above is what the user asked
+  for and intentionally differs in the first part.  `_confirmTile` still
+  marks "await the arrival check" (it is cleared on arrival, on retry
+  exhaustion, on `stopQueue` and by the watchdog timeout), so no stale state
+  sends a later CIRCLE.
