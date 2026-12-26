@@ -1110,6 +1110,20 @@ static void ps4_ios_gamedata_gate(UIWindow *window, UIView *host_view) {
     ps4_ios_probe_log("stage=gamedata_check path=%s present=%d missing=%d expected=%d",
                       app0.UTF8String, present, missing, PS4_IOS_GAMEDATA_FILE_COUNT);
     if (missing == 0) {
+        // The app0 tree is already complete (for example after a manual extraction), but the
+        // user may still have the 7.35 GB GameData.zip next to it. Delete it only when the
+        // central directory passes the same strict app0 validation used for unpacking.
+        NSString *stale_zip = ps4_ios_find_gamedata_zip(docs, app0);
+        if (stale_zip) {
+            if (unlink(stale_zip.fileSystemRepresentation) == 0) {
+                ps4_ios_probe_log("stage=gamedata_zip_cleanup already_complete=1 zip_removed=1 zip=%s",
+                                  stale_zip.UTF8String);
+            } else {
+                ps4_ios_probe_log("stage=gamedata_zip_cleanup level=warning already_complete=1 "
+                                  "zip_removed=0 zip=%s errno=%d (%s)",
+                                  stale_zip.UTF8String, errno, strerror(errno));
+            }
+        }
         ps4_ios_begin_boot(window);
         return;
     }
