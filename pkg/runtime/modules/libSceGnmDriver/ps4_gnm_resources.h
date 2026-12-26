@@ -1133,6 +1133,9 @@ private:
     mutable uint64_t write_order_ = 0; // StampWriteLocked's counter
     // addresses where a sampled image skipped a newer surface that does not cover it (logged once)
     std::unordered_set<uint64_t> skipped_newer_logged_;
+    // addresses where a sampled T# refused a same-address Color target for its surface layout
+    // (tile mode / pitch / ...): the old covering check would have aliased it. Logged once.
+    std::unordered_set<uint64_t> layout_reject_logged_;
     mutable bool superseded_logged_ = false; // SupersededLocked logged its first superseded entry
     // Drops the entry's guest-newer mark (before it is deleted).
     void UnmarkLocked(const Entry* e);

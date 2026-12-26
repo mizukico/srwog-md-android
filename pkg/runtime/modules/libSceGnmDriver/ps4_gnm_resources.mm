@@ -21,6 +21,7 @@
 #include "ps4_gnm_resources.h"
 #include "ps4_gnm_raster_map.h"
 #include "ps4_gnm_texcheck.h"
+#include "ps4_gnm_texalias.h"
 #include "ps4_hitch.h"
 
 #include <math.h>
@@ -4063,6 +4064,13 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
     // target's corner). A smaller surface written later holds only part of the image, so it is taken
     // only when no surface covers the image.
     auto range = entries_.equal_range(img.address);
+    // A Color entry may only back this sampled T# when both describe the same surface layout.
+    // The guest address is reused over time, and GPU-owned entries are never evicted: a new
+    // Thin-tiled CPU texture can land on the address of an older display-tiled render target.
+    // tile mode / pitch / alt tile / bank swizzle / POW2PAD / block coding tell them apart.
+    const ps4gnm_texalias::Layout sampled_alias_layout{
+        (uint32_t)sd.tile_mode, sd.pitch, sd.bank_swizzle, sd.alt_tile, sd.is_pow2, sd.is_block};
+    const Entry* layout_reject = nullptr; // covering Color entry refused only by its layout
     const auto texel_fits = [&](const Entry* c) {
         // A cached surface owns only its recorded byte range. The same base can later be
         // reused for a larger CPU image (for example, a framebuffer after a text target).
@@ -4081,7 +4089,15 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         uint64_t bytes = image_layout.total_size;
         // The slices POW2PAD adds hold no texels: a cube's 6 rendered faces are all of it.
         if (levels == 1 && img.layout_layers > img.num_layers) bytes = bytes / img.layout_layers * img.num_layers;
-        return c->size >= bytes;
+        if (c->size < bytes) return false;
+        const ps4gnm_texalias::Layout color_alias_layout{
+            (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.bank_swizzle, c->surf.alt_tile,
+            c->surf.is_pow2, c->surf.is_block};
+        if (!ps4gnm_texalias::Compatible(sampled_alias_layout, color_alias_layout)) {
+            if (!layout_reject && c->width >= width && c->height >= height) layout_reject = c;
+            return false;
+        }
+        return true;
     };
     Entry* rt = nullptr;
     Entry* prefix = nullptr;
@@ -4222,6 +4238,20 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             e->alias_key = 0;
         }
         return TouchLocked(e), e->alias;
+    }
+
+    // Once per address: this sampled T# would have aliased a same-address Color target under the
+    // old (layout-blind) checks, but the two describe different surfaces. The T# now falls
+    // through to the sampled entry / guest upload path like any other CPU texture. Rate-limited
+    // by the address set so a per-frame bind never reaches stderr again.
+    if (!rt && layout_reject && layout_reject_logged_.insert(img.address).second) {
+        const Entry* c = layout_reject;
+        fprintf(stderr,
+                "[gnm-tex] 0x%llx: sampled T# %ux%u %s pitch %u tile%u does not alias Color %ux%u %s "
+                "pitch %u tile%u (layout rejected)\n",
+                (unsigned long long)img.address, width, height, NameOf(img.dfmt), sd.pitch,
+                (unsigned)sd.tile_mode, c->width, c->height, NameOf(c->dfmt), c->surf.pitch,
+                (unsigned)c->surf.tile_mode);
     }
 
     // GPU upload request: hand the entry to the caller instead of reading guest memory
