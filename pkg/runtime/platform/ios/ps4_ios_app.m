@@ -60,6 +60,13 @@ static int g_gamedata_gate_started;
 static int g_ios_app0_created_by_host;
 static uint64_t g_ios_probe_t0_ms;
 static _Atomic int g_ios_scene_active;
+static _Atomic int g_ios_gnm_scene_state;
+
+// Called from SceneClassifyFlip (ps4_gnm_draw.mm) on iOS after the classifier commits a scene
+// state; the watcher below uses it for a `when=battle` dump flag without reading touch state.
+void ps4_ios_gnm_scene_flip(int state) {
+    atomic_store(&g_ios_gnm_scene_state, state);
+}
 
 // The guest_image.bin shipped beside the executable (P1/P0 baseline, CUSA04712 01.01).
 #define PS4_IOS_GUEST_IMAGE_SIZE 21729280ULL
@@ -318,13 +325,28 @@ static void ps4_ios_apply_diag_environment(void) {
 // Commit/WaitAll before reading, so this is not a synchronous-encode full pass capture. The flag
 // is consumed; files go to Documents/PS4Recomp/captures/gnm_<epoch>/ and DONE is written there
 // by DumpTargets when the dump has finished. Nothing is polled unless didFinishLaunching ran.
-// The flag is only consumed while a UIScene is active. Arming waits 3000 ms after the scene
-// becomes active (the time to switch back from Files and choose the attack); an optional
-// `delay_ms=<0..60000>` token in the flag's text overrides it. This makes a file created in
-// Files, which makes the app inactive, capture the following attack rather than the menu frame.
-static uint64_t ps4_ios_dump_delay_ms(NSString *flag) {
+// The flag is only consumed while a UIScene is active. A manual flag arms 3000 ms after the
+// scene becomes active (the time to switch back from Files and choose the attack); an optional
+// `delay_ms=<0..60000>` token in the flag's text overrides it. A flag with `when=battle` waits
+// (without being consumed) for the scene classifier to publish state 2, then arms once after
+// 1000 ms by default. This makes a file created in Files capture the battle without timing it.
+static NSString *ps4_ios_dump_flag_text(NSString *flag) {
     NSString *text = [NSString stringWithContentsOfFile:flag encoding:NSUTF8StringEncoding error:NULL];
-    if (text.length == 0) return 3000;
+    if (text.length == 0) return @"";
+    return [text stringByReplacingOccurrencesOfString:@";" withString:@"\n"];
+}
+
+static int ps4_ios_dump_flag_is_battle(NSString *flag) {
+    NSString *text = ps4_ios_dump_flag_text(flag);
+    for (NSString *tok in [text componentsSeparatedByCharactersInSet:
+                                      [NSCharacterSet whitespaceAndNewlineCharacterSet]])
+        if ([tok isEqualToString:@"when=battle"]) return 1;
+    return 0;
+}
+
+static uint64_t ps4_ios_dump_delay_ms(NSString *flag, uint64_t fallback) {
+    NSString *text = ps4_ios_dump_flag_text(flag);
+    if (text.length == 0) return fallback;
     for (NSString *tok in [text componentsSeparatedByCharactersInSet:
                                       [NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
         if (![tok hasPrefix:@"delay_ms="]) continue;
@@ -333,7 +355,7 @@ static uint64_t ps4_ios_dump_delay_ms(NSString *flag) {
         const unsigned long long n = strtoull(v, &end, 10);
         if (end != v && n <= 60000) return (uint64_t)n;
     }
-    return 3000;
+    return fallback;
 }
 
 static void ps4_ios_dump_poll(void) {
@@ -372,6 +394,8 @@ static void ps4_ios_dump_poll(void) {
     }
     if (flag_seen) return;
     if (!active) return; // the user is still in Files (or another app), not in the battle screen
+    const int battle_only = ps4_ios_dump_flag_is_battle(flag);
+    if (battle_only && atomic_load(&g_ios_gnm_scene_state) != 2) return; // keep flag; wait for scene 2
     flag_seen = 1;
     NSString *captures = [data stringByAppendingPathComponent:@"captures"];
     ps4_ios_mkdir(captures);
@@ -388,7 +412,7 @@ static void ps4_ios_dump_poll(void) {
         return;
     }
     NSString *done = [dir stringByAppendingPathComponent:@"DONE"];
-    const uint64_t delay_ms = ps4_ios_dump_delay_ms(flag);
+    const uint64_t delay_ms = ps4_ios_dump_delay_ms(flag, battle_only ? 1000 : 3000);
     const int unlinked = unlink(flag.fileSystemRepresentation) == 0;
     snprintf(scheduled_dir, sizeof scheduled_dir, "%s", dir.fileSystemRepresentation);
     snprintf(scheduled_done, sizeof scheduled_done, "%s", done.fileSystemRepresentation);
@@ -396,9 +420,10 @@ static void ps4_ios_dump_poll(void) {
     scheduled_consumed = unlinked;
     arm_at_ms = ps4_ios_monotonic_ms() + delay_ms;
     scheduled = 1;
-    fprintf(stderr, "[ios-diag] dump_scheduled delay_ms=%llu dir=%s done=%s free=%llu "
+    fprintf(stderr, "[ios-diag] dump_scheduled mode=%s delay_ms=%llu dir=%s done=%s free=%llu "
             "flag_consumed=%d (arming waits for the app to be active)\n",
-            (unsigned long long)delay_ms, scheduled_dir, scheduled_done, free_bytes, unlinked);
+            battle_only ? "battle" : "manual", (unsigned long long)delay_ms, scheduled_dir,
+            scheduled_done, free_bytes, unlinked);
 }
 
 static void ps4_ios_dump_watch_start(void) {

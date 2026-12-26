@@ -106,6 +106,7 @@ extern "C" int32_t sceKernelIsNeoMode(void);
 extern "C" int ps4_h264_is_video_active(void);
 #if TARGET_OS_IPHONE
 extern "C" void ps4_ios_touch_host_set_scene_state(int state);
+extern "C" void ps4_ios_gnm_scene_flip(int state);
 #endif
 
 namespace ps4draw {
@@ -199,6 +200,7 @@ void SceneClassifyFlip() {
         g_scene_published = state;
 #if TARGET_OS_IPHONE
         ps4_ios_touch_host_set_scene_state(state);
+        ps4_ios_gnm_scene_flip(state);
 #endif
     }
 
@@ -1283,9 +1285,11 @@ constexpr uint64_t kGfxConsumedPresents = 120;
 bool RingGfxConsumed(int ring) { return ring >= 0 && ring < 64 && S.async.ring_main_until[ring] > S.present_idx; }
 
 // A draw or dispatch skipped: counted in all and for its reason (State::n_skipped).
+bool ShouldTrace(); // defined by the per-present trace; a skipped work item is logged only while it is on
 inline void NoteSkip(SkipReason r) {
     S.n_skipped.fetch_add(1, std::memory_order_relaxed);
     S.skipped_by[(size_t)r].fetch_add(1, std::memory_order_relaxed);
+    if (ShouldTrace()) fprintf(stderr, "[gnm-trace] SKIP reason=%s\n", SkipReasonName(r));
 }
 inline uint64_t SkippedFor(SkipReason r) { return S.skipped_by[(size_t)r].load(std::memory_order_relaxed); }
 // A draw deferred because a shader or pipeline it needs is still compiling (State::n_skipped).
