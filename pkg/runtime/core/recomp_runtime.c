@@ -36,6 +36,10 @@
 #if defined(__APPLE__) || (defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 33)
 #include <execinfo.h>
 #endif
+#if defined(__APPLE__) && TARGET_OS_IOS
+#include "ps4_ios_probe.h"
+#include <limits.h>
+#endif
 #if defined(__ANDROID__)
 /* M1c: bionic declares backtrace() only for API >= 33 (minSdk here is 26), so the
    crash report walks the stack with _Unwind_Backtrace instead (always available). */
@@ -80,6 +84,83 @@ void recomp_set_current_ctx(GuestContext *ctx) {
 static _Atomic int g_crashing = 0;
 
 int ps4_host_crashing(void) { return g_crashing; }
+
+#if defined(__APPLE__) && TARGET_OS_IOS
+// crash.log path, resolved when the handlers are installed (normal context: getenv and snprintf
+// are fine there) and only read by the signal handler afterwards.
+static char g_ios_crash_log_path[PATH_MAX];
+
+// Minimal formatter for the async-signal-safe record below: no stdio, no malloc, no locks.
+static size_t ios_crash_put(char *dst, size_t at, size_t cap, const char *s) {
+  while (*s && at + 1 < cap) dst[at++] = *s++;
+  return at;
+}
+
+static size_t ios_crash_put_u64(char *dst, size_t at, size_t cap, uint64_t v, unsigned base) {
+  char tmp[32];
+  int n = 0;
+  if (v == 0) tmp[n++] = '0';
+  while (v) {
+    const unsigned digit = (unsigned)(v % base);
+    tmp[n++] = (char)(digit < 10 ? '0' + digit : 'a' + digit - 10);
+    v /= base;
+  }
+  while (n > 0 && at + 1 < cap) dst[at++] = tmp[--n];
+  return at;
+}
+
+// The first thing a fatal signal does: one write() record to crash.log and the same bytes to
+// fd 2 (runtime.log is unbuffered there because PS4_SYNC_LOG=1 keeps ps4_log from adding a
+// pipe). Uses only stack memory, open/write/close, clock_gettime and
+// ps4_ios_probe_elapsed_ms(), which is clock_gettime only. The full human-readable report
+// still follows through the pre-existing crash_handler code.
+static void ios_crash_log_signal(int sig, const siginfo_t *si, const void *ucontext) {
+  uint64_t pc = 0, far = 0, esr = 0;
+#if defined(__arm64__)
+  if (ucontext) {
+    const ucontext_t *uc = (const ucontext_t *)ucontext;
+    pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+    far = (uint64_t)uc->uc_mcontext->__es.__far;
+    esr = (uint64_t)uc->uc_mcontext->__es.__esr;
+  }
+#endif
+  struct timespec realtime;
+  uint64_t epoch_seconds = 0;
+  if (clock_gettime(CLOCK_REALTIME, &realtime) == 0) epoch_seconds = (uint64_t)realtime.tv_sec;
+
+  char line[512];
+  const size_t cap = sizeof line;
+  size_t n = 0;
+  n = ios_crash_put(line, n, cap, "\n[ios-probe] crash signal=");
+  n = ios_crash_put_u64(line, n, cap, (uint64_t)(unsigned)sig, 10);
+  n = ios_crash_put(line, n, cap, " code=");
+  n = ios_crash_put_u64(line, n, cap, (uint64_t)(unsigned)(si ? si->si_code : 0), 10);
+  n = ios_crash_put(line, n, cap, " addr=0x");
+  n = ios_crash_put_u64(line, n, cap, (uint64_t)(uintptr_t)(si ? si->si_addr : NULL), 16);
+  n = ios_crash_put(line, n, cap, " pc=0x");
+  n = ios_crash_put_u64(line, n, cap, pc, 16);
+  n = ios_crash_put(line, n, cap, " far=0x");
+  n = ios_crash_put_u64(line, n, cap, far, 16);
+  n = ios_crash_put(line, n, cap, " esr=0x");
+  n = ios_crash_put_u64(line, n, cap, esr, 16);
+  n = ios_crash_put(line, n, cap, " t=");
+  n = ios_crash_put_u64(line, n, cap, ps4_ios_probe_elapsed_ms(), 10);
+  n = ios_crash_put(line, n, cap, "ms epoch=");
+  n = ios_crash_put_u64(line, n, cap, epoch_seconds, 10);
+  n = ios_crash_put(line, n, cap, "\n");
+
+  if (g_ios_crash_log_path[0]) {
+    const int fd = open(g_ios_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+      const ssize_t ignored = write(fd, line, n);
+      (void)ignored;
+      close(fd);
+    }
+  }
+  const ssize_t ignored_stderr = write(STDERR_FILENO, line, n);
+  (void)ignored_stderr;
+}
+#endif
 
 // The host thread the crash handler runs on, and what brought the signal. A fault is delivered to
 // the thread that faulted. A signal sent with kill() goes to any thread that does not block it,
@@ -197,6 +278,9 @@ static void crash_report_host_registers(const void *ucontext) {
 
 static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
   g_crashing = 1; // before exit(1): the exit handlers it runs skip their waits
+#if defined(__APPLE__) && TARGET_OS_IOS
+  ios_crash_log_signal(sig, si, ucontext);
+#endif
   ps4_log_drain_sync(1.0); // pending output first, so the FATAL report below is not lost
   if (g_current_ctx) {
     fprintf(stderr,
@@ -380,8 +464,11 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
                         (unsigned long long)mc2->regs[28], (unsigned long long)mc2->regs[30]);
   }
 #endif
+#endif
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IOS)
   // Avoid __cxa_finalize/atexit here: Android render threads may still lock mutexes that exit
-  // handlers destroy, producing a misleading "destroyed mutex" abort after the real fault.
+  // handlers destroy, producing a misleading "destroyed mutex" abort after the real fault; on
+  // iOS an atexit handler can likewise block on a lock the faulting thread held.
   _exit(1);
 #else
   exit(1);
@@ -530,6 +617,18 @@ static size_t parse_mem_size_str(const char *str) {
 }
 
 void recomp_install_crash_handler(void) {
+#if defined(__APPLE__) && TARGET_OS_IOS
+  const char *crash_log = getenv("PS4_CRASH_LOG");
+  if (crash_log && crash_log[0]) {
+    snprintf(g_ios_crash_log_path, sizeof g_ios_crash_log_path, "%s", crash_log);
+  } else {
+    const char *data_dir = getenv("PS4RECOMP_DATA_DIR");
+    if (data_dir && data_dir[0])
+      snprintf(g_ios_crash_log_path, sizeof g_ios_crash_log_path, "%s/logs/crash.log", data_dir);
+    else
+      g_ios_crash_log_path[0] = '\0';
+  }
+#endif
   struct sigaction sa = {0};
   sa.sa_flags = SA_SIGINFO;
   sa.sa_sigaction = crash_handler;

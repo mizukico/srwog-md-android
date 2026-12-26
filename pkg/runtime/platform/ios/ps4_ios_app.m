@@ -9,17 +9,34 @@
 //
 // Host paths (Documents/app0, Documents/PS4Recomp) are set here as environment variables consumed
 // by the shared runtime; nothing from the build host is baked into the binary.
+//
+// Logging: stdout/stderr go to Documents/PS4Recomp/logs/runtime.log (so the user can export it
+// from Files). On top of the runtime's own lines this file emits [ios-probe] records: a launch
+// header with ISO time/version/device, one device & data inventory probe, and t=<ms> stage marks
+// (didFinishLaunching, bootGuest_start/return, sceneActive). A fatal signal is written to
+// Documents/PS4Recomp/logs/crash.log with async-signal-safe write() calls by recomp_runtime.c;
+// an uncaught NSException is appended there by the handler below.
 
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 
+#include "ps4_ios_probe.h"
+#include "recomp_runtime.h"
+
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <os/proc.h>
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 extern void ps4_ios_boot_guest(int argc, char **argv);
@@ -28,12 +45,71 @@ extern void ps4_metal_screen_set_active(int active);
 static int g_boot_argc;
 static char **g_boot_argv;
 static int g_boot_started;
+static int g_ios_app0_created_by_host;
+static uint64_t g_ios_probe_t0_ms;
+
+// The guest_image.bin shipped beside the executable (P1/P0 baseline, CUSA04712 01.01).
+#define PS4_IOS_GUEST_IMAGE_SIZE 21729280ULL
+#define PS4_IOS_GUEST_IMAGE_SHA256 "cb12486a8a2042d7cbfea7c76d07f6a7fc460d6f920a1c39895b4ebbb96c9156"
+
+// The archive names are the ones the P1 run mounted from GameData.zip/app0
+// (p1-macos-51846175363/evidence/run.log, [PS4ZSTD] mounted lines).
+static const char *const kIOSProbeKeyFiles[] = {
+    "sce_sys/param.sfo",
+    "archive/common.zpsarc",
+    "archive/lang.zpsarc",
+    "archive/sound.zpsarc",
+    "archive/general2d.zpsarc",
+    "archive/general3d.zpsarc",
+    "archive/logic.zpsarc",
+    "archive/battle.zpsarc",
+    "archive/sound#1.zpsarc",
+    "archive/general2d#1.zpsarc",
+    "archive/general3d#1.zpsarc",
+    "archive/archive#1.zpsarc",
+    "PATCH/patch0101.zpsarc",
+};
+
+static uint64_t ps4_ios_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
 // ps4_log.c installs pipe drain threads from a default-priority constructor. On iOS we want
 // direct writes into Documents/PS4Recomp/logs/runtime.log so a user can export the file. Set
-// PS4_SYNC_LOG early (constructor priority 101 runs before the default constructors).
+// PS4_SYNC_LOG early (constructor priority 101 runs before the default constructors). The same
+// constructor records the t=0 anchor of the [ios-probe] lines.
 __attribute__((constructor(101))) static void ps4_ios_early_log_mode(void) {
     setenv("PS4_SYNC_LOG", "1", 1);
+    g_ios_probe_t0_ms = ps4_ios_monotonic_ms();
+}
+
+uint64_t ps4_ios_probe_elapsed_ms(void) {
+    const uint64_t now = ps4_ios_monotonic_ms();
+    return now >= g_ios_probe_t0_ms ? now - g_ios_probe_t0_ms : 0;
+}
+
+void ps4_ios_probe_log(const char *fmt, ...) {
+    char message[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof message, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[ios-probe] t=%llums %s\n", (unsigned long long)ps4_ios_probe_elapsed_ms(), message);
+}
+
+void ps4_ios_probe_stage(const char *stage) {
+    ps4_ios_probe_log("stage=%s", stage ? stage : "(null)");
+}
+
+void ps4_ios_probe_error(const char *fmt, ...) {
+    char message[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof message, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[ios-probe] ERROR t=%llums %s\n", (unsigned long long)ps4_ios_probe_elapsed_ms(), message);
 }
 
 static NSString *ps4_ios_documents_dir(void) {
@@ -69,6 +145,7 @@ static void ps4_ios_prepare_environment(void) {
     NSString *logs = [data stringByAppendingPathComponent:@"logs"];
     NSString *shots = [docs stringByAppendingPathComponent:@"Screenshots"];
 
+    if (![[NSFileManager defaultManager] fileExistsAtPath:app0]) g_ios_app0_created_by_host = 1;
     ps4_ios_mkdir(app0);
     ps4_ios_mkdir(data);
     ps4_ios_mkdir(logs);
@@ -118,6 +195,362 @@ static void ps4_ios_log_environment(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// [ios-probe] helpers
+// ---------------------------------------------------------------------------
+
+static NSString *ps4_ios_info_string(NSString *key) {
+    id value = [[NSBundle mainBundle] objectForInfoDictionaryKey:key];
+    if ([value isKindOfClass:[NSString class]]) return (NSString *)value;
+    if ([value isKindOfClass:[NSNumber class]]) return [(NSNumber *)value stringValue];
+    return @"(unset)";
+}
+
+static NSString *ps4_ios_iso8601_now(void) {
+    static NSISO8601DateFormatter *formatter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [[NSISO8601DateFormatter alloc] init];
+        formatter.formatOptions =
+            NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+        formatter.timeZone = [NSTimeZone localTimeZone];
+    });
+    return [formatter stringFromDate:[NSDate date]];
+}
+
+static int ps4_ios_sysctl_string(const char *name, char *buf, size_t buf_size) {
+    if (buf_size == 0) return 0;
+    buf[0] = '\0';
+    size_t len = buf_size;
+    if (sysctlbyname(name, buf, &len, NULL, 0) != 0) return 0;
+    buf[buf_size - 1] = '\0';
+    return 1;
+}
+
+static NSString *ps4_ios_crash_log_path(void) {
+    const char *override = getenv("PS4_CRASH_LOG");
+    if (override && override[0]) return [NSString stringWithUTF8String:override];
+    const char *data = getenv("PS4RECOMP_DATA_DIR");
+    NSString *dataDir = (data && data[0]) ? [NSString stringWithUTF8String:data]
+                                          : [ps4_ios_documents_dir() stringByAppendingPathComponent:@"PS4Recomp"];
+    return [dataDir stringByAppendingPathComponent:@"logs/crash.log"];
+}
+
+// One separator record per launch: ISO wall time, app version/build and the device we can see
+// this early (UIDevice works before UIApplicationMain, uname gives the hardware identifier).
+static void ps4_ios_log_launch_header(void) {
+    struct utsname uts;
+    memset(&uts, 0, sizeof uts);
+    const int have_uts = uname(&uts) == 0;
+
+    char hw_model[256] = "";
+    const int have_hw_model = ps4_ios_sysctl_string("hw.model", hw_model, sizeof hw_model);
+
+    NSBundle *bundle = [NSBundle mainBundle];
+    UIDevice *device = [UIDevice currentDevice];
+    NSString *version = ps4_ios_info_string(@"CFBundleShortVersionString");
+    NSString *build = ps4_ios_info_string(@"CFBundleVersion");
+    NSString *bundleID = bundle.bundleIdentifier;
+    if (!bundleID) bundleID = @"(unset)";
+    NSString *executable = bundle.executablePath.lastPathComponent;
+    if (!executable) executable = @"(unset)";
+    NSString *machine = have_uts ? [NSString stringWithUTF8String:uts.machine] : nil;
+    if (!machine) machine = @"(uname failed)";
+
+    fprintf(stderr,
+            "\n==================== [ios-probe] t=%llums launch=%s version=%s build=%s bundle=%s "
+            "executable=%s device=%s (%s) system=%s %s hw.model=%s ====================\n",
+            (unsigned long long)ps4_ios_probe_elapsed_ms(), ps4_ios_iso8601_now().UTF8String,
+            version.UTF8String, build.UTF8String, bundleID.UTF8String, executable.UTF8String,
+            device.model.UTF8String, machine.UTF8String, device.systemName.UTF8String,
+            device.systemVersion.UTF8String, have_hw_model ? hw_model : "(unavailable)");
+}
+
+// Device/system/disk inventory. Called once from didFinishLaunchingWithOptions.
+static void ps4_ios_log_device_probe(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    NSProcessInfo *info = [NSProcessInfo processInfo];
+    UIDevice *device = [UIDevice currentDevice];
+
+    struct utsname uts;
+    memset(&uts, 0, sizeof uts);
+    const int have_uts = uname(&uts) == 0;
+    char hw_machine[256] = "";
+    char hw_model[256] = "";
+    const int have_hw_machine = ps4_ios_sysctl_string("hw.machine", hw_machine, sizeof hw_machine);
+    const int have_hw_model = ps4_ios_sysctl_string("hw.model", hw_model, sizeof hw_model);
+    const int is_phone = device.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 1 : 0;
+
+    const char *bundle_id = bundle.bundleIdentifier.UTF8String;
+    if (!bundle_id) bundle_id = "(unset)";
+    const char *executable = bundle.executablePath.lastPathComponent.UTF8String;
+    if (!executable) executable = "(unset)";
+
+    ps4_ios_probe_log("app shortVersion=%s build=%s bundle=%s executable=%s",
+                      ps4_ios_info_string(@"CFBundleShortVersionString").UTF8String,
+                      ps4_ios_info_string(@"CFBundleVersion").UTF8String, bundle_id, executable);
+    ps4_ios_probe_log("device systemName=%s systemVersion=%s model=%s idiomPhone=%d isPhone=%d",
+                      device.systemName.UTF8String, device.systemVersion.UTF8String,
+                      device.model.UTF8String, is_phone, is_phone);
+    ps4_ios_probe_log("uname sysname=%s release=%s machine=%s hw.machine=%s hw.model=%s",
+                      have_uts ? uts.sysname : "(uname failed)", have_uts ? uts.release : "",
+                      have_uts ? uts.machine : "", have_hw_machine ? hw_machine : "(unavailable)",
+                      have_hw_model ? hw_model : "(unavailable)");
+
+    const uint64_t physical = (uint64_t)info.physicalMemory;
+    const uint64_t available = (uint64_t)os_proc_available_memory();
+    ps4_ios_probe_log("memory physicalBytes=%llu physicalGiB=%.2f availableBytes=%llu availableMiB=%.1f "
+                      "lowPowerMode=%d thermalState=%ld activeProcessors=%lu",
+                      (unsigned long long)physical, (double)physical / (1024.0 * 1024.0 * 1024.0),
+                      (unsigned long long)available, (double)available / (1024.0 * 1024.0),
+                      info.lowPowerModeEnabled ? 1 : 0, (long)info.thermalState,
+                      (unsigned long)info.activeProcessorCount);
+
+    NSString *docs = ps4_ios_documents_dir();
+    NSError *error = nil;
+    NSDictionary<NSFileAttributeKey, id> *attrs =
+        [[NSFileManager defaultManager] attributesOfFileSystemForPath:docs error:&error];
+    if (attrs) {
+        const uint64_t free_bytes = [attrs[NSFileSystemFreeSize] unsignedLongLongValue];
+        const uint64_t total_bytes = [attrs[NSFileSystemSize] unsignedLongLongValue];
+        ps4_ios_probe_log("storage documents=%s freeBytes=%llu freeGiB=%.2f totalBytes=%llu totalGiB=%.2f",
+                          docs.UTF8String, (unsigned long long)free_bytes,
+                          (double)free_bytes / (1024.0 * 1024.0 * 1024.0),
+                          (unsigned long long)total_bytes,
+                          (double)total_bytes / (1024.0 * 1024.0 * 1024.0));
+    } else {
+        ps4_ios_probe_error("storage attributes failed: %s",
+                            error ? error.localizedDescription.UTF8String : "(no error object)");
+    }
+
+    // UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace make Documents visible to the
+    // Files app; print them with the real paths so a screenshot alone is actionable.
+    const int file_sharing =
+        [[bundle objectForInfoDictionaryKey:@"UIFileSharingEnabled"] boolValue] ? 1 : 0;
+    const int open_in_place =
+        [[bundle objectForInfoDictionaryKey:@"LSSupportsOpeningDocumentsInPlace"] boolValue] ? 1 : 0;
+    NSString *runtime_log = [[docs stringByAppendingPathComponent:@"PS4Recomp"]
+        stringByAppendingPathComponent:@"logs/runtime.log"];
+    const char *shot_env = getenv("PS4_SCREENSHOT_DIR");
+    NSString *shots = (shot_env && shot_env[0]) ? [NSString stringWithUTF8String:shot_env]
+                                               : [docs stringByAppendingPathComponent:@"Screenshots"];
+    ps4_ios_probe_log("filesApp UIFileSharingEnabled=%d LSSupportsOpeningDocumentsInPlace=%d "
+                      "documents=%s runtimeLog=%s crashLog=%s screenshots=%s",
+                      file_sharing, open_in_place, docs.UTF8String, runtime_log.UTF8String,
+                      ps4_ios_crash_log_path().UTF8String, shots.UTF8String);
+}
+
+static NSString *ps4_ios_sha256_hex(NSString *path) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return nil;
+    uint8_t *buf = malloc(65536);
+    if (!buf) {
+        close(fd);
+        return nil;
+    }
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    BOOL ok = YES;
+    for (;;) {
+        const ssize_t n = read(fd, buf, 65536);
+        if (n > 0) {
+            CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) ok = NO;
+        break;
+    }
+    close(fd);
+    free(buf);
+    if (!ok) return nil;
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+static NSString *ps4_ios_guest_image_path(void) {
+    const char *env = getenv("PS4_GUEST_IMAGE");
+    if (env && env[0]) return [NSString stringWithUTF8String:env];
+    NSString *doc_image = [ps4_ios_documents_dir() stringByAppendingPathComponent:@"guest_image.bin"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:doc_image]) return doc_image;
+    return [[NSBundle mainBundle] pathForResource:@"guest_image" ofType:@"bin"];
+}
+
+// Data-root inventory: app0 present? file count? the files P1 mounted? guest_image size/sha256?
+// Missing pieces are ERROR lines, never silent.
+static void ps4_ios_log_data_probe(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = ps4_ios_documents_dir();
+    const char *app_env = getenv("PS4_APP_DIR");
+    NSString *app0 = (app_env && app_env[0]) ? [NSString stringWithUTF8String:app_env]
+                                             : [docs stringByAppendingPathComponent:@"app0"];
+    BOOL is_dir = NO;
+    const BOOL exists = [fm fileExistsAtPath:app0 isDirectory:&is_dir];
+    if (!exists) {
+        ps4_ios_probe_error("data_root missing path=%s hint=copy app0 into Documents/app0", app0.UTF8String);
+    } else if (!is_dir) {
+        ps4_ios_probe_error("data_root not_a_directory path=%s", app0.UTF8String);
+    } else {
+        NSUInteger files = 0;
+        NSUInteger dirs = 0;
+        unsigned long long bytes = 0;
+        NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:app0];
+        NSString *rel;
+        while ((rel = [en nextObject]) != nil) {
+            NSDictionary<NSFileAttributeKey, id> *attr = [en fileAttributes];
+            if ([attr[NSFileType] isEqual:NSFileTypeDirectory]) {
+                dirs++;
+                continue;
+            }
+            files++;
+            bytes += [attr[NSFileSize] unsignedLongLongValue];
+        }
+        const BOOL default_root = [app0 isEqualToString:[docs stringByAppendingPathComponent:@"app0"]];
+        ps4_ios_probe_log("data_root path=%s exists=1 isDirectory=1 createdByHost=%d files=%lu dirs=%lu bytes=%llu",
+                          app0.UTF8String, (default_root && g_ios_app0_created_by_host) ? 1 : 0,
+                          (unsigned long)files, (unsigned long)dirs, bytes);
+        if (files == 0) {
+            ps4_ios_probe_error("data_root empty path=%s hint=copy app0 into Documents/app0",
+                                app0.UTF8String);
+        }
+
+        unsigned long missing = 0;
+        const size_t n_key = sizeof(kIOSProbeKeyFiles) / sizeof(kIOSProbeKeyFiles[0]);
+        for (size_t i = 0; i < n_key; i++) {
+            NSString *relative = [NSString stringWithUTF8String:kIOSProbeKeyFiles[i]];
+            NSString *full = [app0 stringByAppendingPathComponent:relative];
+            BOOL key_is_dir = NO;
+            if ([fm fileExistsAtPath:full isDirectory:&key_is_dir] && !key_is_dir) {
+                NSDictionary<NSFileAttributeKey, id> *attr = [fm attributesOfItemAtPath:full error:NULL];
+                ps4_ios_probe_log("data key=%s exists=1 size=%llu", kIOSProbeKeyFiles[i],
+                                  [attr[NSFileSize] unsignedLongLongValue]);
+            } else {
+                missing++;
+                ps4_ios_probe_error("data key=%s missing path=%s", kIOSProbeKeyFiles[i], full.UTF8String);
+            }
+        }
+        ps4_ios_probe_log("data keys present=%lu missing=%lu expected=%lu",
+                          (unsigned long)(n_key - missing), missing, (unsigned long)n_key);
+    }
+
+    NSString *image = ps4_ios_guest_image_path();
+    if (!image) {
+        ps4_ios_probe_error("guest_image missing (PS4_GUEST_IMAGE unset, no Documents/guest_image.bin, "
+                            "no guest_image.bin in the bundle)");
+        return;
+    }
+    NSError *attr_error = nil;
+    NSDictionary<NSFileAttributeKey, id> *attr = [fm attributesOfItemAtPath:image error:&attr_error];
+    if (!attr) {
+        ps4_ios_probe_error("guest_image unreadable path=%s error=%s", image.UTF8String,
+                            attr_error ? attr_error.localizedDescription.UTF8String : "(no error object)");
+        return;
+    }
+    const unsigned long long size = [attr[NSFileSize] unsignedLongLongValue];
+    NSString *digest = ps4_ios_sha256_hex(image);
+    if (!digest) {
+        ps4_ios_probe_error("guest_image sha256_failed path=%s size=%llu", image.UTF8String, size);
+        return;
+    }
+    const int size_match = size == PS4_IOS_GUEST_IMAGE_SIZE ? 1 : 0;
+    const int sha_match = [digest isEqualToString:[NSString stringWithUTF8String:PS4_IOS_GUEST_IMAGE_SHA256]] ? 1 : 0;
+    ps4_ios_probe_log("guest_image path=%s size=%llu sha256=%s expectedSizeMatch=%d expectedSha256Match=%d",
+                      image.UTF8String, size, digest.UTF8String, size_match, sha_match);
+    if (!size_match)
+        ps4_ios_probe_error("guest_image size mismatch path=%s got=%llu expected=%llu",
+                            image.UTF8String, size, PS4_IOS_GUEST_IMAGE_SIZE);
+    if (!sha_match)
+        ps4_ios_probe_error("guest_image sha256 mismatch path=%s got=%s expected=%s",
+                            image.UTF8String, digest.UTF8String, PS4_IOS_GUEST_IMAGE_SHA256);
+}
+
+// Screen facts from the connected UIWindowScene. UIScreen has coordinateSpace but no
+// safeAreaInsets property; the scene's UIWindow owns the safe area, so both are logged here
+// after makeKeyAndVisible + layout.
+static void ps4_ios_log_screen_probe(UIWindow *window) {
+    if (!window) {
+        ps4_ios_probe_error("screen no_window");
+        return;
+    }
+    UIScreen *screen = window.windowScene.screen;
+    if (!screen) {
+        ps4_ios_probe_error("screen unavailable");
+        return;
+    }
+    const CGRect bounds = screen.bounds;
+    const CGRect native = screen.nativeBounds;
+    const CGRect space = screen.coordinateSpace.bounds;
+    const UIEdgeInsets safe = window.safeAreaInsets;
+    ps4_ios_probe_log("screen bounds=%.2fx%.2f nativeBounds=%.2fx%.2f scale=%.3f nativeScale=%.3f "
+                      "coordinateSpace=%.2fx%.2f safeAreaInsets=top=%.2f left=%.2f bottom=%.2f right=%.2f "
+                      "maximumFramesPerSecond=%ld idiomPhone=%d",
+                      bounds.size.width, bounds.size.height, native.size.width, native.size.height,
+                      screen.scale, screen.nativeScale, space.size.width, space.size.height,
+                      safe.top, safe.left, safe.bottom, safe.right,
+                      (long)screen.maximumFramesPerSecond,
+                      UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? 1 : 0);
+}
+
+// An Objective-C exception that nobody catches ends the process without a signal. Append its
+// name, reason and backtraces to crash.log and mirror them to runtime.log (fd 2), both with
+// write() so no stdio lock can lose the record.
+static void ps4_ios_uncaught_exception_handler(NSException *exception) {
+    @try {
+        NSMutableString *report = [NSMutableString string];
+        NSString *name = exception.name ?: @"(null)";
+        NSString *reason = exception.reason ?: @"(null)";
+        [report appendFormat:@"\n==================== [ios-probe] NSException %@ name=%@ reason=%@ ====================\n",
+                              ps4_ios_iso8601_now(), name, reason];
+        NSArray<NSString *> *symbols = exception.callStackSymbols;
+        if (symbols.count > 0) {
+            [report appendString:@"callStackSymbols:\n"];
+            [report appendString:[symbols componentsJoinedByString:@"\n"]];
+            [report appendString:@"\n"];
+        }
+        NSArray<NSNumber *> *addresses = exception.callStackReturnAddresses;
+        if (addresses.count > 0) {
+            [report appendString:@"callStackReturnAddresses:"];
+            for (NSNumber *address in addresses)
+                [report appendFormat:@" 0x%llx", address.unsignedLongLongValue];
+            [report appendString:@"\n"];
+        }
+        NSData *data = [report dataUsingEncoding:NSUTF8StringEncoding];
+        const char *path = ps4_ios_crash_log_path().fileSystemRepresentation;
+        int fd = path ? open(path, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1;
+        if (fd >= 0) {
+            const uint8_t *p = data.bytes;
+            size_t left = data.length;
+            while (left > 0) {
+                const ssize_t written = write(fd, p, left);
+                if (written <= 0) break;
+                p += written;
+                left -= (size_t)written;
+            }
+            close(fd);
+        }
+        const char *utf8 = report.UTF8String;
+        if (utf8) {
+            const char *p = utf8;
+            size_t left = strlen(utf8);
+            while (left > 0) {
+                const ssize_t written = write(STDERR_FILENO, p, left);
+                if (written <= 0) break;
+                p += written;
+                left -= (size_t)written;
+            }
+        }
+    } @catch (NSException *handler_error) {
+        (void)handler_error;
+        static const char fallback[] = "\n[ios-probe] NSException handler failed\n";
+        const ssize_t ignored = write(STDERR_FILENO, fallback, sizeof fallback - 1);
+        (void)ignored;
+    }
+}
+
 @interface PS4IOSRootViewController : UIViewController
 @end
 
@@ -139,6 +572,9 @@ static void ps4_ios_log_environment(void) {
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
+    ps4_ios_probe_stage("didFinishLaunching");
+    ps4_ios_log_device_probe();
+    ps4_ios_log_data_probe();
     application.idleTimerDisabled = YES;
 
     // The shared audio layer uses AudioToolbox AudioUnits; configure the session once here.
@@ -186,34 +622,43 @@ static void ps4_ios_log_environment(void) {
     root.view.backgroundColor = [UIColor blackColor];
     self.window.rootViewController = root;
     [self.window makeKeyAndVisible];
+    [self.window layoutIfNeeded];
 
     // Boot once, after the window and its root view exist. The scene delegate methods below run
     // on the main thread; the guest itself runs on its own 64 MiB stack thread (generated main.c).
     if (!g_boot_started) {
         g_boot_started = 1;
+        ps4_ios_log_screen_probe(self.window);
+        ps4_ios_probe_stage("bootGuest_start");
         ps4_ios_boot_guest(g_boot_argc, g_boot_argv);
+        ps4_ios_probe_stage("bootGuest_return");
     }
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     (void)scene;
+    ps4_ios_probe_stage("sceneActive");
+    ps4_ios_log_screen_probe(self.window);
     fprintf(stderr, "[ps4-ios] scene did become active\n");
     ps4_metal_screen_set_active(1);
 }
 
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
+    ps4_ios_probe_stage("sceneWillResignActive");
     fprintf(stderr, "[ps4-ios] scene will resign active\n");
     ps4_metal_screen_set_active(0);
 }
 
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
+    ps4_ios_probe_stage("sceneDidEnterBackground");
     fprintf(stderr, "[ps4-ios] scene did enter background\n");
 }
 
 - (void)sceneWillEnterForeground:(UIScene *)scene {
     (void)scene;
+    ps4_ios_probe_stage("sceneWillEnterForeground");
     fprintf(stderr, "[ps4-ios] scene will enter foreground\n");
 }
 
@@ -225,7 +670,18 @@ int main(int argc, char **argv) {
         g_boot_argv = argv;
         ps4_ios_prepare_environment();
         ps4_ios_open_log();
+        ps4_ios_log_launch_header();
         ps4_ios_log_environment();
+
+        NSSetUncaughtExceptionHandler(&ps4_ios_uncaught_exception_handler);
+
+        // Arm the four fatal-signal handlers here, long before the guest thread exists. The
+        // generated boot calls recomp_init_runtime, which installs the same handlers again;
+        // that keeps faults during early start-up covered by crash.log and runtime.log too.
+        recomp_install_crash_handler();
+        ps4_ios_probe_log("stage=crash_handler_installed signals=SIGSEGV,SIGBUS,SIGTRAP,SIGILL "
+                          "nsExceptionHandler=1 crashLog=%s",
+                          ps4_ios_crash_log_path().UTF8String);
     }
     return UIApplicationMain(argc, argv, nil, NSStringFromClass([PS4IOSAppDelegate class]));
 }

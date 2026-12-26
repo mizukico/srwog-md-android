@@ -5,6 +5,7 @@
 #else
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include "ps4_ios_probe.h"
 #endif
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -396,6 +397,7 @@ static UIWindow *ios_metal_screen_window(void) {
 
 static int metal_screen_init_main(int width, int height, const char *title) {
     if (g_inited) return 0;
+    ps4_ios_probe_stage("metal_init_start");
     if (width <= 0) width = 1920;
     if (height <= 0) height = 1080;
     g_width = width;
@@ -406,6 +408,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_device = MTLCreateSystemDefaultDevice();
         if (!g_device) {
             fprintf(stderr, "[ps4-metal] Error: Metal is not supported on this device\n");
+            ps4_ios_probe_error("stage=metal_init_failed reason=no_metal_device");
             return -1;
         }
         g_commandQueue = [g_device newCommandQueue];
@@ -428,6 +431,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         }
         if (!window) {
             fprintf(stderr, "[ps4-metal] Error: no UIWindowScene is connected\n");
+            ps4_ios_probe_error("stage=metal_init_failed reason=no_uiwindowscene");
             return -1;
         }
         g_window = window;
@@ -489,6 +493,8 @@ static int metal_screen_init_main(int width, int height, const char *title) {
         g_screenTexture = [g_device newTextureWithDescriptor:texDesc];
 
         g_inited = YES;
+        ps4_ios_probe_log("stage=metal_init device=%s drawable=%dx%d", g_device.name.UTF8String,
+                          g_width, g_height);
     }
     return 0;
 }
@@ -509,6 +515,10 @@ static ps4_present_stats *pstats(void) {
 static void pstats_presented(id<MTLDrawable> d) {
     ps4_present_stats *s = pstats();
     ps4_present_stats_on_presented(s, d.presentedTime);
+#if !TARGET_OS_OSX
+    static _Atomic bool s_ios_first_presented;
+    if (!atomic_exchange(&s_ios_first_presented, true)) ps4_ios_probe_stage("metal_first_presented");
+#endif
     char line[768];
     if (ps4_present_stats_report(s, line, sizeof(line))) fprintf(stderr, "[metal-screen] present: %s\n", line);
 }
@@ -556,6 +566,11 @@ static double shot_clock(void) {
 __attribute__((constructor)) static void shot_note_start(void) { g_shot_process_start = shot_clock(); }
 
 static long screenshot_due(void) {
+#if !TARGET_OS_OSX
+    // The first guest flip (not the first on-screen presentation: metal_first_presented).
+    static _Atomic bool s_ios_first_flip;
+    if (!atomic_exchange(&s_ios_first_flip, true)) ps4_ios_probe_stage("metal_first_flip");
+#endif
     static dispatch_once_t once;
     static const char *dir;
     static long every = 600;
