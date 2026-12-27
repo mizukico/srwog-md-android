@@ -1827,6 +1827,16 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 }
 
 - (void)finishAction:(int)result {
+    // W3194: a deferred map-shaped action must not spend keys/Circle after the
+    // scene has left the gameplay map (e.g. a loading/title frame that briefly
+    // looked like menu=MAP).  Non-map menus and the title screen are unaffected.
+    if (_target != NULL && _target->on_map && _sceneState != OGMD_SCENE_MAP &&
+        result != OGMD_HIT_PASS) {
+        fprintf(stderr, "[ios-touch] deferred map action=%s dropped in scene=%ld (W3194)\n",
+                OGMDActionName(result), (long)_sceneState);
+        [self forgetTactical];
+        return;
+    }
     switch (result) {
     case OGMD_HIT_MOVE:
         _horizontal = _target->dx;
@@ -1952,6 +1962,14 @@ static int OGMDTapSampleCaptureOn(void) {
     return v != NULL && strcmp(v, "1") == 0;
 }
 
+// W3194: minimal opt-in capture of real normal-map MOVE/CONFIRM initial
+// samples (the W3093 capture only saw PASS/BLOCK).  Exact "1", default off;
+// shares the same 16-per-run cap and tap_<epoch_ms>.png directory as W3093.
+static int OGMDMapMoveSampleCaptureOn(void) {
+    const char *v = getenv("PS4_GNM_TOUCH_MAP_CAPTURE_MOVES");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
 // W3153/W3164/W3169: attack-target screens can hide the top-right radar, so
 // the ordinary radar() gate says PASS while the map cursor is still drawn.
 // W3164 briefly made the probe opt-in after the W3153 false accepts; W3169
@@ -1980,8 +1998,8 @@ static int OGMDNoRadarMapFallbackOn(void) {
             (double)sb / (double)n, lumMin, lumMax, (long)_sceneState);
 }
 
-- (void)captureTapSampleIfEnabled {
-    if (!OGMDTapSampleCaptureOn() || _sceneState != OGMD_SCENE_MAP) return;
+- (void)captureTapSampleIfAllowed:(BOOL)allowed {
+    if (!allowed || _sceneState != OGMD_SCENE_MAP) return;
     static int s_saved = 0;
     if (s_saved >= 16) return;
     @autoreleasepool {
@@ -2093,7 +2111,7 @@ static int OGMDNoRadarMapFallbackOn(void) {
             tileAction = probe.action;
             probeBest = probe.best;
         }
-        const BOOL reached = _target->on_map &&
+        const BOOL reached = _sceneState == OGMD_SCENE_MAP && _target->on_map &&
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
         int radarCounts[4];
         ogmd_touch_target_radar_counts(_target, radarCounts);
@@ -2161,6 +2179,20 @@ static int OGMDNoRadarMapFallbackOn(void) {
         action = probe.action;
         probeBest = probe.best;
     }
+    // W3194: the map-shaped classifier can fire on a hidden/title/movie/
+    // loading frame (r011 (68,21,16) at scene=0).  Map actions are only valid
+    // in the gameplay-map scene; drop without any d-pad step or Circle.
+    // Title rows are menu=TITLE with on_map=0 and keep their old behaviour.
+    if (_target->on_map && _sceneState != OGMD_SCENE_MAP) {
+        fprintf(stderr,
+                "[ios-touch] tap map-shaped candidate in scene=%ld menu=%s cand=(%d,%d,%d) "
+                "radar=%d best=%d -> drop (W3194 no Move/no Circle)\n",
+                (long)_sceneState, OGMDMenuName(_target->menu), _target->center_x,
+                _target->center_y, _target->map_best_radius,
+                ogmd_touch_target_radar(_target) ? 1 : 0, _target->map_best);
+        [self forgetTactical];
+        return;
+    }
     // W3153: opt-in diagnostic sample for an initial map PASS such as the
     // attack-target screen.  Only the first sample of this tap, only when
     // PS4_GNM_TOUCH_SAMPLE_CAPTURE=1, and the existing 16-per-run cap is shared.
@@ -2168,8 +2200,17 @@ static int OGMDNoRadarMapFallbackOn(void) {
     if (rawAction == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP && _attempts == 0 &&
         OGMDTapSampleCaptureOn()) {
         [self logMapSampleStats];
-        [self captureTapSampleIfEnabled];
+        [self captureTapSampleIfAllowed:YES];
         passSampleCaptured = YES;
+    }
+    // W3194: opt-in normal-map MOVE/CONFIRM frame capture for future
+    // false-candidate diagnostics (default off; exact "1").  It never changes
+    // the classifier result or the tap action.
+    if (rawAction != OGMD_HIT_PASS && _target->on_map && _sceneState == OGMD_SCENE_MAP &&
+        _attempts == 0 && (rawAction == OGMD_HIT_MOVE || rawAction == OGMD_HIT_CONFIRM) &&
+        OGMDMapMoveSampleCaptureOn()) {
+        [self logMapSampleStats];
+        [self captureTapSampleIfAllowed:YES];
     }
     int radarCounts[4];
     ogmd_touch_target_radar_counts(_target, radarCounts);
@@ -2227,7 +2268,7 @@ static int OGMDNoRadarMapFallbackOn(void) {
             // been captured above; do not save the same sample twice.
             if (!passSampleCaptured) {
                 [self logMapSampleStats];
-                [self captureTapSampleIfEnabled];
+                [self captureTapSampleIfAllowed:OGMDTapSampleCaptureOn()];
             }
         }
         if (_target->on_map && _upPresent) {

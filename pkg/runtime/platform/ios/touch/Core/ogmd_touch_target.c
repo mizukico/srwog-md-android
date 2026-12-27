@@ -370,10 +370,34 @@ bool ogmd_touch_target_radar_shadow(int x, int center_y, int r) {
     return top >= 8 && top <= 72;
 }
 
+// W3194: centre-credibility guard for normal map candidates.  The top HUD
+// band (centre_y < 56) is the same floor the W3164 attack probe uses; the
+// circular radar guard is the minimal circle enclosing the existing
+// radar-shadow rectangle (x302..362, y8..72 -> centre 332,40; far corner
+// sqrt(30^2+32^2)=43.9 -> radius 44) and is applied only while the radar cyan
+// markers are visible.  It rejects the r011 radar-bottom candidate centre
+// (336,81,13) (41.2 px from the guard centre) while approved right-top real
+// cursors (310,89/92/95) are 53.7/56.4/59.1 px away, and leaves every
+// reached=1 candidate observed in the exported logs (centre y >= 76).
+bool ogmd_touch_target_map_candidate_plausible(int x, int center_y, bool radar_visible) {
+    // Production reaches map_tap() only with radar visible.  The false branch
+    // keeps the W3162 attack-frame map_tap() replay (which calls the private
+    // helper directly) byte-identical when the radar is hidden.
+    if (!radar_visible) return true;
+    if (center_y < OGMD_TOUCH_HUD_TOP_MIN_Y) return false;
+    const int dx = x - OGMD_TOUCH_RADAR_GUARD_CX;
+    const int dy = center_y - OGMD_TOUCH_RADAR_GUARD_CY;
+    if (dx * dx + dy * dy <= OGMD_TOUCH_RADAR_GUARD_R * OGMD_TOUCH_RADAR_GUARD_R) return false;
+    return true;
+}
+
 static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
     const bool ally_card = card_rail(t, 122, true) && card_rail(t, 181, true);
     const bool enemy_card = card_rail(t, 122, false) && card_rail(t, 181, false);
     const bool card = ally_card || enemy_card;
+    // ogmd_touch_target_tap() calls map_tap() only when radar() is true; keep
+    // the radar-visible state explicit for the W3194 circular HUD guard.
+    const bool radar_visible = ogmd_touch_target_radar(t);
     for (int i = 0; i < W * H; ++i) {
         if (card && inside_card(i % W, i / W)) {
             t->marks[i] = 0;
@@ -412,6 +436,7 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
             for (int r = 11; r <= 21; ++r) {
                 const int middle = bottom - jround(r * .55f) * W;
                 if (ogmd_touch_target_radar_shadow(x, middle / W, r)) continue;
+                if (!ogmd_touch_target_map_candidate_plausible(x, middle / W, radar_visible)) continue;
                 for (int tilt = -4; tilt <= 4; ++tilt) {
                     const int left = middle - r + tilt * W, right = middle + r - tilt * W;
                     if (mark_at(t, right) != color) continue;
@@ -481,7 +506,7 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
 enum {
     OGMD_PROBE_MIN_SCORE = 16,      // same cursor threshold as map_tap
     OGMD_PROBE_MIN_MARGIN = 5,      // win over the best candidate at another site
-    OGMD_PROBE_MIN_CENTER_Y = 56,   // top HUD legend/bar (centres at y~19..25) is not a cursor
+    OGMD_PROBE_MIN_CENTER_Y = OGMD_TOUCH_HUD_TOP_MIN_Y, // top HUD legend/bar is not a cursor
     OGMD_PROBE_SAME_SITE = 6,       // candidate centres within this box are one site
     OGMD_PROBE_START_SCORE = 12,    // ally base floor for the own-unit start rule
     OGMD_PROBE_ENEMY_MIN_SCORE = 14, // dim bright-red bracket pulses measured 14..17

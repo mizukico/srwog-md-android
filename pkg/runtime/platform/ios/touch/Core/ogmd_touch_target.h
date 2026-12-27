@@ -128,6 +128,29 @@ bool ogmd_touch_target_probe_accept_score(int color, int best, int second);
 // real cursors whose true top anchor was inside the footprint.
 bool ogmd_touch_target_radar_shadow(int x, int center_y, int r);
 
+// W3194: credible-centre guard for the NORMAL map path (map_tap only; the
+// attack-target probe keeps its own rules).  Production reaches map_tap only
+// when radar() is true; a direct diagnostic replay may pass radar_visible=false
+// to preserve the W3162 attack-frame map_tap baseline.  With radar visible:
+//   * top HUD band: centre_y < OGMD_TOUCH_HUD_TOP_MIN_Y (56), the same floor
+//     the W3164 probe uses for the top legend/bar.  All reached=1 real cursor
+//     candidates in the exported logs have centre_y >= 76; the r011 false
+//     candidates (279,54,14) and (68,21,16) are above the band.
+//   * radar HUD halo: a candidate CENTRE inside the minimal circle enclosing
+//     the existing radar guard rectangle (x302..362,y8..72 -> centre
+//     (332,40); its far corner is sqrt(30^2+32^2)=43.9, radius 44) is
+//     rejected.  This catches the r011 candidate (336,81,13) just below the
+//     old top-anchor footprint (its top anchor is 74 > 72) without touching
+//     the approved right-top real cursors (310,89/92/95), which are >53 px
+//     from the centre.
+enum {
+    OGMD_TOUCH_HUD_TOP_MIN_Y = 56,
+    OGMD_TOUCH_RADAR_GUARD_CX = 332,
+    OGMD_TOUCH_RADAR_GUARD_CY = 40,
+    OGMD_TOUCH_RADAR_GUARD_R = 44,
+};
+bool ogmd_touch_target_map_candidate_plausible(int x, int center_y, bool radar_visible);
+
 // W3164/W3169: one probe attempt's diagnostic result.  goal_match is set on a
 // confirm-recheck when candidate centre is inside the expected goal box
 // (|dx|<=8, |dy|<=5, score >= 13) even though the global gate refused it.

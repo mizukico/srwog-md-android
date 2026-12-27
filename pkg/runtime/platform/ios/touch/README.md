@@ -975,3 +975,63 @@ W3191 (2026-12-27; W3190 independent-review lock fix; on top of `664903c`):
 - **SDK**: real iPhoneOS 27.1 SDK / arm64 / `-O2` compile: 2/2 OK, 0 warnings;
   new `ogmd_touch_state_diff.c.o` **22,576 B**;
   `ogmd_ios_input.c.o` unchanged (24,296 B).  No push/dispatch/device run.
+
+W3194 (2026-12-27; r011 real-device normal-map false cursors; on top of `eb4ac84`):
+
+- **Defect**: the r011 diagnostic run (build 2100000011, three launches)
+  logged 114 taps, 25 of them normal-map `MOVE`/`CONFIRM` (15 radar=1,
+  10 radar=0).  Four radar=1 initial taps selected non-cursor shapes:
+  S1 L1261 and S3 L3717 both picked `(336,81,13)` (best 22, `dx/dy`
+  `-1/+10` and `-2/+10`); their confirm-rechecks L1283-1285 and
+  L3724/3738/3741 actually saw `(137,148,16)` and `(120,137,16)`.
+  S3 L3779 picked `(279,54,14)` (best 26, `dx/dy` 0/+10); its rechecks
+  L3784-3786 actually saw `(186,174,17)` then `(185,174,17)` twice.
+  S3 L2640 picked `(68,21,16)` at `scene=0` (best 23, `dx=13`), a
+  non-gameplay frame misread as `menu=MAP` (no recheck followed).  The other
+  11 radar=1 initial taps either returned `CONFIRM` or reached their goal on
+  the next recheck.  The 10 radar=0 probe taps are the separate attack/probe
+  path and are not changed here.  Across all 15 exported logs, 96 normal-map
+  `MOVE`/`CONFIRM` taps were logged (70 radar=1, 26 radar=0); the new guard
+  rejects exactly 9 radar=1 candidates: the five earlier r010 radar false
+  candidates plus these four r011 candidates, and no other radar=1 tap.
+- **Fix**: `ogmd_touch_target_map_candidate_plausible()` is applied inside
+  the normal radar-visible `map_tap()` candidate loop, after the existing
+  W3171 `radar_shadow()` top-anchor check.  It rejects candidate CENTRES in
+  the top HUD band (`center_y < 56`, the same floor the W3164/W3169 probe
+  uses) or inside a radar HUD halo: a circle centred at `(332,40)`, radius
+  44, the minimal circle enclosing the old radar-shadow rectangle
+  `x[302..362], y[8..72]`.  This is a HUD-derived plausible-centre gate, not
+  an open-ended enlargement of the radar rectangle.  It rejects
+  `(336,81)` (distance 41.2), `(279,54)` and `(68,21)` (top band), keeps the
+  W3170/W3174 approved right-top real cursors `(310,89/92/95)` (distances
+  53.7/56.4/59.1), and the W3162 attack-frame probe plus its `map_tap`
+  replay with `radar_visible=false` are byte-identical.  Defensive scene
+  gates in `OGMDTouchOverlayView.m` drop a map-shaped immediate result when
+  `_sceneState != OGMD_SCENE_MAP`, drop a deferred map action if the scene
+  left the map before it fires, and require the map scene to count a
+  confirm-recheck as `reached`.  Title/menu and 3D-battle row handling are
+  unchanged.
+- **Opt-in capture**: `PS4_GNM_TOUCH_MAP_CAPTURE_MOVES=1` (exact `"1"`,
+  default off) saves the 384x216 content sample for the initial raw
+  `MOVE`/`CONFIRM` of a normal-map tap to the existing
+  `Documents/PS4Recomp/captures/tap_<epoch_ms>.png`; it shares the 16-per-run
+  cap with `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1` (raw PASS capture).  Set both to
+  cover every initial normal-map outcome.  It never changes classification
+  or the tap action; with the env unset there is no capture/logging change.
+- **Tests**: `touch-target/w3194-map-candidate-plausibility` adds 36 checks:
+  the four r011 false centres, the five earlier r010 false centres, three
+  approved `(310,89/92/95)` real cursors, twelve observed real candidates,
+  the `radar_visible=false` bypass, three synthetic decoy-rhombus frames
+  (with radar corners drawn) rejected by `ogmd_touch_target_tap`, and a real
+  synthetic `(191,76,14)` top cursor still accepted end-to-end.  Host:
+  **PASS 1521 checks, 0 failures** (1485 + 36).  Offline replay on all 16 old
+  normal-map captures: 96 tap points, 0 differences; the 310 fixtures still
+  accept `(310,95/92/89)` and the `(310,80)` shadow limitation is unchanged.
+- **Evidence limits**: r011 exported no `tap_*.png`; its false candidates are
+  proven by log/recheck pairs and the scene tag, not direct frame pixels.
+  The top-HUD/radar halo and scene rules are conservative bounds checked
+  against all exported logs, the old 16 real normal-map captures and
+  synthetic decoys.  A real cursor under the top HUD or a transient scene
+  misclassification remains unmeasured; the opt-in capture above exists to
+  collect those frames in the next device run.  No game start/window/device
+  run was performed here.
