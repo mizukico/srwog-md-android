@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// W3172 POC: controlled alternate-frame render skip.  The guest side still runs its normal
-// 60 Hz flip/logic cycle; only graphic draw calls of selected frames are dropped from the
-// renderer.  All compute dispatches, CP DMA/writes, labels/fences, copies and the guest's
-// flip completion are still processed.  The presenter shows the previous frame again by not
-// presenting the skipped frame (the last presented drawable stays on screen).
+// W3172/W3178 POC: controlled alternate-frame render skip. The guest side still runs its normal
+// 60 Hz flip/logic cycle; only the ordinary graphic draw path of selected frames is dropped from
+// the renderer (Draw's fast-clear/FMASK, MSAA resolve and depth-decompress maintenance branches
+// run before that skip check, and all compute dispatches, CP DMA/writes, labels/fences, copies and
+// the guest's flip completion are still processed). The presenter shows the previous frame again
+// by not presenting the skipped frame (the last presented drawable stays on screen).
 //
 // This header is pure C so the policy can be host-tested.  Defaults are off; the env switch
 // is parsed by the GNM driver, not here.
@@ -22,8 +23,9 @@ typedef struct ps4_gnm_render_skip_poc {
 } ps4_gnm_render_skip_poc;
 
 static inline bool ps4_gnm_render_skip_env_enabled(const char* value) {
-    if (!value || !*value) return false;
-    return value[0] != '0' || value[1] != '\0';
+    // Exactly "1" only. Anything else (NULL, "", "0", "on", "true", "off", "false",
+    // "01", "00", "2", whitespace, ...) is OFF. This is an opt-in safety switch.
+    return value && value[0] == '1' && value[1] == '\0';
 }
 
 static inline void ps4_gnm_render_skip_init(ps4_gnm_render_skip_poc* p, bool enabled, bool allow_compute) {

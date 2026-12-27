@@ -949,6 +949,7 @@ struct GfxStream {
     using Frame = ps4gnm_ib::Frame;
     std::vector<Frame> frames;
     CeState ce;
+    bool skip_draws = false; // W3178: per-submission flag, retained across WAIT_REG_MEM resumes
 };
 
 // Runs the stream until it finishes (true) or a WAIT_REG_MEM suspends it (false).
@@ -1338,8 +1339,11 @@ bool ps4_gnm_metal_render_skip_diagnostics_active(void) {
     return ps4draw::RenderSkipDiagnosticsActive();
 }
 
-void ps4_gnm_metal_set_render_skip_draws(bool skip) {
-    ps4draw::SetRenderSkipDraws(skip);
+// W3178 B2: consumed by the next process_command_buffers call on this same CP thread and
+// copied into every GfxSubmit it enqueues; the per-stream flag then travels with the stream.
+static thread_local bool t_next_submit_skip_draws = false;
+void ps4_gnm_metal_set_submit_skip(bool skip) {
+    t_next_submit_skip_draws = skip;
 }
 
 uint64_t ps4_gnm_metal_render_skip_skipped_draws(void) {
@@ -1572,7 +1576,9 @@ struct GfxSubmit {
     GuestContext *ctx = nullptr;
     const uint32_t *dcb = nullptr, *ccb = nullptr;
     uint32_t dcb_dw = 0, ccb_dw = 0;
+    bool skip_draws = false; // W3178 POC: applies only to this submission's Draw calls
     std::function<void()> present; // a flip queued behind the command buffers before it
+    std::function<void()> skip_present; // W3178 B3: ordered flip completion without a GPU present
 };
 static struct {
     std::deque<GfxSubmit> pending;
@@ -1624,11 +1630,16 @@ static void RunGfxQueue(bool force) {
             if (g_gfx.pending.empty()) break;
             g_gfx.cur_sub = g_gfx.pending.front();
             g_gfx.pending.pop_front();
+            if (g_gfx.cur_sub.skip_present) {
+                g_gfx.cur_sub.skip_present();
+                continue;
+            }
             if (g_gfx.cur_sub.present) {
                 g_gfx.cur_sub.present();
                 continue;
             }
             g_gfx.cur = GfxStream{};
+            g_gfx.cur.skip_draws = g_gfx.cur_sub.skip_draws;
             GuestContext *ctx = g_gfx.cur_sub.ctx;
             if (g_gfx.cur_sub.ccb && g_gfx.cur_sub.ccb_dw) {
                 g_gfx.cur.ce.stack.push_back({g_gfx.cur_sub.ccb, g_gfx.cur_sub.ccb_dw, 0});
@@ -1649,7 +1660,14 @@ static void RunGfxQueue(bool force) {
             g_gfx.flip_wait = false;
             g_flip_wait_suspended.store(false, std::memory_order_relaxed);
         }
-        if (!ProcessGfxPackets(ctx, g_gfx.cur)) {
+        // W3178 B2: the skip flag lives on this submitted stream, not on the calling thread.
+        // Set it for every ProcessGfxPackets entry (first run, caller resume or watchdog resume)
+        // and restore the caller's value immediately; a new frame's flag cannot touch old work.
+        const bool prev_skip = ps4draw::RenderSkipDrawsActive();
+        ps4draw::SetRenderSkipDraws(g_gfx.cur.skip_draws);
+        const bool progressed = ProcessGfxPackets(ctx, g_gfx.cur);
+        ps4draw::SetRenderSkipDraws(prev_skip);
+        if (!progressed) {
             if (!g_gfx.suspended_at) {
                 g_gfx.suspended_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 g_gfx.suspends++;
@@ -1846,12 +1864,36 @@ void ps4_gnm_metal_reset_compute_queue(uint32_t queue_slot) {
     g_cq[queue_slot % kMaxComputeQueues].Reset();
 }
 
+// W3178 B3: a skipped frame's flip completion is a marker in the same GfxSubmit queue as normal
+// presents. It is processed only after all earlier command buffers and present markers, takes no
+// presenter slot/drawable, and calls ps4draw::SkipPresent at that point (reserving g_flip_next
+// there and completing through CompleteFlip in order). The caller keeps its PendingFlip alive.
+int ps4_gnm_metal_skip_present(void (*on_reached)(void *), void (*on_done)(void *), void *arg) {
+    std::scoped_lock lock(g_state.mutex);
+    auto marker = [=]() {
+        std::function<void()> reached, done;
+        if (on_reached) reached = [=]() { on_reached(arg); };
+        if (on_done) done = [=]() { on_done(arg); };
+        ps4draw::SkipPresent(std::move(reached), std::move(done));
+    };
+    if (g_gfx.active || !g_gfx.pending.empty()) {
+        GfxSubmit sub;
+        sub.skip_present = std::move(marker);
+        g_gfx.pending.push_back(std::move(sub));
+        return 1;
+    }
+    marker();
+    return 1;
+}
+
 int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
                                              const uint64_t *dcb_gpu_addrs, const uint32_t *dcb_sizes_in_bytes,
                                              const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes) {
     if (!ctx || count == 0) return 0;
     EnsureRegDefaults();
     std::scoped_lock lock(g_state.mutex);
+    const bool submit_skip_draws = t_next_submit_skip_draws;
+    t_next_submit_skip_draws = false; // one frame submission only; never leaks to the next call
     CpTimer cp_timer;
     if (g_gnm_stats < 0) g_gnm_stats = getenv("PS4_GNM_STATS") != NULL;
     if (g_gnm_stats) {
@@ -1870,6 +1912,7 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
         for (uint32_t b = 0; b < count; b++) {
             GfxSubmit sub;
             sub.ctx = ctx;
+            sub.skip_draws = submit_skip_draws;
             if (ccb_gpu_addrs && ccb_sizes_in_bytes && ccb_gpu_addrs[b] && ccb_sizes_in_bytes[b]) {
                 sub.ccb = (const uint32_t *)GuestMemPtr(ctx, ccb_gpu_addrs[b], ccb_sizes_in_bytes[b]);
                 sub.ccb_dw = ccb_sizes_in_bytes[b] / 4;

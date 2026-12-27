@@ -1403,9 +1403,9 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx, uint32_t count,
     pthread_mutex_lock(&g_gnm_mutex);
     const bool skip_draws = render_skip_consider_locked(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes,
                                                         ccb_gpu_addrs, ccb_sizes_in_bytes);
-    ps4_gnm_metal_set_render_skip_draws(skip_draws);
+    ps4_gnm_metal_set_submit_skip(skip_draws);
     ps4_gnm_process_command_buffers(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
-    ps4_gnm_metal_set_render_skip_draws(false);
+    ps4_gnm_metal_set_submit_skip(false);
     g_submitted_frames++;
     pthread_mutex_unlock(&g_gnm_mutex);
 
@@ -1460,9 +1460,9 @@ int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx, uint64_t wo
         ps4_gnmdriver_init(ctx);
         pthread_mutex_lock(&g_gnm_mutex);
         skip_draws = render_skip_consider_locked(ctx, 1, &gpu_addr, &gpu_addr_size_in_bytes, NULL, NULL);
-        ps4_gnm_metal_set_render_skip_draws(skip_draws);
+        ps4_gnm_metal_set_submit_skip(skip_draws);
         ps4_gnm_process_command_buffers(ctx, 1, &gpu_addr, &gpu_addr_size_in_bytes, NULL, NULL);
-        ps4_gnm_metal_set_render_skip_draws(false);
+        ps4_gnm_metal_set_submit_skip(false);
         pthread_mutex_unlock(&g_gnm_mutex);
         if (fire_eop) {
             ps4_gnm_signal_interrupt(PS4_GNM_EVENT_GFX_EOP);

@@ -7,6 +7,7 @@
 int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                           uint32_t tiling_mode, uint32_t pixel_format, void (*on_reached)(void *),
                           void (*on_done)(void *), void *arg);
+int ps4_gnm_metal_skip_present(void (*on_reached)(void *), void (*on_done)(void *), void *arg);
 int ps4_gnm_read_display_cpu(GuestContext *ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
                              uint32_t tiling_mode, uint32_t pixel_format, uint8_t *out_bgra);
 // Wakes the command processor's wait thread (ps4_gnm_metal.mm); weak: not every test links it.
@@ -600,6 +601,11 @@ static int32_t submit_flip_impl(GuestContext *ctx, int32_t handle, int32_t buffe
                 ps4_metal_screen_present_frame(ctx->mem_base + guest_buf_vaddr, (size_t)pitch_px * 4, width, height);
             }
         }
+    }
+    else if (!present && pf) {
+        // W3178 B3: no direct finish here. Queue an ordered completion marker behind any normal
+        // present markers; VideoOut still owns pf until the marker's CompleteFlip callback runs.
+        queued = ps4_gnm_metal_skip_present(lock_flip_label, complete_flip, pf) ? 1 : 0;
     }
     if (!queued) {
         const PendingFlip now = {handle, bufferIndex, flipArg, lock};

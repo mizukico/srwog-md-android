@@ -10292,14 +10292,22 @@ thread_local bool t_render_skip_draws = false;
 std::atomic<uint64_t> g_render_skip_skipped_draws{0};
 bool RenderSkipDiagEnvActive() {
     static const bool active = [] {
-        static const char* const names[] = {
-            "PS4_GNM_TRACE", "PS4_GNM_TRACE_BUFS", "PS4_GNM_CAPTURE_FRAME",
-            "PS4_GNM_CAPTURE_REPLAY", "PS4_GNM_CAPTURE_REPLAY_SHADER",
-            "PS4_SCREENSHOT_DIR", "MTL_CAPTURE_ENABLED"};
-        for (const char* name : names) {
+        // Boolean switches: exact "0" (or empty) is off.
+        static const char* const boolean_names[] = {
+            "PS4_GNM_TRACE", "PS4_GNM_TRACE_BUFS", "MTL_CAPTURE_ENABLED",
+            "PS4_GNM_VERIFY_GPU_UPLOAD"};
+        for (const char* name : boolean_names) {
             const char* v = getenv(name);
             if (!v || !*v) continue;
             if (!(v[0] == '0' && v[1] == '\0')) return true;
+        }
+        // Capture frame/replay values are frame numbers: "0" is frame 0 and is VALID, not off.
+        static const char* const value_names[] = {
+            "PS4_GNM_CAPTURE_FRAME", "PS4_GNM_CAPTURE_REPLAY", "PS4_GNM_CAPTURE_REPLAY_SHADER",
+            "PS4_SCREENSHOT_DIR"};
+        for (const char* name : value_names) {
+            const char* v = getenv(name);
+            if (v && *v) return true;
         }
         return false;
     }();
@@ -11914,13 +11922,6 @@ bool PrepareGsDraw(const uint32_t* regs, const DrawArgs& args,
 bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     if (!Init(ctx) || S.hung) return true;
     GmCpQueue(kQueueGfx);
-    if (RenderSkipDrawsActive() && !RenderSkipDiagnosticsActive()) {
-        // W3172 POC: drop only graphic draws of this frame. The CP has already processed, and
-        // continues to process, compute/copies/writes/fences/flip labels. Diagnostics always
-        // keep the full render. This is deliberately outside the normal NoteSkip stats.
-        g_render_skip_skipped_draws.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
     // a draw reads guest memory on the CPU (resource tables, vertex fetch sharps, index buffers,
     // indirect arguments, sampled textures): after the tickets its queue synchronized with
     GmCpOrder();
@@ -11994,6 +11995,14 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
             RLog("draw-count", "%s: implausible draw (count %u instances %u); skipped", args.name, args.count,
                  args.num_instances);
             NoteSkip(SkipReason::DrawCount);
+            return true;
+        }
+        // W3178 POC: skip only the ordinary graphic draw path, after the Draw-entry maintenance
+        // operations above (fast-clear/FMASK elimination, MSAA ResolvePass, depth decompress) have
+        // run. Compute dispatches, CP DMA/writes, labels/fences and copies are outside Draw and
+        // are always processed. Diagnostics keep the full render. This is outside NoteSkip stats.
+        if (RenderSkipDrawsActive() && !RenderSkipDiagnosticsActive()) {
+            g_render_skip_skipped_draws.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         const uint32_t stages = regs[0xA2D5]; // VGT_SHADER_STAGES_EN
@@ -16469,6 +16478,18 @@ void CompleteFlip(uint64_t seq, std::function<void()> fn) {
         // takes only VideoOut's own locks)
         if (f) f();
     }
+}
+
+void SkipPresent(std::function<void()> on_reached, std::function<void()> on_done) {
+    // W3178 B3: this is called only when a skipped flip's GfxSubmit marker reaches the queue
+    // head (after all earlier submissions/present markers have taken their order). Reserve the
+    // sequence here, never in the driver call that submitted the skipped frame, and hand the
+    // completion to the same CompleteFlip ordering map as normal presents. The skipped frame
+    // takes no presenter slot/drawable and performs no GPU present; VideoOut's finish_flip (and
+    // flip status/labels/events) therefore runs in submission order.
+    const uint64_t seq = g_flip_next++;
+    if (on_reached) on_reached();
+    CompleteFlip(seq, std::move(on_done));
 }
 
 struct HeldFlip {

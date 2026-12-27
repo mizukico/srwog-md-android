@@ -37,7 +37,14 @@ ps4_gnm_submission_profile ps4_gnm_metal_scan_submission(GuestContext *ctx, uint
                                                          const uint64_t *dcb_gpu_addrs,
                                                          const uint32_t *dcb_sizes_in_bytes);
 bool ps4_gnm_metal_render_skip_diagnostics_active(void);
-void ps4_gnm_metal_set_render_skip_draws(bool skip);
+// W3178 B2: mark the next ps4_gnm_metal_process_command_buffers() submission(s) as draw-skip.
+// The flag is captured into each GfxSubmit/GfxStream, not left as a calling-thread TLS that a
+// watchdog resume could lose or apply to another frame.
+void ps4_gnm_metal_set_submit_skip(bool skip);
+// W3178 B3: queue a skipped-frame flip completion marker behind the existing GfxSubmit present
+// markers. The marker assigns g_flip_next only when its turn is reached and completes through
+// CompleteFlip in order; it never takes a presenter slot/drawable or calls a GPU present.
+int ps4_gnm_metal_skip_present(void (*on_reached)(void *), void (*on_done)(void *), void *arg);
 uint64_t ps4_gnm_metal_render_skip_skipped_draws(void);
 
 // Walk a span of compute (MEC/ASC) ring packets: RELEASE_MEM / EVENT_WRITE_EOS / WRITE_DATA /
