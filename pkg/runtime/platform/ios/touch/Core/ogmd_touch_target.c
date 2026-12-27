@@ -356,6 +356,18 @@ static int project(OgmdTouchTarget *t, int tx, int ty, float scale) {
     return OGMD_HIT_MOVE;
 }
 
+// W3169: the radar ring occupies x~309..353, y~16..59 of the 384x216 sample.
+// Its bright rim/ticks plus the map behind it form white/ally 3-corner
+// candidates just below the ring in the r010 normal-map log: centres
+// (317,72,12), (328,73,13), (332,79,14), (334,62,13), (335,62,13).  Reject a
+// candidate when its top-arrow anchor lands on the radar footprint; real
+// cursors left/below (e.g. (282,125,15), (287,119,16), (310,95,19)) stay.
+bool ogmd_touch_target_radar_shadow(int x, int center_y, int r) {
+    if (x < 302 || x > 362 || r <= 0) return false;
+    const int top = center_y - 2 * jround(r * .55f);
+    return top >= 8 && top <= 72;
+}
+
 static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
     const bool ally_card = card_rail(t, 122, true) && card_rail(t, 181, true);
     const bool enemy_card = card_rail(t, 122, false) && card_rail(t, 181, false);
@@ -397,6 +409,7 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
             if (x >= 300 && y < 68) continue; // radar, not a map cursor
             for (int r = 11; r <= 21; ++r) {
                 const int middle = bottom - jround(r * .55f) * W;
+                if (ogmd_touch_target_radar_shadow(x, middle / W, r)) continue;
                 for (int tilt = -4; tilt <= 4; ++tilt) {
                     const int left = middle - r + tilt * W, right = middle + r - tilt * W;
                     if (mark_at(t, right) != color) continue;
@@ -456,7 +469,7 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
     return action;
 }
 
-// --- W3164: radar-less probe (opt-in; see header) --------------------------
+// --- W3164/W3169: radar-less probe (see header) ----------------------------
 //
 // The normal tap()/map_tap() path above is deliberately left untouched.  The
 // attack-target screen has a salmon-red danger ground and a white HUD legend
@@ -469,14 +482,30 @@ enum {
     OGMD_PROBE_MIN_CENTER_Y = 56,   // top HUD legend/bar (centres at y~19..25) is not a cursor
     OGMD_PROBE_SAME_SITE = 6,       // candidate centres within this box are one site
     OGMD_PROBE_START_SCORE = 12,    // ally base floor for the own-unit start rule
+    OGMD_PROBE_ENEMY_MIN_SCORE = 14, // dim bright-red bracket pulses measured 14..17
+    OGMD_PROBE_GOAL_MIN_SCORE = 13,  // recheck near-goal candidate floor
+    OGMD_PROBE_GOAL_DX = 8,          // same tolerance as reached_cell's near check
+    OGMD_PROBE_GOAL_DY = 5,
     OGMD_PROBE_CARD_DARK_MAX = 96,  // genuine cards are dark panels; red ground is bright
     OGMD_PROBE_DIAMOND_MIN_PIXELS = 16
 };
 
 bool ogmd_touch_target_no_radar_probe_enabled(const char *env_value) {
-    // Default OFF.  Only the exact value "1" opts in (W3153's default-on
-    // probe accepted HUD/red-ground false candidates on real attack frames).
-    return env_value != NULL && strcmp(env_value, "1") == 0;
+    // W3169: default ON; only the exact value "0" disables.  "1" also enables;
+    // absent/other values use the default.  The W3164 default-OFF safety stop
+    // is lifted after the r010 real-sample replay (16/16 captured cursors and
+    // the 56 logged attempts keep their false candidates rejected).
+    return !(env_value != NULL && strcmp(env_value, "0") == 0);
+}
+
+bool ogmd_touch_target_probe_accept_score(int color, int best, int second) {
+    if (best < 0 || second < 0) return false;
+    // A weak runner-up (<16) could not be accepted as a cursor on its own and
+    // must not veto a real cursor.  The r010 friendly-unit white artefact
+    // scored 13..15 while a red target cursor on the same frames scored 14..17.
+    if (second >= OGMD_PROBE_MIN_SCORE && best - second < OGMD_PROBE_MIN_MARGIN) return false;
+    if (color == 3 && best >= OGMD_PROBE_ENEMY_MIN_SCORE) return true;
+    return best >= OGMD_PROBE_MIN_SCORE;
 }
 
 // A genuine card is a dark panel spanning the card box.  Measured darkness
@@ -670,8 +699,23 @@ static void probe_clear_pass_state(OgmdTouchTarget *t) {
     t->map_best_radius = 0;
 }
 
-OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *t, int x, int y,
-                                                  bool expand_cursor) {
+typedef struct ProbeGoalCtx {
+    int gx, gy;
+    OgmdProbeCandidate best;
+    bool have;
+} ProbeGoalCtx;
+
+static void probe_visit_goal(void *ctx, const OgmdProbeCandidate *c) {
+    ProbeGoalCtx *g = (ProbeGoalCtx *)ctx;
+    if (iabs(c->x - g->gx) > OGMD_PROBE_GOAL_DX || iabs(c->y - g->gy) > OGMD_PROBE_GOAL_DY) return;
+    if (!g->have || c->score > g->best.score) {
+        g->best = *c;
+        g->have = true;
+    }
+}
+
+static OgmdMapProbeResult map_probe_impl(OgmdTouchTarget *t, int x, int y, bool expand_cursor,
+                                          bool recheck) {
     OgmdMapProbeResult out;
     memset(&out, 0, sizeof out);
     out.action = OGMD_HIT_PASS;
@@ -707,30 +751,59 @@ OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *t, int x, int
     out.color = best.color;
 
     bool start = false;
-    if (best.score < OGMD_PROBE_MIN_SCORE) {
+    OgmdProbeCandidate chosen = best;
+    bool accepted = ogmd_touch_target_probe_accept_score(best.color, best.score, second);
+    if (!accepted && best.score < OGMD_PROBE_MIN_SCORE) {
         // Own-unit start cursor: only an ally 3-corner shape scoring 12..15,
         // the unique best site with a clean margin, and a compact white
         // diamond directly above it.  Nothing else may pass this branch.
         start = best.color == 2 && best.kind == 1 && best.score >= OGMD_PROBE_START_SCORE &&
                 margin >= OGMD_PROBE_MIN_MARGIN && probe_diamond_above(t, best.x, best.y);
+        if (start) accepted = true;
     }
-    if (!start) {
-        if (best.score < OGMD_PROBE_MIN_SCORE || margin < OGMD_PROBE_MIN_MARGIN) {
-            // No confident cursor: keep the exact plain PASS state.  out still
-            // carries best/second/site so the overlay can log why it refused.
-            return out;
+    bool goal_match = false;
+    // W3169 confirm-recheck: after a queued MOVE the previous cursor centre is
+    // known (remember_cell()).  If the global gate refused, a 3-corner
+    // candidate sitting at the expected goal (same +/-8 x / +/-5 y box as the
+    // reached-cell near check) with a real shape score (>=13) may finish the
+    // confirm.  A candidate far from the goal (the r010 12..15-point friendly
+    // unit/terrain artefacts at 21..26 px distance) is never accepted.
+    if (!accepted && recheck && t->goal_x >= 0 && t->goal_x < W && t->goal_y >= 0 &&
+        t->goal_y < H) {
+        ProbeGoalCtx gc;
+        memset(&gc, 0, sizeof gc);
+        gc.gx = t->goal_x;
+        gc.gy = t->goal_y;
+        probe_scan(t, ally_card, enemy_card, probe_visit_goal, &gc);
+        if (gc.have) {
+            out.goal_best = gc.best.score;
+            if (gc.best.score >= OGMD_PROBE_GOAL_MIN_SCORE) {
+                accepted = true;
+                goal_match = true;
+                chosen = gc.best;
+                out.center_x = chosen.x;
+                out.center_y = chosen.y;
+                out.radius = chosen.r;
+                out.color = chosen.color;
+            }
         }
+    }
+    if (!accepted) {
+        // No confident cursor: keep the exact plain PASS state.  out still
+        // carries best/second/site so the overlay can log why it refused.
+        return out;
     }
 
     out.accepted = true;
     out.start_cursor = start;
+    out.goal_match = goal_match;
     t->menu = OGMD_MENU_MAP;
     t->on_map = true;
-    t->center_x = best.x;
-    t->center_y = best.y;
-    t->radius = best.r;
-    t->map_best = best.score;
-    t->map_best_radius = best.r;
+    t->center_x = chosen.x;
+    t->center_y = chosen.y;
+    t->radius = chosen.r;
+    t->map_best = chosen.score;
+    t->map_best_radius = chosen.r;
     int action = project(t, x, y, expand_cursor);
     // Only genuine cards (dark panel + rails) may block a map tap behind them.
     if ((ally_card || enemy_card) && inside_card(x, y) && action != OGMD_HIT_CONFIRM) {
@@ -739,6 +812,16 @@ OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *t, int x, int
     }
     out.action = action;
     return out;
+}
+
+OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *t, int x, int y,
+                                                  bool expand_cursor) {
+    return map_probe_impl(t, x, y, expand_cursor, false);
+}
+
+OgmdMapProbeResult ogmd_touch_target_map_probe_recheck(OgmdTouchTarget *t, int x, int y,
+                                                       bool expand_cursor) {
+    return map_probe_impl(t, x, y, expand_cursor, true);
 }
 
 int ogmd_touch_target_map_probe(OgmdTouchTarget *t, int x, int y, bool expand_cursor,

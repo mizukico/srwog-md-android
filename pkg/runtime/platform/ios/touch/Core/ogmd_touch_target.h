@@ -81,7 +81,7 @@ void ogmd_touch_target_set_rgba(OgmdTouchTarget *target, const uint8_t *rgba);
 // initial touch; a re-check of a queued map move must pass false.
 int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cursor);
 
-// W3153/W3164: radar-less map probe for the attack-target overlay screen.  The
+// W3153/W3164/W3169: radar-less map probe for the attack-target overlay screen.  The
 // caller invokes it only when the ordinary tap() returned PASS while the draw
 // classifier reports scene 1 (>= OGMD_SCENE_MAP).  W3164 keeps the normal
 // map_tap() thresholds untouched and uses a separate probe detector:
@@ -89,8 +89,11 @@ int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cur
 //  - bright saturated red enemy brackets only (r>180, g<95, b<100, r-g>100),
 //    never the salmon danger ground;
 //  - candidate centres at y>=56 (the top HUD legend/bar is not a map cursor);
-//  - candidates must beat every candidate at another site (>6 px in x or y) by
-//    at least OGMD_PROBE_MIN_MARGIN (5 score points), otherwise PASS;
+//  - candidates must beat every qualifying (>=16) candidate at another site
+//    (>6 px in x or y) by at least OGMD_PROBE_MIN_MARGIN (5 score points); a
+//    weak site (<16) is not a runner-up.  Bright-red enemy brackets have a
+//    14-point floor (dim pulse frames on r010 measured 14..17 with a 13-point
+//    friendly-unit artefact as runner-up);
 //  - genuine cards need the existing two-row rail test AND a dark panel in
 //    x[38..136],y[114..189] (red ground alone no longer clears marks or BLOCKs);
 //  - if no normal candidate reaches 16, an ally 3-corner base (score 12..15)
@@ -105,11 +108,26 @@ int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cur
 int ogmd_touch_target_map_probe(OgmdTouchTarget *target, int x, int y, bool expand_cursor,
                                 int *probe_best);
 
-// W3164: the radar-less probe is opt-in.  Only the exact value "1" enables it;
-// absent, "0" and every other value leave the default-off safe PASS path.
+// W3169: the radar-less probe is ON by default.  Only the exact value "0"
+// disables it ("1" enables it; absent/other values use the default ON).
 bool ogmd_touch_target_no_radar_probe_enabled(const char *env_value);
 
-// W3164: one probe attempt's diagnostic result.
+// W3169: pure probe acceptance rule for an ordinary candidate (no start/goal):
+// bright-red enemy brackets may enter at 14 points; every colour needs 16.
+// The runner-up only vetoes when it itself reaches 16 (then margin >= 5).
+bool ogmd_touch_target_probe_accept_score(int color, int best, int second);
+
+// W3169: radar-ring footgun guard for the NORMAL map path.  The radar's bright
+// rim/ticks plus the map behind it can form white/ally corner candidates just
+// below the ring (r010 log: centres (317,72,12),(328,73,13),(332,79,14),
+// (334,62,13),(335,62,13)).  A candidate is rejected when its top-arrow anchor
+// (x, center_y - 2*round(.55r)) lies in the radar footprint x[302..362],
+// y[8..72].  Real cursors left/below stay accepted.
+bool ogmd_touch_target_radar_shadow(int x, int center_y, int r);
+
+// W3164/W3169: one probe attempt's diagnostic result.  goal_match is set on a
+// confirm-recheck when candidate centre is inside the expected goal box
+// (|dx|<=8, |dy|<=5, score >= 13) even though the global gate refused it.
 typedef struct OgmdMapProbeResult {
     int action;        // OGMD_HIT_* returned to the caller
     int best;          // best in-play candidate score (0 if none / invalid tap)
@@ -120,12 +138,19 @@ typedef struct OgmdMapProbeResult {
     int color;         // 0 none, 1 white, 2 ally, 3 enemy
     bool accepted;     // true iff the probe accepted a cursor/start candidate
     bool start_cursor; // accepted through the diamond + ally base start rule
+    bool goal_match;   // accepted through the recheck near-goal rule
+    int goal_best;     // best score inside the goal box (0 if none)
     bool ally_card;    // genuine-card flags used by the probe pass
     bool enemy_card;
 } OgmdMapProbeResult;
 
 OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *target, int x, int y,
                                                   bool expand_cursor);
+// W3169: confirm-recheck variant.  In addition to the normal gate it accepts a
+// candidate within +/-8 px (x) and +/-5 px (y) of the goal stored by
+// ogmd_touch_target_remember_cell when its score is >= 13.
+OgmdMapProbeResult ogmd_touch_target_map_probe_recheck(OgmdTouchTarget *target, int x, int y,
+                                                       bool expand_cursor);
 
 // W3102: single-tap outcome policy for the overlay's sample callback, pure so
 // the host tests pin it without UIKit.  After a classifier sample a BLOCK is

@@ -405,6 +405,11 @@ the W3149 read-only report):
 > only** (`PS4_GNM_TOUCH_NO_RADAR_MAP=1`) and replaces the probe detector as
 > described in the W3164 section.  The W3153 PASS-sample capture, recheck
 > wiring and diagnostic fields remain.
+>
+> **W3169 update**: after the r010 real tap samples, the corrected probe is
+> safe to be **default ON** again (only the exact `PS4_GNM_TOUCH_NO_RADAR_MAP=0`
+> disables it); W3164's default-OFF stop applied only to that intermediate
+> commit.  See the W3169 section for the new acceptance rules and tests.
 
 - **Why**: in the attack/target-selection screen the top-right radar can be
   hidden or tinted, so `radar()` (the four cyan patches at 324/13, 307/32,
@@ -535,6 +540,11 @@ centre changes):
   with **no warnings** (2/2 OK).  Not verified on a device in this task.
 
 W3164 (2026-12-27; corrected attack-target probe; opt-in, default OFF):
+> **Superseded by W3169 below**: the detector rules gained a weak-runner-up
+> margin rule, a 14-point bright-red bracket floor, a near-goal confirm-recheck
+> rule and the normal-map radar-shadow guard; the switch is default ON again.
+> This W3164 section is kept as the historical W3162/W3164 evidence and base
+> detector description.
 
 - **Evidence**: the read-only replay report
   `_i1_selftest\触屏-攻击态真实抓帧回放-20261227.md` (workspace, W3162)
@@ -676,3 +686,119 @@ W3164 (2026-12-27; corrected attack-target probe; opt-in, default OFF):
     the phantom red-ground card; normal-map card semantics are unchanged.
   - The probe remains opt-in (default OFF) pending those real tap samples
     and the main Bot's decision on enabling it by default.
+
+W3169 (2026-12-27; r010 real tap samples: normal-map radar false cursor, near
+one-tile attack taps; probe default ON again):
+
+- **r010 evidence**: `_user-report-20261227-1430\PS4Recomp` (zip 4,043,490 B,
+  sha256 `3D1FBDAF…AA10`, build r010/2100000010, all three diag.env lines
+  enabled) has 16 click-instant 384×216 `tap_*.png` samples and a 2,082,851 B
+  runtime log.  Every sample was replayed with the same content-only sampler
+  harness; the log fields and the PNG-derived replay agreed on all 16.
+  - **Normal-map false radar candidates (radar=1)** from the log:
+    line 3381 tap (165,171) `MOVE dx=-1 dy=10 best=24 cand=(332,79,14)` with a
+    true cursor later at (150,156) best 28; line 3701 tap (165,136)
+    `best=21 cand=(334,62,13)` vs true (121,138) best 28; line 6111 tap
+    (124,112) `best=21 cand=(335,62,13)`; line 8295 tap (162,148)
+    `best=25 cand=(328,73,13)`; line 12207 tap (156,153)
+    `MOVE dx=-1 dy=9 best=25 cand=(317,72,12)` with rechecks stuck at
+    `reached=0` while the true cursor sat at (137,148) best 28.  All five
+    false candidates are just below the radar ring (ring footprint seen at
+    x309..353,y16..59); the old exclusion `x>=300 && y<68` used the bottom
+    arrow row and missed them (their candidate centres are y 62..79).
+  - **Near one-tile attack taps**: 16 samples capture 5/16 accepted before the
+    fixes (centres (225,115,11), (241,106,16), (243,127,15), (206,107,14) and
+    one white/ally (225,115,11) again).  The rejected frames are genuine
+    cursors whose runner-up was a weak white friendly-unit artefact at 13..15
+    points: e.g. red `(206,108) r13` best 17 / second 13 / margin 4, red
+    `(205,106) r14` best 14..15 / second 13, red `(242,127) r15` best
+    14..15 / second 14.  Log rechecks failed on the same weak margin:
+    `probe=0 pBest=16..17 second=13..15 margin=1..4`, candidate (242,127)
+    within 1.0–2.2 px of the computed goal (243,125)/(242,126); another
+    failed recheck had (155,114) 2.2 px from goal (157,115) at pBest 14.
+    Wrong candidates were 21–26 px away (e.g. (236,114) vs goal (222,98),
+    (233,115) vs goal (208,108)).
+- **Normal `map_tap()` radar-shadow guard** (fixes normal-map false radar
+  cursor without touching probe): `ogmd_touch_target_radar_shadow(x, center_y,
+  r)` rejects a candidate when its top-arrow anchor
+  `(x, center_y - 2*round(.55r))` lies in the radar footprint x[302..362],
+  y[8..72].  All five r010 false (centre,radius) pairs return true; real
+  candidates (282,125,15), (280,125,15), (287,119,16), (310,95,19),
+  (300,80,19), (192,108,21) and all 16 old normal samples return false.  The
+  old `x>=300 && y<68` check is kept.  Integration host test: a radar-zone
+  white rhombus at (332,79) and a real white rhombus at (150,156) produce the
+  same shape; the normal path now picks the real cursor (150,156) rather
+  than the radar-zone one, and a real cursor at (310,95) below the radar is
+  still accepted.
+- **Probe acceptance (r010 false-negative fix, no HUD/ground regression)**:
+  - Margin is checked only against a runner-up that itself reaches the normal
+    16-point bar: `second < 16 || best - second >= 5`.  A weak 13..15 point
+    white artefact no longer vetoes a real 16..17 point cursor.
+  - Bright-red enemy brackets (color 3) have a 14-point floor
+    (`best >= 14` and the same runner-up rule).  A non-red cursor still needs
+    16.  Pure helper `ogmd_touch_target_probe_accept_score(color, best,
+    second)` pins the rule (r010 red 17/13 and 14/13 accept; white 15/13
+    rejects; 17/17 and 3/20/16 reject; W3162 54262 21/16 accepts).
+  - On the 16 real r010 samples: **5/16 accepted before → 16/16 accepted**;
+    replayed centres match the visible cursors: (225,115,11) ×2,
+    (241,106,16), (242,127,15) red, (243,127,15) red, (206,108,13) red ×8,
+    (205,106,14) red ×2, (206,107,14) red; accepted scores 14..24.
+  - Log counterfactual across 56 probe-attempted initial taps: margin rule
+    adds 12 accepts (all burst-target frames), red 14-floor covers 5 dim
+    frames (3 in the PNG set, 2 log-only), so at most 33/56 accepted; the
+    later 23 non-target/high-margin false frames (best>=16, second>=16,
+    margin 0..3, e.g. 22/19, 25/24, 24/23) remain rejected.
+- **Confirm-recheck near-goal rule**: `ogmd_touch_target_map_probe_recheck()`
+  is a new entry used only by the overlay `confirm-recheck` branch.  If the
+  normal gate refuses, it accepts the best candidate inside the remembered
+  goal box (`|dx|<=8`, `|dy|<=5` — the same tolerance as
+  `ogmd_touch_target_reached_cell`'s shortcut) when its score is >= 13.
+  Result fields `goal_match` and `goal_best` report it; the target centre /
+  radius are set to that candidate so the existing `reached` check confirms.
+  The normal initial-tap probe never uses the goal box.  In the r010 log, of
+  23 `probe=0` rechecks, 10 newly accepted by the margin rule all had
+  candidates within 1.0–4.0 px of the goal; 7 of 9 red 14–15 rows were
+  within 1.0–3.6 px while two wrong candidates at 21.3 px stay non-reached;
+  the goal box also covers a correct 14-point candidate at 2.2 px.  Host
+  test `probe-recheck-goal`: a 13-point 3-corner shape at (212,144) is PASS
+  through the initial probe and through recheck when the goal is far
+  (100,100), but accepted (`goal_match=1`) and `reached_cell=1` when the goal
+  is (212,144); (220,148) inside the box accepts, (221,144) dx=9 rejects.
+- **Default switch changed to ON again**: `ogmd_touch_target_no_radar_probe_enabled`
+  now returns false only for exact `"0"`; `"1"`, unset, `""` and other values
+  enable the probe.  Overlay reads the same helper and the W3164 default-OFF
+  stop is removed.  `PS4_GNM_TOUCH_NO_RADAR_MAP=0` in diag.env remains the
+  exact A/B off switch; `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1` unchanged.
+  Diagnostics keep `probe= probeBest= probeSecond= probeMargin= probeStart=`
+  and add `probeGoal=<0|1> probeGoalBest=<score>` on initial and recheck
+  lines; `probe=1` means accepted (normal, start or goal match).
+- **Tests**: host C **1307 checks, 0 failures** (W3164 1253 + 54 W3169).
+  New/updated sections: `no-radar-probe-default-on` (default ON, only "0"
+  off), `probe-accept-score-rules` (14-point red floor, weak runner-up,
+  >=16 runner-up margin, W3162 54262 21/16), `radar-shadow-rule` (five exact
+  r010 false centres + real examples + decoy-vs-real integration),
+  `probe-recheck-goal` (weak 13-point candidate initial PASS, far-goal
+  recheck PASS, near-goal recheck accepts/goal_match/reached, box boundary).
+  Existing W3102/W3108/W3153/W3164 tests and the old-16-sample regression
+  remain: **16 samples × 6 tap points = 96 checks, 0 differences** against
+  the HEAD-baseline normal `tap()` (`run_replay.ps1`); W3162 three attack
+  frames still give 52972 start `(212,141,14)` best14, 53778 `(222,136,15)`
+  best28 / second12, 54262 `(239,125,16)` best21 / second16.
+- **Build**: real iPhoneOS 27.1 SDK / clang 23.1.4, `-target
+  arm64-apple-ios27.0 -c -O2`: `ogmd_touch_target.c.o` OK **84,760 B**
+  (sha256 `B54B4A285DD81569A7B5589E0B444ADAAEB8A0AA6A6BE2089EC7D3F6FB7A6621`),
+  `OGMDTouchOverlayView.m.o` OK **266,808 B** (sha256
+  `8F91AE105C79365E388C3CA4F26E027467571CF8B218B50C1E2E13017F8FE74D`);
+  2/2 OK, 0 warnings.
+- **Not verified on device / residual risk**: no r011 device run yet; the
+  normal-map radar false frames have no PNG (only log coords/rechecks), so
+  the shadow guard is proven by coordinate tests + synthetic shape fixture,
+  not a pixel-exact r010 normal frame.  The shadow guard deliberately ignores
+  a real cursor whose top-arrow anchor is inside the radar footprint x302..362
+  y8..72 (the old code already tried to ignore that area); a real cursor
+  below it (310,95) or to its left/below (282,125 etc.) remains accepted.
+  Red 14-floor and goal-match are conservative for observed r010 samples but
+  could miss an unseen wrong red-14 shape or near-goal terrain candidate; the
+  exact `=0` switch remains for A/B and rollback.  Dump/PNG evidence is from
+  r010; a fresh r011 sample set after this commit is still needed for final
+  device confirmation.

@@ -1952,12 +1952,12 @@ static int OGMDTapSampleCaptureOn(void) {
     return v != NULL && strcmp(v, "1") == 0;
 }
 
-// W3153/W3164: attack-target screens can hide/occlude the top-right radar, so
+// W3153/W3164/W3169: attack-target screens can hide the top-right radar, so
 // the ordinary radar() gate says PASS while the map cursor is still drawn.
-// W3164 makes the radar-less probe OPT-IN: only the exact value "1" in
-// diag.env (PS4_GNM_TOUCH_NO_RADAR_MAP=1) enables it.  Absent, "0" or any
-// other value keeps the old PASS/direct path: W3153's default-on probe
-// accepted white HUD-legend and red-ground false candidates on real frames.
+// W3164 briefly made the probe opt-in after the W3153 false accepts; W3169
+// makes it ON by default again with the corrected detector: only the exact
+// value "0" in diag.env (PS4_GNM_TOUCH_NO_RADAR_MAP=0) disables it, "1" and
+// unset both enable it.
 static int OGMDNoRadarMapFallbackOn(void) {
     return ogmd_touch_target_no_radar_probe_enabled(getenv("PS4_GNM_TOUCH_NO_RADAR_MAP")) ? 1 : 0;
 }
@@ -2089,7 +2089,7 @@ static int OGMDNoRadarMapFallbackOn(void) {
         probe.best = -1;
         if (tileAction == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP &&
             OGMDNoRadarMapFallbackOn()) {
-            probe = ogmd_touch_target_map_probe_ex(_target, _tileX, _tileY, false);
+            probe = ogmd_touch_target_map_probe_recheck(_target, _tileX, _tileY, false);
             tileAction = probe.action;
             probeBest = probe.best;
         }
@@ -2102,7 +2102,8 @@ static int OGMDNoRadarMapFallbackOn(void) {
         fprintf(stderr,
                 "[ios-touch] tap confirm-recheck tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
                 "scene=%ld attempts=%d best=%d cand=(%d,%d,%d) radar=%d probe=%d probeBest=%d "
-                "probeSecond=%d probeMargin=%d probeStart=%d probeCard=%d allyCard=%d enemyCard=%d "
+                "probeSecond=%d probeMargin=%d probeStart=%d probeGoal=%d probeGoalBest=%d "
+                "probeCard=%d allyCard=%d enemyCard=%d "
                 "probeCand=(%d,%d,%d) radarCounts=(%d,%d,%d,%d)\n",
                 _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
                 OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts,
@@ -2110,7 +2111,8 @@ static int OGMDNoRadarMapFallbackOn(void) {
                 _target->on_map ? _target->center_y : -1,
                 _target->on_map ? _target->map_best_radius : 0,
                 ogmd_touch_target_radar(_target) ? 1 : 0, probe.accepted ? 1 : 0, probeBest,
-                probe.second, probeMargin, probe.start_cursor ? 1 : 0, probeCard,
+                probe.second, probeMargin, probe.start_cursor ? 1 : 0, probe.goal_match ? 1 : 0,
+                probe.goal_best, probeCard,
                 probe.ally_card ? 1 : 0, probe.enemy_card ? 1 : 0, probe.center_x, probe.center_y,
                 probe.radius,
                 radarCounts[0], radarCounts[1], radarCounts[2], radarCounts[3]);
@@ -2150,9 +2152,10 @@ static int OGMDNoRadarMapFallbackOn(void) {
     OgmdMapProbeResult probe;
     memset(&probe, 0, sizeof probe);
     probe.best = -1;
-    // W3153/W3164: attack-target screens can hide the radar (radar()==false,
+    // W3153/W3164/W3169: attack-target screens can hide the radar (radar()==false,
     // PASS).  Only in the gameplay-map scene, only after the ordinary tap()
-    // already returned PASS, and only when the opt-in probe switch is on.
+    // already returned PASS, and only while the probe switch is on (default
+    // ON; only an exact "0" in diag.env disables it).
     if (action == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP && OGMDNoRadarMapFallbackOn()) {
         probe = ogmd_touch_target_map_probe_ex(_target, _tileX, _tileY, true);
         action = probe.action;
@@ -2175,7 +2178,8 @@ static int OGMDNoRadarMapFallbackOn(void) {
     fprintf(stderr,
             "[ios-touch] tap tile=(%d,%d) menu=%s on_map=%d action=%s scene=%ld dx=%d dy=%d radar=%d "
             "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d) cand=(%d,%d,%d) "
-            "probe=%d probeBest=%d probeSecond=%d probeMargin=%d probeStart=%d probeCard=%d "
+            "probe=%d probeBest=%d probeSecond=%d probeMargin=%d probeStart=%d probeGoal=%d "
+            "probeGoalBest=%d probeCard=%d "
             "allyCard=%d enemyCard=%d probeCand=(%d,%d,%d) radarCounts=(%d,%d,%d,%d)\n",
             _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
             OGMDActionName(action), (long)_sceneState, _target->dx, _target->dy,
@@ -2184,7 +2188,8 @@ static int OGMDNoRadarMapFallbackOn(void) {
             viewport.top, viewport.right, viewport.bottom, viewport.width, viewport.height,
             _target->on_map ? _target->center_x : -1, _target->on_map ? _target->center_y : -1,
             _target->on_map ? _target->map_best_radius : 0, probe.accepted ? 1 : 0, probeBest,
-            probe.second, probeMargin, probe.start_cursor ? 1 : 0, probeCard,
+            probe.second, probeMargin, probe.start_cursor ? 1 : 0, probe.goal_match ? 1 : 0,
+            probe.goal_best, probeCard,
             probe.ally_card ? 1 : 0, probe.enemy_card ? 1 : 0, probe.center_x, probe.center_y,
             probe.radius,
             radarCounts[0], radarCounts[1], radarCounts[2], radarCounts[3]);
