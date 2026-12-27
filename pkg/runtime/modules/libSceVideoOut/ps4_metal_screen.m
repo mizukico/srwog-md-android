@@ -738,8 +738,10 @@ static void pstats_presented(id<MTLDrawable> d) {
     }
 #endif
     char line[768];
-    if (ps4_present_stats_report(s, line, sizeof(line))) fprintf(stderr, "[metal-screen] present: %s\n", line);
-    present_limit_report_window();
+    if (ps4_present_stats_report(s, line, sizeof(line))) {
+        fprintf(stderr, "[metal-screen] present: %s\n", line);
+        present_limit_report_window();
+    }
 }
 
 #if !TARGET_OS_OSX
@@ -2579,7 +2581,6 @@ static int held_take(void) {
 static void drop_slot_limit(int s) {
     PresentSlot *ps = &g_pr.slot[s];
     const uint64_t ready = ps->ready;
-    const long shot = ps->shot_idx;
     [g_pr.ready notifyListener:g_held.listener
                       atValue:ready
                         block:^(id<MTLSharedEvent> ev, uint64_t value) {
@@ -2587,7 +2588,6 @@ static void drop_slot_limit(int s) {
                             (void)value;
                             ps4_pq_release(&g_pr.q, s);
                         }];
-    if (shot >= 0) screenshot_skip();
 }
 
 // Presentation-only cap: consume a held frame. Its renderer callback completes the flip with
@@ -2595,14 +2595,11 @@ static void drop_slot_limit(int s) {
 // held-timeout/backpressure drops (present_limit_dropped already counted this frame).
 static void drop_held_limit(int i) {
     HeldFrame *h = &g_held.f[i];
-    long shot;
     HeldDrop d;
     pthread_mutex_lock(&g_held.mu);
-    shot = h->shot_idx;
     h->state = HELD_DROPPING;
     d = (HeldDrop){i, h->order, h->ready, false};
     pthread_mutex_unlock(&g_held.mu);
-    if (shot >= 0) screenshot_skip();
     held_finish_drop(d);
 }
 
