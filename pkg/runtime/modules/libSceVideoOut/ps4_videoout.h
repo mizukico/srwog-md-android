@@ -108,6 +108,9 @@ int32_t sceVideoOutSubmitFlip(GuestContext *ctx, int32_t handle, int32_t bufferI
 // reaches the flip.
 int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t bufferIndex, uint32_t flipMode,
                                  int64_t flipArg, int gpu_flip);
+// W3172 POC: complete a GPU flip whose graphic draws were skipped; no present/drawable is used.
+int32_t ps4_videoout_submit_flip_skipped(GuestContext *ctx, int32_t handle, int32_t bufferIndex,
+                                         uint32_t flipMode, int64_t flipArg);
 // The guest address of the handle's flip labels (one uint64_t per buffer index; 1 while the
 // buffer has been flipped by the GPU, 0 once the flip after it has completed), as
 // polled by sceGnmInsertWaitFlipDone. Returns the number of labels (16) or an error code.

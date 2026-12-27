@@ -1231,6 +1231,121 @@ static bool ProcessGfxPackets(GuestContext *ctx, GfxStream &st) {
     return true;
 }
 
+// W3172 POC preflight: scan a DCB (and nested IBs) without executing anything. This is
+// deliberately conservative: unknown/unreadable indirect buffers are treated as compute so the
+// frame is fully rendered rather than skipped. Only graphic draw opcodes set has_draw.
+static void ScanDcbWords(GuestContext *ctx, const uint32_t *words, uint32_t dw,
+                         ps4_gnm_submission_profile *out) {
+    if (!ctx || !words || !dw || !out) {
+        if (out) out->has_compute = true;
+        return;
+    }
+    std::vector<ps4gnm_ib::Frame> frames{{words, dw, 0}};
+    ps4gnm_ib::Walk(
+        frames, false,
+        [&](const ps4gnm_ib::Frame &f, int depth, ps4gnm_ib::Packet &pk) {
+            (void)depth;
+            const uint32_t *w = f.words;
+            const uint32_t pc = f.pc;
+            const uint32_t header = w[pc];
+            if (header >= 0xabcdef10u && header <= 0xabcdef13u) {
+                const bool is_eop = (header == 0xabcdef12u || header == 0xabcdef13u);
+                const uint32_t step = is_eop ? 0x14u : 0x0fu;
+                pk.step = (pc + step <= f.dw) ? step : (f.dw - pc);
+                return;
+            }
+            if (IsNopPad(header)) {
+                pk.step = 1;
+                return;
+            }
+            const uint32_t type = (header >> 30) & 0x3;
+            if (type == 3) {
+                const uint32_t opcode = (header >> 8) & 0xFF;
+                const uint32_t payload_dw = ((header >> 16) & 0x3FFFu) + 1;
+                if (pc + 1 + payload_dw > f.dw) {
+                    pk.step = 0;
+                    return;
+                }
+                pk.step = 1 + payload_dw;
+                const uint32_t *payload = &w[pc + 1];
+                switch (opcode) {
+                case PM4_OP_DRAW_INDEX_2:
+                case PM4_OP_DRAW_INDEX_OFFSET_2:
+                case PM4_OP_DRAW_INDEX_AUTO:
+                case PM4_OP_DRAW_INDIRECT:
+                case PM4_OP_DRAW_INDEX_INDIRECT:
+                case PM4_OP_DRAW_INDIRECT_MULTI:
+                case PM4_OP_DRAW_INDEX_INDIRECT_MULTI:
+                    out->has_draw = true;
+                    break;
+                case PM4_OP_DISPATCH_DIRECT:
+                case PM4_OP_DISPATCH_INDIRECT:
+                    out->has_compute = true;
+                    break;
+                case PM4_OP_DMA_DATA:
+                    out->has_dma = true;
+                    break;
+                case PM4_OP_INDIRECT_BUFFER: {
+                    const uint32_t *ib = nullptr;
+                    uint32_t ib_dw = 0;
+                    if (DecodeIndirectBuffer(ctx, payload, payload_dw, &ib, &ib_dw)) {
+                        pk.ib = ib;
+                        pk.ib_dw = ib_dw;
+                        pk.chain = ps4gnm_ib::IsChained(payload, payload_dw);
+                    } else {
+                        // Unknown side effects: force a full render rather than guessing.
+                        out->has_compute = true;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+                return;
+            }
+            if (type == 0) {
+                if (header == 0) {
+                    pk.step = 1;
+                } else {
+                    const uint32_t count_dw = (header >> 16) & 0x3FFFu;
+                    pk.step = count_dw + 2;
+                }
+            } else {
+                pk.step = 1;
+            }
+        },
+        [](uint32_t) {});
+}
+
+ps4_gnm_submission_profile ps4_gnm_metal_scan_submission(GuestContext *ctx, uint32_t count,
+                                                         const uint64_t *dcb_gpu_addrs,
+                                                         const uint32_t *dcb_sizes_in_bytes) {
+    ps4_gnm_submission_profile out{};
+    if (!ctx || !dcb_gpu_addrs || !dcb_sizes_in_bytes) return out;
+    for (uint32_t b = 0; b < count; b++) {
+        if (!dcb_gpu_addrs[b] || !dcb_sizes_in_bytes[b]) continue;
+        const uint32_t *words = (const uint32_t *)GuestMemPtr(ctx, dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]);
+        if (!words) {
+            out.has_compute = true; // unknown: let the normal renderer fail/handle this frame
+            continue;
+        }
+        ScanDcbWords(ctx, words, dcb_sizes_in_bytes[b] / 4, &out);
+    }
+    return out;
+}
+
+bool ps4_gnm_metal_render_skip_diagnostics_active(void) {
+    return ps4draw::RenderSkipDiagnosticsActive();
+}
+
+void ps4_gnm_metal_set_render_skip_draws(bool skip) {
+    ps4draw::SetRenderSkipDraws(skip);
+}
+
+uint64_t ps4_gnm_metal_render_skip_skipped_draws(void) {
+    return ps4draw::RenderSkipSkippedDrawCount();
+}
+
 static void ComputeDispatch(GuestContext *ctx, uint32_t slot, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,
                             const char *name) {
     if (!ps4draw::Enabled() && !ps4draw::Init(ctx)) return;

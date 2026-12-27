@@ -521,8 +521,8 @@ int32_t sceVideoOutSubmitFlip(GuestContext *ctx, int32_t handle, int32_t bufferI
     return ps4_videoout_submit_flip(ctx, handle, bufferIndex, flipMode, flipArg, 0);
 }
 
-int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t bufferIndex, uint32_t flipMode,
-                                 int64_t flipArg, int gpu_flip) {
+static int32_t submit_flip_impl(GuestContext *ctx, int32_t handle, int32_t bufferIndex, uint32_t flipMode,
+                                int64_t flipArg, int gpu_flip, bool present) {
     static uint32_t s_last_mode = ~0u;
     static uint32_t s_rejected_handle, s_rejected_index;
     if (__atomic_exchange_n(&s_last_mode, flipMode, __ATOMIC_RELAXED) != flipMode)
@@ -569,7 +569,7 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
     // No VideoOut lock is held while presenting: the completion may run on the GPU completion
     // thread at any time and takes the locks itself.
     int queued = 0;
-    if (ctx && guest_buf_vaddr != 0) {
+    if (present && ctx && guest_buf_vaddr != 0) {
         int width = attr.width > 0 ? (int)attr.width : 1920;
         int height = attr.height > 0 ? (int)attr.height : 1080;
         uint32_t pitch_px = attr.pixelPitch > 0 ? attr.pixelPitch : (uint32_t)width;
@@ -608,6 +608,19 @@ int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t buff
         free(pf);
     }
     return 0;
+}
+
+int32_t ps4_videoout_submit_flip(GuestContext *ctx, int32_t handle, int32_t bufferIndex, uint32_t flipMode,
+                                 int64_t flipArg, int gpu_flip) {
+    return submit_flip_impl(ctx, handle, bufferIndex, flipMode, flipArg, gpu_flip, true);
+}
+
+// W3172 POC: a GPU frame whose graphic draws were skipped. Complete the flip/labels/events as
+// usual but do not call ps4_gnm_metal_present: the last presented drawable stays on screen and
+// the guest's 60 Hz logic continues. All non-draw GPU work was already submitted by the GNM CP.
+int32_t ps4_videoout_submit_flip_skipped(GuestContext *ctx, int32_t handle, int32_t bufferIndex,
+                                         uint32_t flipMode, int64_t flipArg) {
+    return submit_flip_impl(ctx, handle, bufferIndex, flipMode, flipArg, 1, false);
 }
 
 int32_t sceVideoOutGetFlipStatus(int32_t handle, OrbisVideoOutFlipStatus *status) {

@@ -60,6 +60,13 @@ void SetRegDefaults(uint32_t* regs);
 // Returns false only for an indirect draw that cannot take its arguments from GPU memory
 // (nothing was encoded; the caller reads the arguments on the CPU and draws directly).
 bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args);
+// W3172 POC: called by the GNM CP around one submitted frame. While set, Draw() drops only
+// graphic draw encoding (returns success without decoding the draw); compute dispatches,
+// CP DMA/writes, labels/fences and copies are not affected. Diagnostics force normal rendering.
+void SetRenderSkipDraws(bool skip);
+bool RenderSkipDrawsActive();
+uint64_t RenderSkipSkippedDrawCount();
+bool RenderSkipDiagnosticsActive();
 // The queues whose synchronization points order the CP's reads (ComputeBarrier, Dispatch): the
 // graphics ring and the compute (asc) rings.
 enum { kQueueGfx = 0, kQueueCompute = 1 };

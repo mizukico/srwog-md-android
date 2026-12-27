@@ -25,6 +25,20 @@ int ps4_gnm_metal_init(GuestContext *ctx);
 int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
                                              const uint64_t *dcb_gpu_addrs, const uint32_t *dcb_sizes_in_bytes,
                                              const uint64_t *ccb_gpu_addrs, const uint32_t *ccb_sizes_in_bytes);
+// W3172 POC: conservative scan of the submitted DCBs (including indirect buffers) for graphic
+// draws, compute dispatches and CP DMA. It performs no rendering or state mutation. Used before
+// deciding whether a frame can drop its draw encoding.
+typedef struct ps4_gnm_submission_profile {
+    bool has_draw;
+    bool has_compute;
+    bool has_dma;
+} ps4_gnm_submission_profile;
+ps4_gnm_submission_profile ps4_gnm_metal_scan_submission(GuestContext *ctx, uint32_t count,
+                                                         const uint64_t *dcb_gpu_addrs,
+                                                         const uint32_t *dcb_sizes_in_bytes);
+bool ps4_gnm_metal_render_skip_diagnostics_active(void);
+void ps4_gnm_metal_set_render_skip_draws(bool skip);
+uint64_t ps4_gnm_metal_render_skip_skipped_draws(void);
 
 // Walk a span of compute (MEC/ASC) ring packets: RELEASE_MEM / EVENT_WRITE_EOS / WRITE_DATA /
 // INDIRECT_BUFFER are honored (labels + compute interrupts with irq id == pipe_id); other

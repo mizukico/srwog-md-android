@@ -10287,6 +10287,35 @@ bool ShouldTrace() {
 
 } // namespace
 
+namespace {
+thread_local bool t_render_skip_draws = false;
+std::atomic<uint64_t> g_render_skip_skipped_draws{0};
+bool RenderSkipDiagEnvActive() {
+    static const bool active = [] {
+        static const char* const names[] = {
+            "PS4_GNM_TRACE", "PS4_GNM_TRACE_BUFS", "PS4_GNM_CAPTURE_FRAME",
+            "PS4_GNM_CAPTURE_REPLAY", "PS4_GNM_CAPTURE_REPLAY_SHADER",
+            "PS4_SCREENSHOT_DIR", "MTL_CAPTURE_ENABLED"};
+        for (const char* name : names) {
+            const char* v = getenv(name);
+            if (!v || !*v) continue;
+            if (!(v[0] == '0' && v[1] == '\0')) return true;
+        }
+        return false;
+    }();
+    return active;
+}
+} // namespace
+
+void SetRenderSkipDraws(bool skip) { t_render_skip_draws = skip; }
+bool RenderSkipDrawsActive() { return t_render_skip_draws; }
+uint64_t RenderSkipSkippedDrawCount() {
+    return g_render_skip_skipped_draws.load(std::memory_order_relaxed);
+}
+bool RenderSkipDiagnosticsActive() {
+    return g_ps4_gnm_dump_request != 0 || ShouldTrace() || RenderSkipDiagEnvActive();
+}
+
 // =====================================================================================
 // Public API
 // =====================================================================================
@@ -11885,6 +11914,13 @@ bool PrepareGsDraw(const uint32_t* regs, const DrawArgs& args,
 bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
     if (!Init(ctx) || S.hung) return true;
     GmCpQueue(kQueueGfx);
+    if (RenderSkipDrawsActive() && !RenderSkipDiagnosticsActive()) {
+        // W3172 POC: drop only graphic draws of this frame. The CP has already processed, and
+        // continues to process, compute/copies/writes/fences/flip labels. Diagnostics always
+        // keep the full render. This is deliberately outside the normal NoteSkip stats.
+        g_render_skip_skipped_draws.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     // a draw reads guest memory on the CPU (resource tables, vertex fetch sharps, index buffers,
     // indirect arguments, sampled textures): after the tickets its queue synchronized with
     GmCpOrder();

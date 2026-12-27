@@ -8,11 +8,13 @@
 #include "ps4_gnmdriver.h"
 #include "ps4_videoout.h"
 #include "ps4_gnm_metal.h"
+#include "ps4_gnm_render_skip.h"
 #include "ps4_equeue.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
@@ -44,6 +46,97 @@ static uint64_t g_tessellation_ring_addr = 0;
 static GnmOwner g_owners[MAX_GNM_OWNERS];
 static GnmResource g_resources[MAX_GNM_RESOURCES];
 static bool g_gnm_initialized = false;
+
+// W3172 POC: controlled alternate-frame draw skip. Everything stays off unless
+// PS4_GNM_RENDER_SKIP is set at startup (Documents/PS4Recomp/diag.env or env). The existing
+// presentation-only PS4_PRESENT_LIMIT / moon_present_limit_fps path is untouched.
+static ps4_gnm_render_skip_poc g_render_skip;
+static bool g_render_skip_inited = false;
+static struct {
+    uint64_t attempts, rendered, skipped;
+    uint64_t forced_diag, forced_compute, forced_dma, forced_no_draw, forced_no_prev, forced_parity;
+    uint64_t skipped_draws_snapshot;
+    uint64_t last_ns;
+} g_render_skip_stats;
+
+static uint64_t render_skip_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void render_skip_init_locked(void) {
+    if (g_render_skip_inited) return;
+    g_render_skip_inited = true;
+    const bool enabled = ps4_gnm_render_skip_env_enabled(getenv("PS4_GNM_RENDER_SKIP"));
+    const bool allow_compute = ps4_gnm_render_skip_env_enabled(getenv("PS4_GNM_RENDER_SKIP_ALLOW_COMPUTE"));
+    ps4_gnm_render_skip_init(&g_render_skip, enabled, allow_compute);
+    g_render_skip_stats.last_ns = render_skip_now_ns();
+    g_render_skip_stats.skipped_draws_snapshot = ps4_gnm_metal_render_skip_skipped_draws();
+    if (enabled) {
+        fprintf(stderr,
+                "[gnm-render-skip] POC enabled (default-off switch; draw-only every other eligible frame; "
+                "compute %s; diagnostics force full render). Set moon_present_limit_fps/PS4_PRESENT_LIMIT "
+                "to 0 or 60 for this POC: the existing presenter-only 30 cap still applies if left on.\n",
+                allow_compute ? "is NOT skipped but ALLOW_COMPUTE permits skipping its frame"
+                              : "present forces full render");
+    }
+}
+
+// Called with g_gnm_mutex held, before ps4_gnm_process_command_buffers. The preflight scan
+// only reads guest command words. All non-draw packets still run through the normal CP.
+static bool render_skip_consider_locked(GuestContext *ctx, uint32_t count, const uint64_t *dcb_addrs,
+                                        const uint32_t *dcb_sizes, const uint64_t *ccb_addrs,
+                                        const uint32_t *ccb_sizes) {
+    (void)ccb_addrs;
+    (void)ccb_sizes;
+    if (!g_render_skip_inited) render_skip_init_locked();
+    if (!g_render_skip.enabled) return false;
+    g_render_skip_stats.attempts++;
+    const ps4_gnm_submission_profile prof = ps4_gnm_metal_scan_submission(ctx, count, dcb_addrs, dcb_sizes);
+    const bool diag = ps4_gnm_metal_render_skip_diagnostics_active();
+    const bool want = ps4_gnm_render_skip_wants_skip(&g_render_skip, diag, prof.has_compute, prof.has_dma,
+                                                     prof.has_draw);
+    if (want) {
+        g_render_skip_stats.skipped++;
+        ps4_gnm_render_skip_note_skipped(&g_render_skip);
+    } else {
+        g_render_skip_stats.rendered++;
+        if (diag) g_render_skip_stats.forced_diag++;
+        else if (prof.has_dma) g_render_skip_stats.forced_dma++;
+        else if (!prof.has_draw) g_render_skip_stats.forced_no_draw++;
+        else if (prof.has_compute && !g_render_skip.allow_compute) g_render_skip_stats.forced_compute++;
+        else if (!g_render_skip.have_rendered) g_render_skip_stats.forced_no_prev++;
+        else if (!g_render_skip.skip_next) g_render_skip_stats.forced_parity++;
+        ps4_gnm_render_skip_note_rendered(&g_render_skip);
+    }
+    if (g_render_skip_stats.attempts >= 600) {
+        const uint64_t now = render_skip_now_ns();
+        const uint64_t prev = g_render_skip_stats.last_ns;
+        const double sec = now > prev ? (double)(now - prev) / 1e9 : 0.0;
+        const uint64_t skipped_draws = ps4_gnm_metal_render_skip_skipped_draws();
+        const uint64_t draw_delta = skipped_draws >= g_render_skip_stats.skipped_draws_snapshot
+                                        ? skipped_draws - g_render_skip_stats.skipped_draws_snapshot : 0;
+        fprintf(stderr,
+                "[gnm-render-skip] window %llu attempts in %.2fs (%.1f/s): rendered %llu (%.1f/s), "
+                "skipped %llu (%.1f/s); forced diag=%llu compute=%llu dma=%llu no_draw=%llu no_prev=%llu "
+                "parity=%llu; skipped_draw_calls=%llu; allow_compute=%d\n",
+                (unsigned long long)g_render_skip_stats.attempts, sec, sec > 0 ? g_render_skip_stats.attempts / sec : 0.0,
+                (unsigned long long)g_render_skip_stats.rendered, sec > 0 ? g_render_skip_stats.rendered / sec : 0.0,
+                (unsigned long long)g_render_skip_stats.skipped, sec > 0 ? g_render_skip_stats.skipped / sec : 0.0,
+                (unsigned long long)g_render_skip_stats.forced_diag,
+                (unsigned long long)g_render_skip_stats.forced_compute,
+                (unsigned long long)g_render_skip_stats.forced_dma,
+                (unsigned long long)g_render_skip_stats.forced_no_draw,
+                (unsigned long long)g_render_skip_stats.forced_no_prev,
+                (unsigned long long)g_render_skip_stats.forced_parity,
+                (unsigned long long)draw_delta, g_render_skip.allow_compute ? 1 : 0);
+        memset(&g_render_skip_stats, 0, sizeof(g_render_skip_stats));
+        g_render_skip_stats.last_ns = now;
+        g_render_skip_stats.skipped_draws_snapshot = skipped_draws;
+    }
+    return want;
+}
 
 // Canonical AMD GCN Liverpool hardware state init sequences
 static const uint32_t g_initSequence350[] = {
@@ -1308,7 +1401,11 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx, uint32_t count,
     }
 
     pthread_mutex_lock(&g_gnm_mutex);
+    const bool skip_draws = render_skip_consider_locked(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes,
+                                                        ccb_gpu_addrs, ccb_sizes_in_bytes);
+    ps4_gnm_metal_set_render_skip_draws(skip_draws);
     ps4_gnm_process_command_buffers(ctx, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes);
+    ps4_gnm_metal_set_render_skip_draws(false);
     g_submitted_frames++;
     pthread_mutex_unlock(&g_gnm_mutex);
 
@@ -1317,7 +1414,10 @@ int32_t sceGnmSubmitAndFlipCommandBuffers(GuestContext *ctx, uint32_t count,
     }
 
     // Present frame & signal flip event via libSceVideoOut
-    int32_t flip_res = ps4_videoout_submit_flip(ctx, (int32_t)vo_handle, (int32_t)buf_idx, flip_mode, flip_arg, 1);
+    int32_t flip_res = skip_draws
+                           ? ps4_videoout_submit_flip_skipped(ctx, (int32_t)vo_handle, (int32_t)buf_idx, flip_mode,
+                                                              flip_arg)
+                           : ps4_videoout_submit_flip(ctx, (int32_t)vo_handle, (int32_t)buf_idx, flip_mode, flip_arg, 1);
     if (flip_res != 0) {
         return (flip_res == -ENOSPC) ? (int32_t)0x80d11081 : flip_res;
     }
@@ -1346,6 +1446,7 @@ int32_t sceGnmRequestFlipAndSubmitDone(GuestContext *ctx, uint64_t gpu_addr, uin
 
 int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx, uint64_t workload, uint64_t gpu_addr, uint32_t gpu_addr_size_in_bytes, uint32_t vo_handle, uint32_t buf_idx, uint32_t flip_mode, int64_t flip_arg) {
     (void)workload;
+    bool skip_draws = false;
 
     if (gpu_addr != 0 && gpu_addr_size_in_bytes > 0) {
         // Same limit as sceGnmSubmitCommandBuffers / SubmitAndFlipCommandBuffers.
@@ -1358,7 +1459,10 @@ int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx, uint64_t wo
         // the lock is taken here.
         ps4_gnmdriver_init(ctx);
         pthread_mutex_lock(&g_gnm_mutex);
+        skip_draws = render_skip_consider_locked(ctx, 1, &gpu_addr, &gpu_addr_size_in_bytes, NULL, NULL);
+        ps4_gnm_metal_set_render_skip_draws(skip_draws);
         ps4_gnm_process_command_buffers(ctx, 1, &gpu_addr, &gpu_addr_size_in_bytes, NULL, NULL);
+        ps4_gnm_metal_set_render_skip_draws(false);
         pthread_mutex_unlock(&g_gnm_mutex);
         if (fire_eop) {
             ps4_gnm_signal_interrupt(PS4_GNM_EVENT_GFX_EOP);
@@ -1367,7 +1471,10 @@ int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(GuestContext *ctx, uint64_t wo
 
     sceGnmSubmitDone();
 
-    int32_t flip_res = ps4_videoout_submit_flip(ctx, (int32_t)vo_handle, (int32_t)buf_idx, flip_mode, flip_arg, 1);
+    int32_t flip_res = skip_draws
+                           ? ps4_videoout_submit_flip_skipped(ctx, (int32_t)vo_handle, (int32_t)buf_idx, flip_mode,
+                                                              flip_arg)
+                           : ps4_videoout_submit_flip(ctx, (int32_t)vo_handle, (int32_t)buf_idx, flip_mode, flip_arg, 1);
     if (flip_res != 0) {
         return (flip_res == -ENOSPC) ? (int32_t)0x80d11081 : flip_res;
     }
