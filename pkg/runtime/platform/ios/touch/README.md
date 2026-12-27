@@ -392,3 +392,85 @@ the core limit algorithm or to `ps4_metal_screen.*`):
   existing `[metal-screen] present: displayed …` / `present limit … admitted
   … dropped by limit …` stats show the presented rate.  Relaunch (remove env
   first) to confirm `moon_present_limit_fps` reloads.
+
+W3153 (2026-12-27; radar-less map probe for the attack-target screen; built on
+the W3149 read-only report):
+
+- **Why**: in the attack/target-selection screen the top-right radar can be
+  hidden or tinted, so `radar()` (the four cyan patches at 324/13, 307/32,
+  346/33, 325/54) is false.  `ogmd_touch_target_tap()` then returns PASS
+  without ever running `map_tap()`, and PASS falls to the guest direct-touch
+  fallback whose cursor read is refused by the `prot=0x2` extent.  W3149's
+  report has the full evidence.
+- **Core probe**: `ogmd_touch_target_map_probe(t, x, y, expand_cursor,
+  &probe_best)` (exported in `ogmd_touch_target.h`) is called by the overlay
+  only when all of these hold: `_sceneState == OGMD_SCENE_MAP`, the ordinary
+  `ogmd_touch_target_tap()` returned `OGMD_HIT_PASS`, and the A/B switch below
+  is enabled.  It reuses `map_tap()` verbatim (no copied algorithm) and
+  accepts only **`map_best >= 16`**, the same gate as normal map taps.  On a
+  hit it sets `menu=MAP`, `on_map=true` and returns map_tap's result: MOVE /
+  CONFIRM, or BLOCK when map_tap's card/tap guard returns BLOCK (that BLOCK is
+  kept as a map BLOCK and never falls back to PASS/direct).  On a miss it
+  restores the plain-PASS state (`menu=NONE`, `on_map=false`, dx/dy=0,
+  center/radius/map_best/map_best_radius cleared) and returns PASS.  The
+  optional `probe_best` out-param reports the scan score even on a miss.
+  `radar()` thresholds, the W3108 white/ally gates, `best < 16`, W3102's
+  BLOCK-forget / no-Circle / MOVE-only-when-reached rules, and the guest
+  direct-touch gate are untouched; the probe never writes guest memory.
+- **Overlay wiring**: both `ogmd_touch_target_tap` call sites use the same
+  fallback: the initial sample (`sampleDidCompleteWithRGBA...`, expand=true)
+  and the `_confirmTile` arrival recheck (expand=false) inside the MOVE loop.
+  Without the recheck probe an attack-state MOVE could never reach
+  CONFIRM/reached.  There are no other callers.  On probe-hit BLOCK the
+  existing `plan_after_sample`/retry logic treats it as a map BLOCK (stats,
+  optional capture, forget; no direct, no Circle); on a hit MOVE/CONFIRM the
+  existing `finishAction`/`plan_after_move_recheck` path is unchanged.
+- **A/B switch**: `PS4_GNM_TOUCH_NO_RADAR_MAP` is read with `getenv` on each
+  tap (same mechanism as the existing capture switch; `diag.env` accepts
+  every non-empty `PS4_GNM_*` key).  **Default ON when unset**; only the
+  exact value `0` disables the probe.  `PS4_GNM_TOUCH_NO_RADAR_MAP=0` in
+  `Documents/PS4Recomp/diag.env` gives the old behavior without rebuilding.
+- **Diagnostics**: the always-on initial-tap line and the confirm-recheck line
+  now append `probe=<0|1> probeBest=<score|-1> radarCounts=(c1,c2,c3,c4)`
+  (`radar=` was already on the initial line and is also on recheck now).
+  `probe=1` means the probe was attempted and accepted (`probeBest >= 16`);
+  `probeBest=-1` means it was not attempted.  On a miss `best=0` (the restored
+  PASS state) but `probeBest` carries the score.  `radarCounts` are the four
+  `cyan_rect` counts behind `radar()`, so a log can distinguish a hidden
+  radar (all low) from a tinted one without a screenshot.
+- **Opt-in sample for attack-state taps**: reuse
+  `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1`.  On an **initial** tap whose ordinary
+  result is PASS in scene MAP (the first sample of that tap only, so retries
+  do not spam PNGs), the same 384x216 `_sampleRGBA` is saved through the
+  existing `tap_<epoch_ms>.png` capture path.  It shares the existing 16 PNGs
+  per run cap.  If a file with the same millisecond name exists, a `_1`,
+  `_2` … suffix is added before writing (never overwrite an earlier sample).
+  Default OFF: no file and no extra stats loop without the env var.  Existing
+  `on_map && BLOCK` captures still work as before; a probe-hit BLOCK after an
+  original PASS does not save the same sample twice.
+- **Tests**: host C **1064 checks, 0 failures** (W3134 1023 + W3153 additions).
+  New `touch-target/radar-less-map-probe` synthetic cases use the
+  W3149 red background (150,30,30), no radar corners and cyan (0,90,137) or a
+  bright blue (0,120,220) cursor: ordinary tap is PASS, probe returns MOVE /
+  CONFIRM; no-cursor red background probe stays PASS and restores every state
+  field; probe-hit card-guard BLOCK stays a map BLOCK with on_map=true and
+  dx/dy=0; a moved-to-goal cursor with radars still absent rechecks via the
+  probe to CONFIRM/reached; the normal radar-present path still uses ordinary
+  tap MOVE unchanged.  `ogmd_touch_target_radar_counts` counts the four 81/81
+  cyan patch pixels.  Existing 1023 checks are unchanged.
+- **Known remaining (need real attack-state PNG)**: the synthetic red
+  background already makes `enemy_card=true` (it fills both cardRail rows and
+  zeroes `x38..136,y114..189` / blocks taps inside that rect); the probe does
+  not fix that.  Also a darker pure-blue cursor with `g-r <= 41` still misses
+  the W3108 ally gate.  The opt-in PASS capture plus `probe=..probeBest=..`
+  logs are what the next build needs to confirm whether either remains.
+- **Device check**: put `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1` (and optionally
+  `PS4_GNM_TOUCH_NO_RADAR_MAP=0` for an A/B run) in
+  `Documents/PS4Recomp/diag.env`, reproduce the red-tile attack state and tap
+  an enemy.  Expected with fallback on:
+  `tap tile=... menu=MAP on_map=1 action=MOVE ... radar=0 probe=1
+  probeBest=.. radarCounts=(...)` then
+  `tap confirm-recheck ... on_map=1 action=CONFIRM reached=1 ... probe=1` and
+  `tap sample saved=.../tap_<ms>.png`.  If it logs `radar=0 ... action=PASS
+  probe=0 probeBest=<16`, the radar-less cursor still is not recognised and
+  the saved PNG gives the red/blue pixel distribution for the next fix.

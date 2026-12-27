@@ -280,9 +280,21 @@ bool ogmd_touch_target_dialogue_frame(const OgmdTouchTarget *t) {
            cyan_rect(t, 256, 197, 100, 16) > 235 && cyan_rect(t, 346, 161, 36, 40) > 260;
 }
 
+void ogmd_touch_target_radar_counts(const OgmdTouchTarget *t, int counts[4]) {
+    int c[4] = {0, 0, 0, 0};
+    if (t) {
+        c[0] = cyan_rect(t, 324, 13, 9, 9);
+        c[1] = cyan_rect(t, 307, 32, 9, 9);
+        c[2] = cyan_rect(t, 346, 33, 9, 9);
+        c[3] = cyan_rect(t, 325, 54, 9, 9);
+    }
+    if (counts) memcpy(counts, c, sizeof(c));
+}
+
 bool ogmd_touch_target_radar(const OgmdTouchTarget *t) {
-    return cyan_rect(t, 324, 13, 9, 9) > 23 && cyan_rect(t, 307, 32, 9, 9) > 22 &&
-           cyan_rect(t, 346, 33, 9, 9) > 12 && cyan_rect(t, 325, 54, 9, 9) > 8;
+    int c[4];
+    ogmd_touch_target_radar_counts(t, c);
+    return c[0] > 23 && c[1] > 22 && c[2] > 12 && c[3] > 8;
 }
 
 bool ogmd_touch_target_under_handle(const OgmdTouchTarget *t) {
@@ -442,6 +454,36 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
         return OGMD_HIT_BLOCK;
     }
     return action;
+}
+
+// W3153: radar-less map probe (see header).  The overlay only calls this after
+// the ordinary tap() returned PASS on the gameplay map; all menu detectors and
+// the radar gate have already failed there.  Here the cursor template alone is
+// allowed to decide, with the same map_best >= 16 gate as map_tap().
+int ogmd_touch_target_map_probe(OgmdTouchTarget *t, int x, int y, bool expand_cursor,
+                                int *probe_best) {
+    if (probe_best) *probe_best = 0;
+    if (!t || x < 0 || y < 0 || x >= W || y >= H) return OGMD_HIT_PASS;
+    const int action = map_tap(t, x, y, expand_cursor);
+    const int best = t->map_best;
+    if (probe_best) *probe_best = best;
+    if (best >= 16) {
+        t->menu = OGMD_MENU_MAP;
+        t->on_map = true;
+        // Includes BLOCK returned by map_tap's card/tap guard: once the
+        // cursor threshold is met this is a map outcome, never PASS/direct.
+        return action;
+    }
+    // No cursor: restore the exact plain-PASS state so the caller's existing
+    // direct/other PASS handling stays unchanged.
+    t->retry_highlight = false;
+    t->on_map = false;
+    t->menu = OGMD_MENU_NONE;
+    t->dx = t->dy = 0;
+    t->center_x = t->center_y = t->radius = 0;
+    t->map_best = 0;
+    t->map_best_radius = 0;
+    return OGMD_HIT_PASS;
 }
 
 int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) {

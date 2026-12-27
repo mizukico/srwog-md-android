@@ -81,6 +81,19 @@ void ogmd_touch_target_set_rgba(OgmdTouchTarget *target, const uint8_t *rgba);
 // initial touch; a re-check of a queued map move must pass false.
 int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cursor);
 
+// W3153: radar-less map probe for the attack-target overlay screen.  The
+// caller invokes it only when the ordinary tap() returned PASS while the draw
+// classifier reports scene 1 (>= OGMD_SCENE_MAP); it reuses map_tap() verbatim.
+// A hit requires map_best >= 16 (the ordinary map gate).  On a hit menu=MAP,
+// on_map=true and the map_tap result is returned: MOVE/CONFIRM, or BLOCK from
+// map_tap's card/tap guard (the caller must then treat it as a map BLOCK, not
+// a PASS/direct fallback).  On a miss the target is reset to the ordinary PASS
+// state (menu NONE, on_map false, dx/dy/center/radius/map_best cleared) and
+// PASS is returned.  radar() thresholds and the W3108 colour gates are not
+// touched.  `probe_best` (optional) receives map_best even on a miss.
+int ogmd_touch_target_map_probe(OgmdTouchTarget *target, int x, int y, bool expand_cursor,
+                                int *probe_best);
+
 // W3102: single-tap outcome policy for the overlay's sample callback, pure so
 // the host tests pin it without UIKit.  After a classifier sample a BLOCK is
 // terminal (DROP: forget the tap, send no Circle and never call the guest
@@ -100,6 +113,9 @@ OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached)
 
 bool ogmd_touch_target_dialogue_frame(const OgmdTouchTarget *target);
 bool ogmd_touch_target_radar(const OgmdTouchTarget *target);
+// W3153 diagnostic: the four cyan_rect counts used by radar(), in the same
+// order as the radar thresholds >23, >22, >12, >8.
+void ogmd_touch_target_radar_counts(const OgmdTouchTarget *target, int counts[4]);
 bool ogmd_touch_target_under_handle(const OgmdTouchTarget *target);
 
 // Remember the destination cell's green-channel surroundings before sending

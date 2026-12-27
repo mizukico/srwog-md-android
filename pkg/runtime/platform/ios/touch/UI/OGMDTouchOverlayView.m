@@ -1951,6 +1951,15 @@ static int OGMDTapSampleCaptureOn(void) {
     return v != NULL && strcmp(v, "1") == 0;
 }
 
+// W3153: attack-target screens can hide/occlude the top-right radar, so the
+// ordinary radar() gate says PASS while the map cursor is still drawn.  The
+// radar-less map probe is ON by default; only an exact "0" in diag.env
+// (PS4_GNM_TOUCH_NO_RADAR_MAP=0) disables it for an on-device A/B test.
+static int OGMDNoRadarMapFallbackOn(void) {
+    const char *v = getenv("PS4_GNM_TOUCH_NO_RADAR_MAP");
+    return v == NULL || strcmp(v, "0") != 0;
+}
+
 - (void)logMapSampleStats {
     const size_t n = (size_t)OGMD_TOUCH_SAMPLE_W * (size_t)OGMD_TOUCH_SAMPLE_H;
     uint64_t sr = 0, sg = 0, sb = 0;
@@ -1991,6 +2000,12 @@ static int OGMDTapSampleCaptureOn(void) {
         }
         const long long epochMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
         NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"tap_%lld.png", epochMs]];
+        // W3153: PASS samples use the same tap_<epoch_ms>.png rule; never
+        // overwrite an existing frame when the millisecond collides.
+        for (int suffix = 1; suffix < 1000 && [[NSFileManager defaultManager] fileExistsAtPath:path]; ++suffix) {
+            path = [dir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"tap_%lld_%d.png", epochMs, suffix]];
+        }
         const size_t w = OGMD_TOUCH_SAMPLE_W, h = OGMD_TOUCH_SAMPLE_H;
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, _sampleRGBA, w * h * 4, NULL);
@@ -2065,18 +2080,33 @@ static int OGMDTapSampleCaptureOn(void) {
                                    (float)(_fingerPoint.y / size.height), OGMD_TOUCH_SAMPLE_W,
                                    OGMD_TOUCH_SAMPLE_H, &_tileX, &_tileY);
         }
-        const int tileAction = ogmd_touch_target_tap(_target, _tileX, _tileY, false);
+        int tileAction = ogmd_touch_target_tap(_target, _tileX, _tileY, false);
+        int probeBest = -1;
+        if (tileAction == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP &&
+            OGMDNoRadarMapFallbackOn()) {
+            tileAction = ogmd_touch_target_map_probe(_target, _tileX, _tileY, false, &probeBest);
+        }
         const BOOL reached = _target->on_map &&
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
+        int radarCounts[4];
+        ogmd_touch_target_radar_counts(_target, radarCounts);
         fprintf(stderr,
                 "[ios-touch] tap confirm-recheck tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
-                "scene=%ld attempts=%d best=%d cand=(%d,%d,%d)\n",
+                "scene=%ld attempts=%d best=%d cand=(%d,%d,%d) radar=%d probe=%d probeBest=%d "
+                "radarCounts=(%d,%d,%d,%d)\n",
                 _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
                 OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts,
                 _target->map_best, _target->on_map ? _target->center_x : -1,
                 _target->on_map ? _target->center_y : -1,
-                _target->on_map ? _target->map_best_radius : 0);
-        if (_target->on_map && !reached && _attempts++ < 2) {
+                _target->on_map ? _target->map_best_radius : 0,
+                ogmd_touch_target_radar(_target) ? 1 : 0, probeBest >= 16 ? 1 : 0, probeBest,
+                radarCounts[0], radarCounts[1], radarCounts[2], radarCounts[3]);
+        // W3153: a radar-less probe miss (PASS with the radar hidden) must
+        // retry like a normal map recheck; otherwise one dim pulse frame at
+        // the destination would drop the pending MOVE immediately.  Reaching
+        // still requires on_map && (CONFIRM || reached_cell) <= the same gate.
+        const BOOL probeAttempted = probeBest >= 0;
+        if ((_target->on_map || probeAttempted) && !reached && _attempts++ < 2) {
             [self scheduleResampleAfterMs:64.0 epoch:ticket queueGen:_queueGen];
             return;
         }
@@ -2101,17 +2131,40 @@ static int OGMDTapSampleCaptureOn(void) {
     ogmd_touch_sample_tile(&viewport, (float)(_fingerPoint.x / size.width),
                            (float)(_fingerPoint.y / size.height), OGMD_TOUCH_SAMPLE_W,
                            OGMD_TOUCH_SAMPLE_H, &_tileX, &_tileY);
-    const int action = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
+    const int rawAction = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
+    int action = rawAction;
+    int probeBest = -1;
+    // W3153: attack-target screens can hide the radar (radar()==false, PASS).
+    // Only in the gameplay-map scene, only after the ordinary tap() already
+    // returned PASS, and only with the normal map_best >= 16 gate, try the
+    // map cursor template once more without the radar gate.
+    if (action == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP && OGMDNoRadarMapFallbackOn()) {
+        action = ogmd_touch_target_map_probe(_target, _tileX, _tileY, true, &probeBest);
+    }
+    // W3153: opt-in diagnostic sample for an initial map PASS such as the
+    // attack-target screen.  Only the first sample of this tap, only when
+    // PS4_GNM_TOUCH_SAMPLE_CAPTURE=1, and the existing 16-per-run cap is shared.
+    BOOL passSampleCaptured = NO;
+    if (rawAction == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP && _attempts == 0 &&
+        OGMDTapSampleCaptureOn()) {
+        [self logMapSampleStats];
+        [self captureTapSampleIfEnabled];
+        passSampleCaptured = YES;
+    }
+    int radarCounts[4];
+    ogmd_touch_target_radar_counts(_target, radarCounts);
     fprintf(stderr,
             "[ios-touch] tap tile=(%d,%d) menu=%s on_map=%d action=%s scene=%ld dx=%d dy=%d radar=%d "
-            "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d) cand=(%d,%d,%d)\n",
+            "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d) cand=(%d,%d,%d) "
+            "probe=%d probeBest=%d radarCounts=(%d,%d,%d,%d)\n",
             _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
             OGMDActionName(action), (long)_sceneState, _target->dx, _target->dy,
             ogmd_touch_target_radar(_target) ? 1 : 0, _target->map_best, (double)_fingerPoint.x,
             (double)_fingerPoint.y, (double)size.width, (double)size.height, viewport.left,
             viewport.top, viewport.right, viewport.bottom, viewport.width, viewport.height,
             _target->on_map ? _target->center_x : -1, _target->on_map ? _target->center_y : -1,
-            _target->on_map ? _target->map_best_radius : 0);
+            _target->on_map ? _target->map_best_radius : 0, probeBest >= 16 ? 1 : 0, probeBest,
+            radarCounts[0], radarCounts[1], radarCounts[2], radarCounts[3]);
     // A weak pulse can hide the cursor for a frame.  A retry must never
     // confirm a different menu or fall through to direct touch.
     if (_retryMenu != OGMD_MENU_NONE && _target->menu != (OgmdTouchMenu)_retryMenu) {
@@ -2142,8 +2195,12 @@ static int OGMDTapSampleCaptureOn(void) {
         if (_target->on_map) {
             // W3093: default-on pixel statistics of the content sample; the PNG
             // dump is opt-in via PS4_GNM_TOUCH_SAMPLE_CAPTURE=1 (diag.env).
-            [self logMapSampleStats];
-            [self captureTapSampleIfEnabled];
+            // W3153: a probe-hit BLOCK after an original PASS may already have
+            // been captured above; do not save the same sample twice.
+            if (!passSampleCaptured) {
+                [self logMapSampleStats];
+                [self captureTapSampleIfEnabled];
+            }
         }
         if (_target->on_map && _upPresent) {
             fprintf(stderr, "[ios-touch] tap BLOCK(on_map) -> forget (no Circle, no direct)\n");
