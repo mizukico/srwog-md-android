@@ -66,6 +66,29 @@ static inline bool Compatible(const Layout& sampled, const Layout& color) {
     return true;
 }
 
+// True when a sampled T# may read a cached Depth target (or its stencil plane) at the same
+// guest address. The old DepthHoldsImage/StencilHoldsImage checks only compared bytes/extent
+// and write order, so a stale Depth32Float target at 0xaed70000 (2560x1440, pitch 2560) was
+// treated as a 1024x1024 RGBA8 Thin-tiled sprite atlas (tile 13, pitch 1024) that reused that
+// address. The resulting R32Float depth companion sampled as color is the red-block bug.
+//
+// Only fields with a reliable source on BOTH sides are compared:
+//   - tile_mode: T#'s tile index and DepthTarget.tile_mode use the same GB_TILE_MODEn namespace;
+//   - pitch: the row stride; a smaller T# sub-region of the same rows still has the same pitch;
+//   - is_block: a depth surface is never BCn; the caller's compressed/texel-size guards remain;
+//   - is_pow2 on the sampled side: only reject when Pow2PadIsNoOp is false (W3126 rule).
+// alt_tile/bank_swizzle are deliberately NOT compared: DepthTarget::ToSurfaceDesc() has no
+// reliable Neon depth-side alt/bank source (both stay at their zero defaults), so comparing
+// them would reject a legitimate Neo depth view. Height and width are not compared either;
+// the caller's existing extent/coverage rule decides which regions are allowed.
+static inline bool DepthCompatible(const Layout& sampled, const Layout& depth) {
+    if (sampled.tile_mode != depth.tile_mode) return false;
+    if (sampled.pitch != depth.pitch) return false;
+    if (sampled.is_block || depth.is_block) return false;
+    if (sampled.is_pow2 && !Pow2PadIsNoOp(sampled)) return false;
+    return true;
+}
+
 } // namespace ps4gnm_texalias
 
 #endif // PS4_GNM_TEXALIAS_H

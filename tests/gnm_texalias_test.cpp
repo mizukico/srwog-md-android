@@ -7,11 +7,13 @@
 #include <cstdio>
 
 using ps4gnm_texalias::Compatible;
+using ps4gnm_texalias::DepthCompatible;
 using ps4gnm_texalias::Layout;
 using ps4gnm_texalias::Pow2PadIsNoOp;
 
 static int failures = 0;
-#define CHECK(expr) do { if (!(expr)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); ++failures; } } while (0)
+static int checks = 0;
+#define CHECK(expr) do { ++checks; if (!(expr)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); ++failures; } } while (0)
 
 // A cached GPU Color target: display-tiled (tile 14), RGBA8, one layer. The Color side now
 // carries its real alt_tile/bank_swizzle (CB_COLOR_INFO bit 31 + base-address bits) just like a
@@ -23,6 +25,11 @@ static Layout Color(uint32_t tile, uint32_t pitch, uint32_t height, bool alt = f
 static Layout Sampled(uint32_t tile, uint32_t pitch, uint32_t height, bool pow2 = false, bool alt = false,
                       uint32_t bank = 0, bool block = false, uint32_t layers = 1, uint32_t logical = 1) {
     return Layout{tile, pitch, height, 1, bank, alt, pow2, block, layers, logical};
+}
+// A cached depth target as described by DepthTarget::ToSurfaceDesc(): it has no reliable
+// Neo alt/bank source, so those fields stay at their defaults here.
+static Layout Depth(uint32_t tile, uint32_t pitch, uint32_t height, bool block = false) {
+    return Layout{tile, pitch, height, 1, 0, false, false, block, 1, 1};
 }
 
 int main() {
@@ -94,10 +101,40 @@ int main() {
     // block coded, so only the mismatch direction is a reachable check.)
     CHECK(!Compatible(Sampled(14, 2560, 1440, false, false, 0, /*block=*/true), Color(14, 2560, 1440)));
 
+    // ---- W3140: depth-as-color layout compatibility ---------------------------------------
+    // 2607 red blocks: a sampled 1024x1024 RGBA8 T# (tile 13, pitch 1024) at 0xaed70000
+    // reused the address of an old Depth32Float 2560x1440 target (tile 0, pitch 2560).
+    // Tile and pitch must both match the depth target's actual layout.
+    CHECK(!DepthCompatible(Sampled(13, 1024, 1024), Depth(0, 2560, 1440)));
+    CHECK(!DepthCompatible(Sampled(13, 1024, 1024), Depth(13, 2560, 1440)));
+    // A legitimate view of a sub-region (same tile and row pitch): the smaller extent is
+    // checked by DepthHoldsImage, not here. Height (and width, which Layout does not carry)
+    // may be smaller than the target; height may even be larger (covered by the caller).
+    CHECK(DepthCompatible(Sampled(13, 1024, 1024), Depth(13, 1024, 1440)));
+    CHECK(DepthCompatible(Sampled(13, 1024, 512), Depth(13, 1024, 1024)));
+    CHECK(DepthCompatible(Sampled(13, 1024, 2048), Depth(13, 1024, 1024)));
+    // POW2PAD is only a rejection when it changes the layout: 1024x1024 is already pow2.
+    CHECK(Pow2PadIsNoOp(Sampled(13, 1024, 1024, /*pow2=*/true)));
+    CHECK(DepthCompatible(Sampled(13, 1024, 1024, /*pow2=*/true), Depth(13, 1024, 1024)));
+    // Non-power-of-two pitch/height genuinely pads and no longer matches the depth surface.
+    CHECK(!Pow2PadIsNoOp(Sampled(13, 2560, 1440, /*pow2=*/true)));
+    CHECK(!DepthCompatible(Sampled(13, 2560, 1440, /*pow2=*/true), Depth(13, 2560, 1440)));
+    CHECK(!DepthCompatible(Sampled(13, 1000, 1024, /*pow2=*/true), Depth(13, 1000, 1024)));
+    // Depth surfaces are never BCn: a block sample (or a block depth descriptor) is rejected.
+    CHECK(!DepthCompatible(Sampled(13, 1024, 1024, false, false, 0, /*block=*/true), Depth(13, 1024, 1024)));
+    CHECK(!DepthCompatible(Sampled(13, 1024, 1024), Depth(13, 1024, 1024, /*block=*/true)));
+    // alt_tile/bank_swizzle have no reliable depth-side source on DepthTarget::ToSurfaceDesc,
+    // so they are deliberately not compared (a Neo depth view must not be rejected for them).
+    CHECK(DepthCompatible(Sampled(13, 1024, 1024, false, /*alt=*/true, /*bank=*/5), Depth(13, 1024, 1024)));
+    Layout depth_neo = Depth(13, 1024, 1024);
+    depth_neo.alt_tile = true;
+    depth_neo.bank_swizzle = 7;
+    CHECK(DepthCompatible(Sampled(13, 1024, 1024), depth_neo));
+
     if (failures) {
         std::printf("gnm_texalias_test: %d FAILED\n", failures);
         return 1;
     }
-    std::printf("gnm_texalias_test: all passed\n");
+    std::printf("gnm_texalias_test: %d checks, all passed\n", checks);
     return 0;
 }

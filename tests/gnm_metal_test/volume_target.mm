@@ -188,7 +188,15 @@ int main() {
         read.depth = 1;
         read.type = ImageType::Color2D;
         read.mtl_texture_type = MTLTextureType2D;
+        // A depth-as-color T# must describe the depth target's own tile mode and pitch.
+        read.tile_mode = depth.tile_mode;
         Check(cache.DepthHoldsImage(read), "a 32-bit color read of the depth target");
+        ImageDesc read_tile = read;
+        read_tile.tile_mode = TileMode::DisplayLinearAligned;
+        Check(!cache.DepthHoldsImage(read_tile), "a depth target with another tile mode");
+        ImageDesc read_pitch = read;
+        read_pitch.pitch = 32;
+        Check(!cache.DepthHoldsImage(read_pitch), "a depth target with another row pitch");
         ImageDesc other = read;
         other.width = 128;
         Check(!cache.DepthHoldsImage(other), "an image larger than the depth target");
@@ -214,7 +222,14 @@ int main() {
         plane.dfmt = DataFormat::Format8;
         plane.nfmt = NumberFormat::Uint;
         plane.pixel = GetPixelFormat(plane.dfmt, plane.nfmt);
+        plane.tile_mode = depth.tile_mode;
         Check(cache.StencilHoldsImage(plane, 262144), "an 8-bit read of the stencil plane");
+        ImageDesc plane_tile = plane;
+        plane_tile.tile_mode = TileMode::DisplayLinearAligned;
+        Check(!cache.StencilHoldsImage(plane_tile, 262144), "a stencil plane with another tile mode");
+        ImageDesc plane_pitch = plane;
+        plane_pitch.pitch = 32;
+        Check(!cache.StencilHoldsImage(plane_pitch, 262144), "a stencil plane with another row pitch");
         Check(!cache.StencilHoldsImage(plane, 131072), "no depth target there");
         other = plane;
         other.width = 128;

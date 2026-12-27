@@ -6711,13 +6711,13 @@ id<MTLTexture> DepthTargetFor(uint64_t address, const ImageDesc& img) {
 
 // The depth target a color image of `img` reads.
 id<MTLTexture> DepthTargetAsColor(const ImageDesc& img) {
-    return S.tex->DepthHoldsImage(img) ? DepthTargetFor(img.address, img) : nil;
+    return S.tex->DepthHoldsImage(img) ? S.tex->FindDepthTargetForColorImage(img) : nil;
 }
 
 id<MTLTexture> StencilPlaneDepth(const ImageDesc& img) {
     auto sz = S.stencil_to_z.find(img.address);
     if (sz == S.stencil_to_z.end() || !S.tex->StencilHoldsImage(img, sz->second)) return nil;
-    id<MTLTexture> dt = DepthTargetFor(sz->second, img);
+    id<MTLTexture> dt = S.tex->FindDepthTargetForStencilImage(img, sz->second);
     return dt && dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? dt : nil;
 }
 
@@ -7598,7 +7598,7 @@ bool StageHasAttachmentHazard(const PassKey& pass, const Shader* s, const std::v
         // encoder and refreshes it whenever the source depth version changes.
         // Checked only after a hit: these lookups are the expensive part, and hits are rare.
         if (!no_companion_merge && !s->imgs[i].is_depth && !s->imgs[i].is_storage && S.tex && !StencilPlaneDepth(img)) {
-            if (id<MTLTexture> dt = DepthTargetFor(img.address, img)) {
+            if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
                 void* depth_key = (__bridge void*)dt;
                 auto c = S.depth_comp.find(depth_key);
                 auto v = S.depth_version.find(depth_key);

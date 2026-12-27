@@ -3381,6 +3381,7 @@ void TextureCache::Clear() {
     }
     entries_.clear();
     guest_newer_n_.store(0, std::memory_order_relaxed);
+    depth_layout_reject_logged_.clear();
 }
 
 void TextureCache::HintAddLocked(uint64_t addr, uint64_t size) const {
@@ -4559,7 +4560,8 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
     for (auto it = range.first; it != range.second; ++it) {
         Entry* e = it->second;
         if (e->kind == Entry::Depth && e->mtl_format == db.mtl_format && e->width == dw &&
-            e->height == dh && e->samples == db.num_samples) {
+            e->height == dh && e->samples == db.num_samples &&
+            (uint32_t)e->surf.tile_mode == (uint32_t)db.tile_mode && e->surf.pitch == db.pitch) {
             if (e->layers < layers) {
                 MTLTextureDescriptor* td = [MTLTextureDescriptor new];
                 td.textureType = MTLTextureType2DArray;
@@ -4581,6 +4583,7 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
                 e->size = (uint64_t)db.slice_bytes * layers;
                 TrackLocked(e, +1); // also marks the GPU range index stale
             }
+            e->surf = db.ToSurfaceDesc();
             e->generation++;
             if (written) StampWriteLocked(e); // depth or stencil written (a test alone reads it)
             return TouchLocked(e), e->tex;
@@ -4590,6 +4593,7 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
     e->kind = Entry::Depth;
     e->address = addr;
     e->mtl_format = db.mtl_format;
+    e->surf = db.ToSurfaceDesc();
     e->width = dw;
     e->height = dh;
     e->layers = db.num_slices;
@@ -4845,26 +4849,88 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
+static ps4gnm_texalias::Layout DepthAliasSampledLayout(const SurfaceDesc& sd, uint32_t logical_layers) {
+    return {(uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
+            sd.is_pow2, sd.is_block, sd.layers, logical_layers};
+}
+
+static ps4gnm_texalias::Layout DepthAliasTargetLayout(const SurfaceDesc& sd) {
+    return {(uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
+            sd.is_pow2, sd.is_block, sd.layers, sd.layers};
+}
+
+static const char* DepthEntryFormatName(uint32_t fmt) {
+    switch (fmt) {
+    case (uint32_t)MTLPixelFormatDepth16Unorm: return "Depth16Unorm";
+    case (uint32_t)MTLPixelFormatDepth32Float: return "Depth32Float";
+    case (uint32_t)MTLPixelFormatDepth32Float_Stencil8: return "Depth32Float_Stencil8";
+    default: return "depth";
+    }
+}
+
 bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
     if (img.pixel.compressed) return false;
-    TimedLock lk(mutex_);
-    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
-    const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
-        const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
-        return bytes == img.pixel.bytes_per_block && extent(c);
-    });
-    if (!d) return false;
-    const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
-        return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
-    });
-    return !c || c->write_order <= d->write_order;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
+    bool result = false, log_reject = false;
+    uint32_t log_w = 0, log_h = 0, log_fmt = 0, log_pitch = 0, log_tile = 0;
+    {
+        TimedLock lk(mutex_);
+        const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+        const auto bytes_ok = [&](const Entry* c) {
+            return (c->mtl_format == MTLPixelFormatDepth16Unorm ? 2u : 4u) == img.pixel.bytes_per_block;
+        };
+        const auto layout_ok = [&](const Entry* c) {
+            return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
+        };
+        const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
+            return bytes_ok(c) && extent(c) && layout_ok(c);
+        });
+        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+            return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
+        });
+        if (d) {
+            result = !c || c->write_order <= d->write_order;
+        } else {
+            // The new layout filter refused every covering depth candidate. Log once per address
+            // only if the old bytes/extent-only test would have hit one and no newer/same Color
+            // target would have hidden it (the W3140 2607 red-block case).
+            const Entry* old = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* e) {
+                return bytes_ok(e) && extent(e);
+            });
+            if (old && (!c || c->write_order <= old->write_order) && !layout_ok(old) &&
+                depth_layout_reject_logged_.insert(img.address).second) {
+                log_reject = true;
+                log_w = old->width;
+                log_h = old->height;
+                log_fmt = old->mtl_format;
+                log_pitch = old->surf.pitch;
+                log_tile = (uint32_t)old->surf.tile_mode;
+            }
+        }
+    }
+    if (log_reject) {
+        fprintf(stderr,
+                "[gnm-tex/depth] 0x%llx: sampled T# %ux%u %s pitch %u tile%u does not alias Depth %ux%u %s "
+                "pitch %u tile%u (layout rejected)\n",
+                (unsigned long long)img.address, img.width, img.height, NameOf(img.dfmt), sd.pitch,
+                (unsigned)sd.tile_mode, log_w, log_h, DepthEntryFormatName(log_fmt), log_pitch, log_tile);
+    }
+    return result;
 }
 
 bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const {
     if (img.pixel.compressed || img.pixel.bytes_per_block != 1) return false;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
     TimedLock lk(mutex_);
     const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
-    const Entry* d = LastWrittenLocked(z_address, Entry::Depth, extent);
+    const auto layout_ok = [&](const Entry* c) {
+        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
+    };
+    const Entry* d = LastWrittenLocked(z_address, Entry::Depth, [&](const Entry* c) {
+        return extent(c) && layout_ok(c);
+    });
     if (!d) return false;
     const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
         // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
@@ -4872,6 +4938,40 @@ bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) c
         return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == 1 && extent(e);
     });
     return !c || c->write_order <= d->write_order;
+}
+
+id<MTLTexture> TextureCache::FindDepthTargetForColorImage(const ImageDesc& img) const {
+    if (img.pixel.compressed) return nil;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
+    TimedLock lk(mutex_);
+    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+    const auto layout_ok = [&](const Entry* c) {
+        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
+    };
+    const auto valid = [&](const Entry* c) {
+        const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
+        return bytes == img.pixel.bytes_per_block && extent(c) && layout_ok(c);
+    };
+    const Entry* e = LastWrittenLocked(img.address, Entry::Depth,
+                                       [&](const Entry* c) { return valid(c) && c->tex.sampleCount == std::max(1u, img.num_samples); });
+    if (!e) e = LastWrittenLocked(img.address, Entry::Depth, valid);
+    return e ? (TouchLocked(e), e->tex) : nil;
+}
+
+id<MTLTexture> TextureCache::FindDepthTargetForStencilImage(const ImageDesc& img, uint64_t z_address) const {
+    if (img.pixel.compressed || img.pixel.bytes_per_block != 1) return nil;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
+    TimedLock lk(mutex_);
+    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+    const auto layout_ok = [&](const Entry* c) {
+        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
+    };
+    const Entry* e = LastWrittenLocked(z_address, Entry::Depth, [&](const Entry* c) {
+        return extent(c) && layout_ok(c);
+    });
+    return e ? (TouchLocked(e), e->tex) : nil;
 }
 
 bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_t written_bytes,

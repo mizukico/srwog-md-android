@@ -945,6 +945,11 @@ public:
     // The depth surface at the address with `samples` samples (a 1x surface and its 2x twin of PS4
     // Pro checkerboard rendering share the memory); nil if none.
     id<MTLTexture> FindDepthTarget(uint64_t address, uint32_t samples) const;
+    // The depth target a color/stencil-plane read of `img` may use: same layout as checked by
+    // DepthHoldsImage/StencilHoldsImage (tile_mode/pitch/POW2PAD; extent and texel size fit).
+    // Unlike FindDepthTarget, never returns a covering-but-layout-incompatible depth surface.
+    id<MTLTexture> FindDepthTargetForColorImage(const ImageDesc& img) const;
+    id<MTLTexture> FindDepthTargetForStencilImage(const ImageDesc& img, uint64_t z_address) const;
     // Whether the depth target at the image's address is what a color read of it finds: the texel
     // size and extent fit, and no color surface there that fits was written later. Otherwise the
     // memory was a depth surface once and holds something else now (a streamed texture).
@@ -1136,6 +1141,10 @@ private:
     // addresses where a sampled T# refused a same-address Color target for its surface layout
     // (tile mode / pitch / ...): the old covering check would have aliased it. Logged once.
     std::unordered_set<uint64_t> layout_reject_logged_;
+    // addresses where a sampled color T# would have aliased an old same-address Depth entry
+    // under bytes/extent alone, but was refused because the depth layout (tile/pitch/POW2PAD)
+    // did not match. Logged once per address; cleared with the cache.
+    mutable std::unordered_set<uint64_t> depth_layout_reject_logged_;
     mutable bool superseded_logged_ = false; // SupersededLocked logged its first superseded entry
     // Drops the entry's guest-newer mark (before it is deleted).
     void UnmarkLocked(const Entry* e);
