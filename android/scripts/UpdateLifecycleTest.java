@@ -57,12 +57,12 @@ public final class UpdateLifecycleTest {
     static JSONObject payload(int revision) throws Exception {
         JSONObject config = new JSONObject().put("tapRadiusDp",28).put("tapGapMs",260)
                 .put("safeModels","").put("systemModels","");
-        JSONObject bundle = new JSONObject().put("baseCode",18).put("abi","arm64-v8a")
+        JSONObject bundle = new JSONObject().put("baseCode",19).put("abi","arm64-v8a")
                 .put("revision",revision).put("bytes",archive.length).put("sha256",hash(archive))
                 .put("url","").put("files",new JSONObject(files.toString()));
         return new JSONObject().put("channel",BuildConfig.SRW_UPDATE_URL).put("package",APP)
-                .put("schema",1).put("revision",revision).put("code",18).put("version","1.8.0-turnip")
-                .put("minCode",18).put("maxCode",18).put("notes","Synthetic").put("url","")
+                .put("schema",1).put("revision",revision).put("code",19).put("version","1.9.0-turnip")
+                .put("minCode",19).put("maxCode",19).put("notes","Synthetic").put("url","")
                 .put("bytes",APK.length).put("sha256",hash(APK)).put("config",config).put("native",bundle);
     }
 
@@ -102,6 +102,15 @@ public final class UpdateLifecycleTest {
     static void test(Path dir) throws Exception {
         fixtures();
         ReleaseFeed f = sign(payload(7));
+        check(f.backupKeep==5 && f.backupDelay==3);
+        JSONObject custom=payload(7);
+        custom.getJSONObject("config").put("backupKeep",10).put("backupDelaySec",60);
+        ReleaseFeed tuned=sign(custom);
+        check(tuned.backupKeep==10 && tuned.backupDelay==60);
+        custom.getJSONObject("config").put("backupKeep",1);
+        reject(() -> sign(custom));
+        custom.getJSONObject("config").put("backupKeep",5).put("backupDelaySec",61);
+        reject(() -> sign(custom));
         String manifest = Files.writeString(dir.resolve("update.json"),f.raw).toString();
         UpdateTest.main(new String[]{manifest, Files.write(dir.resolve("fixture.apk"),APK).toString()});
         NativeBundleTest.main(new String[]{manifest, Files.write(dir.resolve("fixture.zip"),archive).toString()});
@@ -110,7 +119,7 @@ public final class UpdateLifecycleTest {
         unbound.remove("channel");
         reject(() -> sign(unbound));
         SharedPreferences prefs = preferences();
-        UpdateStore store = new UpdateStore(prefs,APP,18,"1.8.0-turnip");
+        UpdateStore store = new UpdateStore(prefs,APP,19,"1.9.0-turnip");
         NativeUpdates modules = new NativeUpdates(store,dir.toFile(),dir.toFile(),dir.toFile());
         modules.prepare();
         reject(() -> store.accept(sign(payload(7).put("version","wrong"))));
@@ -164,7 +173,7 @@ public final class UpdateLifecycleTest {
         ReleaseFeed third = sign(payload(9));
         store.accept(third);
         modules.activate(third,modules.stage(third,new ByteArrayInputStream(archive),n -> {}));
-        Files.delete(root.resolve("v18-9").resolve(NativeBundle.COMPAT));
+        Files.delete(root.resolve("v19-9").resolve(NativeBundle.COMPAT));
         reject(() -> modules.resolve(false,false));
         check(modules.resolve(false,false).equals(proven));
         InstallerArtifact one = new InstallerArtifact(dir.toFile(),Files.write(dir.resolve("a"),APK).toFile(),f);
@@ -191,7 +200,7 @@ public final class UpdateLifecycleTest {
             Files.write(out.resolve("save.zip"),SaveReviewTest.zip(1,null,SaveReviewTest.B).readAllBytes());
             for (int i=7;i<=9;i++) {
                 JSONObject data = payload(i).put("package","dev.wie.ps4recomp.launchertest")
-                        .put("version","1.8.0");
+                        .put("version","1.9.0");
                 Files.writeString(out.resolve("trial"+i+".json"),envelope(data));
             }
             return;

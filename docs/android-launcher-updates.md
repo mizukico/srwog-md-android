@@ -1,10 +1,23 @@
-# Android launcher 1.8.0
+# Android launcher 1.9.0
 
 ## Updating an existing local build
 
 Install a higher version code with the same package and signing certificate. Do not uninstall or clear storage. The installer keeps the existing app directories. The launcher checks for the existing game files before requesting an archive. A 1.2.0 user needs one manual upgrade to get the updater.
 
 On builds with a configured channel, use 下载运行环境 on the home screen, the game data import screen, the graphics recovery screen or the update panel. Launchers that support shortcuts also show it when the icon is long-pressed. A matching cached update opens directly. Otherwise the launcher checks the signed feed. Choose 离线导入清单 for offline use, then select the matching ZIP. The home screen appears by default. Direct start is opt-in. Recovery still takes priority after failed launches. A notification about a newer APK can be deferred. The automatic check runs before normal import, GPU probing and SDL initialization, at most once per six hours. It has a 1.6 second foreground budget. A slow response can be staged for the next launch. Automatic checking can be disabled. No report is sent by this check.
+
+## Independent backups in 1.9
+
+Upgrade in place first. The APK adds the folder picker, save monitor and recovery UI. The signed configuration can subsequently set `backupKeep` (2–10, default 5) and `backupDelaySec` (2–60, default 3) with `--backup-keep` and `--backup-delay-sec`. Older configurations use the defaults. Neither field grants access to a folder or enables backups.
+
+1. In **存档管理**, choose **选择目录并开启自动备份**. Create a separate folder under Download using the Android picker. Grant access to that folder. An empty folder gets a first backup if complete saves exist.
+2. During play the worker samples save metadata every two seconds. After a quiet interval it stages a ZIP, checks the extracted bytes against the live files and verifies the provider copy before renaming it. A final check after pause is best effort. Force-stopping the app can interrupt it. The destination must support persistent access, listing, reading, writing, renaming and deleting files.
+3. Use **立即备份** and check the timestamp and version list before uninstalling. The rotation applies only to this installation's files. Keep earlier installations' backups or remove them manually. Manual exports and the local undo copy are separate. The ZIP contains saves only. Keep game data separately.
+4. After a reinstall, select the original folder again. Choose a dated version in **查看与恢复备份**, review conflicts and confirm import. An unreadable or altered backup cannot be applied through the version list. Disabling automatic backup leaves existing files in place.
+
+**Saving in game.** In SAVE, tap a different row to select it. Tap the highlighted row, use the action button or press Circle to save immediately. Existing records are overwritten without an extra question. The map save notification follows a detected write to MAPDATA.SAV and accepts no input. Import conflicts, funds edits and Quick Load retain their own confirmations.
+
+**Isolated regression check.** On a disposable emulator, install the Java-only debug and test packages. In the debug app grant access to an empty Download/MoonTest19-7a92714 folder. Run `adb -s SERIAL shell am instrument -w -e phase backup19 dev.wie.ps4recomp.launchertest.test/dev.wie.ps4recomp.LauncherCheck`. Reinstall the debug app from scratch, reselect the folder and restore the latest entry. Check PARMDAT.SAV for byte 7 and MAPDATA.SAV for the MAPC header. This exercises synthetic saves and Android storage only.
 
 ## Launcher and field manual in 1.8
 

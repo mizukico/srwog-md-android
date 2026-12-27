@@ -292,6 +292,7 @@ public class MainActivity extends SDLActivity {
     }
     private TextView cancelKey;
     private MapSaveNotice mapSave;
+    private SaveBackups backups;
     private long reloadStarted=-1;
     private final Runnable reloadTick = new Runnable() {
         public void run() {
@@ -455,6 +456,7 @@ public class MainActivity extends SDLActivity {
         loadAgedMechaSprites();
         buildNativeOverlay();
         mapSave = new MapSaveNotice(this,mainHandler);
+        backups = new SaveBackups(this);
         if (startup.prefs.getBoolean("startPad",false)) {
             toggleVirtualPad();
             updateCoachBar(false);
@@ -491,6 +493,7 @@ public class MainActivity extends SDLActivity {
         startup.foreground(false);
         if (meter != null) meter.stop();
         if (mapSave != null) mapSave.stop();
+        if (backups != null) backups.stop();
         stopReload();
         if (controller != null) controller.clear();
         cancelTacticalInput();
@@ -507,6 +510,7 @@ public class MainActivity extends SDLActivity {
         startup.foreground(true);
         if (meter != null) meter.start();
         if (mapSave != null) mapSave.start();
+        if (backups != null) backups.start();
         if (overlayRoot == null) return;
         mainHandler.removeCallbacks(scenePollTask);
         mainHandler.post(scenePollTask);
@@ -522,6 +526,7 @@ public class MainActivity extends SDLActivity {
         closeStartup.countDown();
         if (meter != null) meter.stop();
         if (mapSave != null) mapSave.stop();
+        if (backups != null) backups.stop();
         stopReload();
         if (controller != null) controller.close();
         cancelTacticalInput();

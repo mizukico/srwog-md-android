@@ -380,9 +380,80 @@ public final class LauncherCheck extends Instrumentation {
         check(!session.auto(gpu).gpuRecovery);
     }
 
+    private void savePicker() throws Exception {
+        StartupActivity activity=settings();
+        try {
+            runOnMainSync(()->{
+                java.util.List<String> events=new java.util.ArrayList<>();
+                SavePicker picker=new SavePicker(activity,()->events.add("enter"),()->events.add("leave"),
+                        (id,index,overwrite)->events.add(id+"/"+index+"/"+overwrite));
+                activity.addContentView(picker,new android.view.ViewGroup.LayoutParams(-1,-1));
+                byte[][] rows={{1,0}, null,null,null, {'1'},{'a'},{}, {'9'},{'b'},{}};
+                picker.showSlots(11,rows);
+                java.util.ArrayList<android.view.View> hits=new java.util.ArrayList<>();
+                picker.findViewsWithText(hits,"b",android.view.View.FIND_VIEWS_WITH_TEXT);
+                check(hits.size()==1);
+                android.view.View row=(android.view.View)hits.get(0).getParent().getParent();
+                check(row.performClick() && events.size()==1 && picker.active());
+                check(row.performClick() && !picker.active());
+                check(events.equals(Arrays.asList("enter","11/2/true","leave")));
+                picker.showSlots(12,rows);
+                picker.key(new android.view.KeyEvent(0,android.view.KeyEvent.KEYCODE_BUTTON_B));
+                check(!picker.active() && events.get(4).equals("12/0/false"));
+                picker.showSlots(13,new byte[][]{{2,0},{'1'},{'a'},{}});
+                picker.key(new android.view.KeyEvent(0,android.view.KeyEvent.KEYCODE_BUTTON_B));
+                check(!picker.active() && events.get(7).equals("13/0/false"));
+                picker.showSlots(14,rows);
+                picker.back();
+                check(!picker.active() && events.get(10).equals("14/-1/false"));
+            });
+        } finally { finishLauncher(activity); }
+    }
+
+    // Opt-in only. Select the empty test folder through DocumentsUI before running.
+    private void backups() throws Exception {
+        String tree=app.getSharedPreferences("save_backups",0).getString("tree","");
+        check(tree.endsWith("MoonTest19-7a92714"));
+        SaveBackups b=new SaveBackups(app);
+        check(b.enabled() && b.list().isEmpty());
+        SaveArchive archive=new SaveArchive(app.getExternalFilesDir(null));
+        check(archive.slots().isEmpty());
+        saves();
+        File sys=new File(archive.current,"SAVEDATA-OMI-SYS");
+        b.enable(false);
+        b.start();
+        check(!b.enabled());
+        b.enable(true);
+        b.start();
+        try {
+            awaitBackups(b,1);
+            String old=archive.backupStamp();
+            Files.write(new File(sys,"MAPDATA.SAV").toPath(),new byte[]{0,0,0,1,77,65,80,67});
+            check(MapSaveNotice.stamp(sys)>0 && !old.equals(archive.backupStamp()));
+        } finally { b.stop(); }
+        awaitBackups(b,2);
+        for (byte i=2;i<=7;i++) {
+            Files.write(new File(sys,"PARMDAT.SAV").toPath(),new byte[]{i});
+            b.backupNow();
+        }
+        check(b.list().size()==5);
+        b.preview(b.list().get(0),archive);
+        check(archive.conflicts==1);
+        archive.discard();
+    }
+
+    private static void awaitBackups(SaveBackups b,int count) throws Exception {
+        for (int i=0;i<60;i++) {
+            if (b.list().size()==count) return;
+            Thread.sleep(250);
+        }
+        throw new AssertionError(b.status());
+    }
+
     private void runPhase() throws Exception {
         app = getTargetContext();
         check("dev.wie.ps4recomp.launchertest".equals(app.getPackageName()));
+        if ("backup19".equals(phase)) { backups(); return; }
         check("https://test.invalid/channel".equals(ReleaseFeed.CHANNEL));
         files = app.getFilesDir();
         session = new StartupSession(app);
@@ -423,6 +494,7 @@ public final class LauncherCheck extends Instrumentation {
                 displayRelay();
                 pinch();
                 frameMeter();
+                savePicker();
                 saves();
                 check(session.prefs.edit().putInt("presentLimit",45).putInt("renderMode",1).commit());
                 session.prepare(new StartupPolicy.Plan("system",true));
@@ -433,7 +505,7 @@ public final class LauncherCheck extends Instrumentation {
                 break;
             case "confirm":
                 check(!store.prefs.getBoolean("hotTrial",false) && "system".equals(session.value("stable")));
-                check(updates.resolve(true,false).getParentFile().getName().equals("v18-7"));
+                check(updates.resolve(true,false).getParentFile().getName().equals("v19-7"));
                 stage(8,true);
                 session.prepare(new StartupPolicy.Plan("system",false));
                 check(!"1".equals(System.getenv("PS4RT_COMPAT")));
@@ -444,12 +516,12 @@ public final class LauncherCheck extends Instrumentation {
                 session.vulkan("synthetic startup failure",true);
                 break;
             case "rollback":
-                check(updates.resolve(false,false).getParentFile().getName().equals("v18-7"));
+                check(updates.resolve(false,false).getParentFile().getName().equals("v19-7"));
                 check(store.prefs.getInt("hotFailed",0)==8);
                 check(stage(9,false).isDirectory());
                 break;
             case "cleanup":
-                check(Arrays.equals(nativeRoot.list(), new String[]{"v18-7"}));
+                check(Arrays.equals(nativeRoot.list(), new String[]{"v19-7"}));
                 check(updates.resolve(true,false).isFile());
                 break;
             default: throw new AssertionError("Unknown phase");

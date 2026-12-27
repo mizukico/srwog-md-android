@@ -10,7 +10,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Android%20ARM64%20(API%2026%2B)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
 [![Graphics](https://img.shields.io/badge/Renderer-Vulkan%20%2B%20Turnip%201.4.370-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.vulkan.org/)
-[![Release](https://img.shields.io/badge/Android-1.8.0%20Launcher-0A66C2?style=flat-square)](#launcher-180)
+[![Release](https://img.shields.io/badge/Android-1.9.0%20Launcher-0A66C2?style=flat-square)](#launcher-190)
 [![APK](https://img.shields.io/badge/APK-Separate%20game%20data-6F42C1?style=flat-square)](#build-a-local-byog-copy)
 [![BYOG](https://img.shields.io/badge/Assets-BYOG%20Only%20(Zero%20Copyrighted%20Data)-D97706?style=flat-square)](#legal--non-commercial-study-disclaimer)
 [![License](https://img.shields.io/badge/License-GPL--2.0-blue?style=flat-square)](LICENSE)
@@ -29,11 +29,15 @@
 <a id="launcher-170"></a>
 <a id="launcher-180"></a>
 
-## 1.8.0 · 启动器与操作指南 / ランチャーと操作ガイド / 런처와 조작 가이드 / Launcher and field manual
+<a id="launcher-190"></a>
+
+## 1.9.0 · 启动器与操作指南 / ランチャーと操作ガイド / 런처와 조작 가이드 / Launcher and field manual
 
 [简体中文](#zh-cn) · [日本語](#ja) · [한국어](#ko) · [English](#en) · [Update protocol](docs/android-launcher-updates.md)
 
-**1.8.0 APK** · 直接覆盖安装，保留数据 · データを消さずに上書きインストール · 기존 앱을 삭제하지 않고 덮어 설치 · Install over the existing app with the same signing key.
+**1.9.0 APK** · 直接覆盖安装，保留数据 · データを消さずに上書きインストール · 기존 앱을 삭제하지 않고 덮어 설치 · Install over the existing app with the same signing key.
+
+**1.9.0 · Save backups** — Open **存档管理 → 选择目录并开启自动备份** and grant access to a dedicated folder under Download. Use **立即备份** and check the latest backup time before uninstalling. After reinstalling, select the same folder and review a version in **查看与恢复备份**. The default is five verified ZIPs per installation. The launcher requires an APK upgrade. [Backup and restore details](docs/android-launcher-updates.md#independent-backups-in-19).
 
 <details>
 <summary>1.4.0 / 1.3.0 · 历史版本 / 以前のバージョン / 이전 버전 / Previous releases</summary>
@@ -128,8 +132,8 @@
 | 菜单与武器 | 地图指令、整备主菜单、战斗行动和武器列表支持整行点击。点其他行只移动高亮，点高亮行相当于按 ○。辅助机体与反击的行动菜单都能直接点选「变更武器」。灰色项目可查看，能否使用由游戏判定。 |
 | 轮盘与整备 | 从画面右侧向内滑动，触发区已向内扩展。上下滑动轮盘可找到「整備操作」，用于切换机体、加减、返回和确认。「跳過演出」向游戏发送 R1＋OPTIONS，支持跳过的剧情才会响应。 |
 | 战斗速度 | 冷启动默认 **1× 常速**，高刷屏按游戏请求的同步间隔限制出帧。轮盘依次切换常速、智能变速、手动 2×。智能模式识别到战斗时会切到 2×。点顶部速度标记即可恢复常速。战斗演出或剧情对话中，单指在画面上按住半秒可持续按下 R1＋○ 快进，松手停止。双指轻点相当于按 ×。 |
-| 过关存档 | **SAVE** 可新建存档或选择已有记录，覆盖前需要再次确认。**LOAD** 按保存时间从新到旧列出关卡。点一行选中，再点高亮行或底部按钮确认。手柄用方向键或左摇杆选择，○ 确认，× 返回。 |
-| 存档与后台 | 点地图空格打开指令，选择中途保存，确认前留意是否会覆盖旧记录。标题画面选 **CONTINUE** 恢复。按 Home 或在轮盘关闭时连按两次返回可切到后台。系统回收进程后需重新读档。 |
+| 过关存档 | **SAVE** 可新建存档或选择已有记录。**LOAD** 按保存时间从新到旧列出关卡。点一行选中，再点高亮行或底部按钮确认。手柄用方向键或左摇杆选择，○ 确认，× 返回。 |
+| 存档与后台 | 点地图空格打开指令，选择中途保存。标题画面选 **CONTINUE** 恢复。按 Home 或在轮盘关闭时连按两次返回可切到后台。系统回收进程后需重新读档。 |
 | 显示 | 轮盘可切换原生 16:9、全屏和智能缩放，启动时沿用上次的画面比例。Android 控件以屏幕分辨率绘制。Adreno 840 使用 Turnip 时场景默认 1080p，可[调整内部分辨率](#resolution)。 |
 
 <a id="ja"></a>
@@ -171,8 +175,8 @@ Vulkan 対応の Android 8.0 以上の ARM64 端末が対象です。ご自身�
 | メニューと武器 | マップコマンド、インターミッションのメインメニュー、戦闘時の行動選択、武器一覧では行のどこでもタップできます。別の行をタップすると選択が移り、選択中の行をタップすると ○ で決定します。援護機と反撃の行動メニューでは「武器変更」を直接タップできます。グレーの武器も詳細を確認できますが、使用条件はゲームに従います。 |
 | コマンドホイール | 画面右側から内側へスワイプします。端から少し離れた場所でも開けます。ホイールを上下に動かして「整備操作」を開くと、機体切替、増減、戻る、決定が使えます。「跳過演出」は R1＋OPTIONS を送り、スキップ可能なイベントを進めます。 |
 | 戦闘速度 | 起動時は **1× 等速** です。高リフレッシュレートの端末でもゲームが指定した同期間隔を守ります。ホイールで等速、自動、手動 2× の順に切り替えます。自動では戦闘を検出すると 2× になります。画面上部の速度表示をタップすると等速に戻ります。戦闘演出や会話中に画面を指1本で0.5秒長押しすると、R1＋○ で早送りします。指を離すと止まります。指2本でタップすると × を押せます。 |
-| クリア後のセーブ | **SAVE** では新規作成か既存のデータを選びます。上書きには確認が必要です。**LOAD** では新しい順に表示されます。行を選び、同じ行か下のボタンをタップして決定します。ゲームパッドでは方向キーか左スティックで選択し、○ で決定、× で戻ります。 |
-| セーブと再開 | マップの空きマスをタップして中断セーブを選び、上書きの有無を確認します。タイトルの **CONTINUE** で再開します。ホームに戻るか、ホイールを閉じて戻るを 2 回押すとバックグラウンドに移ります。OS がプロセスを終了した場合はロードが必要です。 |
+| クリア後のセーブ | **SAVE** では新規作成か既存のデータを選びます。**LOAD** では新しい順に表示されます。行を選び、同じ行か下のボタンをタップして決定します。ゲームパッドでは方向キーか左スティックで選択し、○ で決定、× で戻ります。 |
+| セーブと再開 | マップの空きマスをタップして中断セーブを選びます。タイトルの **CONTINUE** で再開します。ホームに戻るか、ホイールを閉じて戻るを 2 回押すとバックグラウンドに移ります。OS がプロセスを終了した場合はロードが必要です。 |
 | 表示 | 16:9、全画面、スマート表示から選べます。前回の設定は起動時から反映されます。Android の操作パネルは端末の解像度で描画します。Adreno 840 と Turnip の組み合わせでは[内部解像度](#resolution)の初期値は 1080p です。 |
 
 <a id="ko"></a>
@@ -214,8 +218,8 @@ Vulkan을 지원하는 Android 8.0 이상 ARM64 기기가 필요합니다. 정�
 | 메뉴와 무기 | 맵 명령, 인터미션 메인 메뉴, 전투 행동 선택, 무기 목록에서는 행 전체를 탭할 수 있습니다. 다른 행을 탭하면 강조 표시만 이동하고, 강조된 행을 탭하면 ○ 버튼처럼 선택이 확정됩니다. 지원 기체와 반격 행동 메뉴에서 무기 변경을 직접 탭할 수 있습니다. 회색 항목도 살펴볼 수 있으며 사용 가능 여부는 게임에서 결정합니다. |
 | 커맨드 휠 | 화면 오른쪽에서 안쪽으로 스와이프하세요. 가장자리에서 조금 떨어진 곳에서도 열립니다. 휠을 위아래로 밀어 ‘整備操作’를 열면 기체 전환, 수치 조절, 뒤로 가기, 확인 버튼이 나타납니다. ‘跳過演出’은 R1＋OPTIONS를 입력해 건너뛸 수 있는 이벤트를 넘깁니다. |
 | 전투 속도 | 앱을 새로 실행하면 **1× 기본 속도**로 시작합니다. 고주사율 화면에서도 게임이 요청한 동기화 간격을 따릅니다. 휠에서 기본, 자동, 수동 2× 순으로 전환합니다. 자동 모드에서는 전투가 감지되면 2×로 바뀝니다. 상단 속도 표시를 탭하면 기본 속도로 돌아갑니다. 전투 연출이나 대화 중 한 손가락으로 화면을 0.5초간 길게 누르면 R1＋○로 빨리 감습니다. 손을 떼면 멈춥니다. 두 손가락으로 탭하면 × 버튼이 입력됩니다. |
-| 스테이지 클리어 후 저장 | **SAVE**에서 새로 저장하거나 기존 기록을 선택할 수 있습니다. 덮어쓰기 전에 한 번 더 확인합니다. **LOAD**는 최신 저장 순으로 표시됩니다. 행을 선택한 뒤 같은 행이나 아래 버튼을 탭하세요. 게임패드는 방향키나 왼쪽 스틱으로 선택하고 ○로 확인, ×로 돌아갑니다. |
-| 저장과 복귀 | 지도에서 빈칸을 탭하고 중간 저장을 선택하세요. 기존 저장을 덮어쓰는지 확인한 뒤 진행하세요. 타이틀의 **CONTINUE**로 이어 할 수 있습니다. 홈을 누르거나 휠을 닫고 뒤로 가기를 두 번 누르면 앱이 백그라운드로 이동합니다. 시스템이 프로세스를 종료하면 저장 데이터를 불러와야 합니다. |
+| 스테이지 클리어 후 저장 | **SAVE**에서 새로 저장하거나 기존 기록을 선택할 수 있습니다. **LOAD**는 최신 저장 순으로 표시됩니다. 행을 선택한 뒤 같은 행이나 아래 버튼을 탭하세요. 게임패드는 방향키나 왼쪽 스틱으로 선택하고 ○로 확인, ×로 돌아갑니다. |
+| 저장과 복귀 | 지도에서 빈칸을 탭하고 중간 저장을 선택하세요. 타이틀의 **CONTINUE**로 이어 할 수 있습니다. 홈을 누르거나 휠을 닫고 뒤로 가기를 두 번 누르면 앱이 백그라운드로 이동합니다. 시스템이 프로세스를 종료하면 저장 데이터를 불러와야 합니다. |
 | 화면 | 원본 16:9, 전체 화면, 스마트 모드 중 마지막으로 선택한 설정이 시작부터 적용됩니다. Android 조작 버튼은 기기 해상도로 표시됩니다. Adreno 840에서 Turnip을 쓰면 기본 [내부 해상도](#resolution)는 1080p입니다. |
 
 <a id="en"></a>
@@ -257,8 +261,8 @@ A separate process checks system Vulkan features and surface formats before the 
 | Menus and weapons | Tap anywhere along a row in the map commands, main intermission menu, battle actions or weapon list. Tapping another row only moves the highlight. Tap the highlighted row to confirm with ○. Tap Change Weapon in either the support unit or counterattack action menu. You can inspect grey entries. The game determines which ones are available. |
 | Command wheel | Swipe inward from the right side. The wider activation area lets you start away from the system gesture edge. Scroll the wheel to **整備操作** for unit switching, plus/minus, back and confirm. **跳過演出** sends R1 + OPTIONS for events that allow skipping. |
 | Battle speed | Each cold launch starts at **1×**. High-refresh displays respect the game's requested sync interval. The wheel cycles through normal, Smart and manual 2×. Smart switches to 2× when it detects a battle. Tap the speed badge at the top to return to normal. During battle animations and dialogue, hold one finger still for half a second to fast-forward with R1 + ○. Lift to stop. Tap with two fingers to press ×. |
-| Between stages | **SAVE** lets you create a new save or select an existing entry. Overwriting requires confirmation. **LOAD** lists saves newest first. Tap a row to highlight it, then tap it again or use the action button. On a controller, use the D-pad or left stick to navigate, ○ to confirm and × to go back. |
-| Save and resume | Tap an empty tile and choose the mid-stage save command. Check for an overwrite prompt. Select **CONTINUE** at the title screen to resume. Home or two Back presses with the wheel closed send the game to the background. Reload your save if Android ends the process. |
+| Between stages | **SAVE** lets you create a new save or select an existing entry. Activating the highlighted row saves immediately, including when replacing a slot. **LOAD** lists saves newest first. Tap a row to highlight it, then tap it again or use the action button. On a controller, use the D-pad or left stick to navigate, ○ to confirm and × to go back. |
+| Save and resume | Tap an empty tile and choose the mid-stage save command. This replaces the previous mid-stage save. Select **CONTINUE** at the title screen to resume. Home or two Back presses with the wheel closed send the game to the background. Reload your save if Android ends the process. |
 | Display | Choose original 16:9, full screen or smart scaling. The saved aspect ratio applies from startup. Android controls use the screen's native resolution. On Adreno 840 with Turnip, [internal resolution](#resolution) defaults to 1080p. |
 
 <a id="resolution"></a>

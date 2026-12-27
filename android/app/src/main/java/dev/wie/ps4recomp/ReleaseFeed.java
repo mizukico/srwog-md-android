@@ -16,7 +16,7 @@ final class ReleaseFeed {
     static boolean enabled() { return !CHANNEL.isEmpty() && !KEY.isEmpty(); }
     static final int LIMIT = 32768;
     final String raw, name, notes, url, mirror, hash, compatible, system;
-    final int code, revision, min, max, radius, gap;
+    final int code, revision, min, max, radius, gap, backupKeep, backupDelay;
     final long size;
     final NativeBundle bundle;
 
@@ -56,6 +56,8 @@ final class ReleaseFeed {
         JSONObject config = json.getJSONObject("config");
         radius = value(config, "tapRadiusDp", 16, 60);
         gap = value(config, "tapGapMs", 160, 450);
+        backupKeep = config.has("backupKeep") ? value(config,"backupKeep",2,10) : 5;
+        backupDelay = config.has("backupDelaySec") ? value(config,"backupDelaySec",2,60) : 3;
         compatible = config.getString("safeModels");
         system = config.getString("systemModels");
         bundle = json.has("native") ? new NativeBundle(json.getJSONObject("native"), code) : null;

@@ -9,7 +9,7 @@ import java.io.*;
 import java.util.*;
 
 final class PlayerTools {
-    private static final int EXPORT = 621, IMPORT = 622;
+    private static final int EXPORT = 621, IMPORT = 622, TREE = 623;
     private static final int LIGHT = 0xffd8eeff, GOLD = 0xffffcf81;
     private static final String[] ROWS = {"内部分辨率", "各向异性过滤", "画面锐化", "着色器预热", "异步呈现"};
     private static final String[][] LABELS = {{"自动","720p","900p","1080p"},
@@ -18,6 +18,7 @@ final class PlayerTools {
     private final StartupActivity a;
     private final SharedPreferences prefs;
     private final File root;
+    private final SaveBackups backups;
     private String exportSlot;
     private int frameLimit, renderMode;
     private boolean choosingExport;
@@ -40,6 +41,7 @@ final class PlayerTools {
 
     PlayerTools(StartupActivity activity, SharedPreferences settings) {
         a = activity;
+        backups = new SaveBackups(a);
         prefs = settings;
         root = a.getExternalFilesDir(null);
     }
@@ -229,6 +231,25 @@ final class PlayerTools {
 
     private void saves(String message) {
         header("存档管理");
+        a.label("独立备份  ·  "+(backups.enabled()?"已开启":"未开启")+"    "+backups.status(),15,GOLD);
+        a.label("请选择 Download 下新建的专用子目录。重装后重新授权原目录即可找回备份。",13,LIGHT);
+        LinearLayout backupRow=a.row();
+        a.button(backupRow,backups.configured()?"重新选择目录":"选择目录并开启自动备份",true,v->chooseFolder());
+        if (backups.configured()) {
+            a.button(backupRow,backups.enabled()?"关闭自动备份":"开启自动备份",false,v->{
+                if (!a.canUpdate()) return;
+                backups.enable(!backups.enabled());
+                saves(backups.enabled()?"已开启，游戏中存档稳定后自动备份":"已关闭，已有备份保留");
+            });
+            a.label("本次安装保留最近 "+backups.keep()+" 份，手动导出及重装前的文件不轮换。",13,LIGHT);
+            LinearLayout actions=a.row();
+            a.button(actions,"立即备份",false,v->task("正在校验并备份…",()->{
+                if (new SaveArchive(root).slots().isEmpty()) return "尚无完整存档可备份";
+                backups.backupNow();
+                return "已写入独立目录并校验";
+            }));
+            a.button(actions,"查看与恢复备份",false,v->backupList(null));
+        }
         try {
             SaveArchive.recover(root);
             SaveArchive saves = new SaveArchive(root);
@@ -253,6 +274,65 @@ final class PlayerTools {
                         })));
         } catch (IOException e) { a.label("存档目录不可用",15,GOLD); }
         a.button(a.row(), "返回首页", false, v -> a.returnToLauncher());
+    }
+
+    private void chooseFolder() {
+        if (!a.canUpdate()) return;
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        try { a.startActivityForResult(intent,TREE); }
+        catch (ActivityNotFoundException e) { saves("系统目录选择器不可用"); }
+    }
+
+    private void backupList(Uri tree) {
+        if (!a.canUpdate()) return;
+        header("正在检查独立备份目录…");
+        transferring=true;
+        a.worker.execute(()->{
+            List<BackupFolder.Entry> result;
+            String first=null;
+            try {
+                result=tree==null ? backups.list() : backups.connect(tree);
+                if (tree!=null && result.isEmpty() && !new SaveArchive(root).slots().isEmpty()) {
+                    try {
+                        backups.backupNow();
+                        first="已在独立目录创建并校验首份备份";
+                    } catch (IOException | RuntimeException failure) {
+                        first="首份备份未完成，请检查存档、权限和空间后点「立即备份」。请勿卸载。";
+                    }
+                }
+            }
+            catch (IOException | RuntimeException failure) { result=null; }
+            finally { transferring=false; }
+            List<BackupFolder.Entry> entries=result;
+            String message=first;
+            a.runOnUiThread(()->{
+                if (a.isDestroyed() || a.isFinishing() || !a.canUpdate()) return;
+                if (entries==null) { saves("目录不可用，请重新授权可读写的独立子目录"); return; }
+                if (entries.isEmpty()) {
+                    saves(message!=null ? message : "目录内尚无备份。卸载前请先检查「最近备份」时间。");
+                    return;
+                }
+                header("独立备份   /   选择版本预览");
+                a.label("按备份时间从新到旧排列，确认导入前不会修改当前存档。",14,GOLD);
+                java.text.SimpleDateFormat date=new java.text.SimpleDateFormat("yyyy-MM-dd  HH:mm:ss",Locale.ROOT);
+                for (BackupFolder.Entry entry:entries) {
+                    String label=date.format(new Date(entry.timestamp()))+"    ·    "+entry.hash().substring(0,8);
+                    a.button(a.row(),label,false,v->task("正在核对备份…",()->{
+                        SaveArchive candidate=new SaveArchive(root);
+                        try { backups.preview(entry,candidate); pending.offer(candidate); }
+                        catch (IOException | RuntimeException e) {
+                            candidate.discard();
+                            return "备份读取或校验失败，当前存档未改动。请重新授权目录或选择其他备份。";
+                        }
+                        return null;
+                    }));
+                }
+                a.button(a.row(),"返回存档管理",false,v->saves(""));
+            });
+        });
     }
 
     private void pick(int type, String slot) {
@@ -293,6 +373,11 @@ final class PlayerTools {
     }
 
     void result(int request, int code, Intent data) {
+        if (request==TREE) {
+            if (code==Activity.RESULT_OK && data!=null && data.getData()!=null) backupList(data.getData());
+            else if (a.canUpdate()) saves("已取消选择，原备份设置未改变");
+            return;
+        }
         if (request != EXPORT && request != IMPORT) return;
         if (code != Activity.RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
@@ -332,7 +417,7 @@ final class PlayerTools {
         a.label("新存档 " + add + " 个  ·  同名 " + s.conflicts + " 个" +
                 (s.hasSystem() ? "  ·  包含系统档" : ""),16,LIGHT);
         if (s.conflicts > 0) a.label("将覆盖的同名存档（选择覆盖时）\n" + s.conflictNames(), 13, LIGHT);
-        a.label("导入前自动备份当前存档，仅保留最近一次备份",14,GOLD);
+        a.label("导入前保留一份本机回退备份，独立目录的备份不受影响",14,GOLD);
         if (add > 0) a.button(a.row(), "仅导入新存档", true, v -> apply(s,false));
         if (s.conflicts > 0) a.button(a.row(), "导入并覆盖同名存档", false, v ->
                 confirm("确认覆盖？","将替换 " + s.conflicts + " 个同名存档，其他存档保留。", () -> apply(s,true)));

@@ -2,6 +2,7 @@ package dev.wie.ps4recomp;
 
 import java.io.*;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 import java.security.*;
 import java.util.zip.*;
@@ -175,6 +176,59 @@ final class SaveArchive {
                 }
             }
         }
+    }
+
+    // The game does not take the Java transaction lock. Only publish a complete
+    // ZIP if every exported file still matches its live counterpart after staging.
+    void exportStable(File zip, String expected) throws IOException {
+        if (expected.isEmpty() || !expected.equals(backupStamp())) throw new Changed();
+        try (OutputStream out = new FileOutputStream(zip)) { exportZip(out,null); }
+        File scratch = Files.createTempDirectory(zip.getParentFile().toPath(),"verify-").toFile();
+        try {
+            SaveArchive check = new SaveArchive(scratch);
+            try (InputStream in = new FileInputStream(zip)) { check.preview(in); }
+            try {
+                for (String name : check.incoming) {
+                    if (!snapshot(new File(current,name)).equals(check.staged.get(name))) throw new Changed();
+                }
+                if (!expected.equals(backupStamp())) throw new Changed();
+            } finally { check.discard(); }
+        } finally { remove(scratch); }
+    }
+
+    // Cheap change detection between writes. Full content checks only run when staging.
+    String backupStamp() throws IOException {
+        if (Files.notExists(current.toPath())) return "";
+        File[] entries = current.listFiles(f -> f.getName().matches(SLOT));
+        if (entries == null) throw new IOException();
+        Arrays.sort(entries);
+        MessageDigest digest;
+        try { digest = MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException e) { throw new IOException(e); }
+        int count = 0;
+        for (File slot : entries) {
+            if (Files.isSymbolicLink(slot.toPath()) || !slot.isDirectory()) throw new IOException();
+            // Reuse attributes from the walk instead of stat-ing each file again.
+            SortedMap<String,BasicFileAttributes> files = new TreeMap<>();
+            Files.walkFileTree(slot.toPath(), EnumSet.noneOf(FileVisitOption.class), 3,
+                    new SimpleFileVisitor<Path>() {
+                @Override public FileVisitResult visitFile(Path path,BasicFileAttributes attr) throws IOException {
+                    String name = slot.toPath().relativize(path).toString();
+                    if (!attr.isRegularFile() || !allowed(name) || files.size()>=32) throw new IOException();
+                    files.put(name,attr);
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+            if (files.isEmpty()) continue;
+            if (!valid(slot)) throw new Changed();
+            for (Map.Entry<String,BasicFileAttributes> file : files.entrySet()) {
+                if (++count>2048) throw new IOException();
+                BasicFileAttributes attr=file.getValue();
+                String record=slot.getName()+"/"+file.getKey()+":"+attr.size()+":"+attr.lastModifiedTime()+"\n";
+                digest.update(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        }
+        return count==0 ? "" : Base64.getEncoder().encodeToString(digest.digest());
     }
 
     // The archive is bounded both before and after decompression. Read the

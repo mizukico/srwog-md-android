@@ -72,6 +72,19 @@ int main(void) {
     open_list(ORBIS_SAVE_DATA_DIALOG_TYPE_SAVE, 3);
     CHECK(sceSaveDataDialogClose(NULL) == 0);
     result(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, "");
+    SddSystemMsg *sys = (SddSystemMsg *)(memory + 768);
+    OrbisSaveDataDialogParam p = {.mode = ORBIS_SAVE_DATA_DIALOG_MODE_SYSTEM_MSG,
+                                  .dispType = ORBIS_SAVE_DATA_DIALOG_TYPE_SAVE, .sysMsgParam = (void *)768};
+    for (int msg = SDD_SYS_CONFIRM; msg <= SDD_SYS_OVERWRITE; ++msg) {
+        *sys = (SddSystemMsg){.msgType = msg};
+        CHECK(sdd_open(&guest, &p) == 0 && !sdd_is_picker_locked());
+        CHECK(sceSaveDataDialogUpdateStatus() == ORBIS_COMMON_DIALOG_STATUS_FINISHED);
+        CHECK(g_sdd_result.result == ORBIS_COMMON_DIALOG_RESULT_OK && g_sdd_result.buttonId == SDD_BUTTON_YES);
+    }
+    sys->msgType = SDD_SYS_PROGRESS;
+    CHECK(sdd_open(&guest, &p) == 0 && !sdd_is_picker_locked());
+    CHECK(sceSaveDataDialogUpdateStatus() == ORBIS_COMMON_DIALOG_STATUS_RUNNING);
+    CHECK(sceSaveDataDialogClose(NULL) == 0);
     CHECK(sceSaveDataDialogTerminate() == 0);
     puts("Save picker checks passed");
 }

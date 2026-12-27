@@ -28,6 +28,8 @@ def main():
     p.add_argument('--safe-models', default='')
     p.add_argument('--system-models', default='')
     p.add_argument('--radius', type=int, default=28)
+    p.add_argument('--backup-keep', type=int, default=5)
+    p.add_argument('--backup-delay-sec', type=int, default=3)
     p.add_argument('--gap', type=int, default=260)
     p.add_argument('--min-code', type=int, default=10)
     p.add_argument('--max-code', type=int)
@@ -58,6 +60,7 @@ def main():
     target = urlparse(args.url)
     if not (package == args.package and (not args.url or (target.scheme == 'https' and target.hostname
             and not target.username)) and 0 < args.revision < 2**31 and 0 < len(args.notes) <= 800
+            and 2 <= args.backup_keep <= 10 and 2 <= args.backup_delay_sec <= 60
             and 16 <= args.radius <= 60 and 160 <= args.gap <= 450 and size <= 256*1024**2
             and 1 <= args.min_code <= (args.max_code or int(code)) < 2**31):
         p.error('Invalid package, URL, version bounds or settings')
@@ -65,7 +68,8 @@ def main():
                    minCode=args.min_code, maxCode=args.max_code or int(code), notes=args.notes,
                    bytes=size, sha256=hashlib.sha256(args.apk.read_bytes()).hexdigest(), url=args.url,
                    config=dict(tapRadiusDp=args.radius, tapGapMs=args.gap, safeModels=args.safe_models,
-                               systemModels=args.system_models))
+                               systemModels=args.system_models, backupKeep=args.backup_keep,
+                               backupDelaySec=args.backup_delay_sec))
     if args.bundle:
         u = urlparse(args.bundle_url)
         if (not 1 <= args.bundle_revision < 2**31 or

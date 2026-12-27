@@ -18,6 +18,10 @@ for test in render_profile shader_cache; do
     c++ -std=c++17 "android/native/tests/$test.cpp" -o "$out/$test"
     "$out/$test"
 done
+cc -std=gnu11 -pthread -Ipkg/runtime/core -Ipkg/runtime/modules/libSceMsgDialog \
+    -Ipkg/runtime/modules/libSceSaveData -Ipkg/runtime/modules/libSceSaveDataDialog \
+    android/native/tests/save_picker.c pkg/runtime/modules/libSceMsgDialog/ps4_common_dialog.c -o "$out/save_picker"
+"$out/save_picker"
 cc -std=c11 -I"$out" android/scripts/test_dense_growth.c -o "$out/growth"
 "$out/growth"
 for test in startup dense; do

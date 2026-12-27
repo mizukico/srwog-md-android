@@ -97,9 +97,32 @@ public final class SaveReviewTest {
         a.discard();
         check(root.listFiles(f -> f.getName().startsWith(".moon-transfer-")).length==0);
     }
+    static void backup(File root) throws Exception {
+        SaveArchive s=new SaveArchive(root);
+        check(s.backupStamp().isEmpty());
+        install(root,1,A);
+        install(root,2,B);
+        String old=s.backupStamp();
+        byte[] map={0,0,0,1,77,65,80,67};
+        Files.write(s.current.toPath().resolve(B+"/MAPDATA.SAV"),map);
+        File zip=new File(root,"test.zip");
+        try { s.exportStable(zip,old); throw new AssertionError("Accepted changed save"); }
+        catch (SaveArchive.Changed expected) { check(!zip.exists()); }
+        s.exportStable(zip,s.backupStamp());
+        File clean=Files.createDirectory(root.toPath().resolve("clean")).toFile();
+        SaveArchive restored=new SaveArchive(clean);
+        try (InputStream in=new FileInputStream(zip)) {
+            check(restored.preview(in)==2 && restored.conflicts==0);
+            restored.commit(false,false);
+        }
+        check(Arrays.equals(map,Files.readAllBytes(restored.current.toPath().resolve(B+"/MAPDATA.SAV"))));
+        Files.delete(s.current.toPath().resolve(A+"/PARMDAT.SAV"));
+        try { s.backupStamp(); throw new AssertionError("Accepted unfinished slot"); }
+        catch (SaveArchive.Changed expected) { check(restored.slots().size()==2); }
+    }
     public static void main(String[] args) throws Exception {
         Path root=Files.createTempDirectory("save-review");
-        try { test(root.toFile()); }
+        try { test(root.toFile()); backup(Files.createDirectory(root.resolve("backup")).toFile()); }
         finally {
             try (java.util.stream.Stream<Path> paths=Files.walk(root)) {
                 for (Path path:paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(path);
