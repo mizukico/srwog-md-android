@@ -2272,22 +2272,34 @@ static int OGMDNoRadarMapFallbackOn(void) {
         [self deferAction:-2];
         return;
     }
-    // W3244: sample-result routing priority.  With PS4_GNM_TOUCH_MAP_DIRECT=1
-    // in the map scene a pure map tap (map_tap MOVE/CONFIRM, radar-less or
-    // probe-miss PASS, or a cursor-miss BLOCK) is deferred straight to the
-    // engine-state resolver; the classifier action is suppressed, so one tap
-    // has exactly one path.  Non-map menus/dialogue/back/details and genuine
-    // card-panel taps (map_tap_on_ui) fall through to the old code unchanged.
-    if (!_wheelFallback &&
-        ogmd_touch_target_map_route(_target, action, _sceneState == OGMD_SCENE_MAP, OGMDMapDirectOn() != 0) ==
-            OGMD_MAP_TAP_ROUTE_DIRECT) {
-        fprintf(stderr,
-                "[ios-touch] tap map-direct route action=%s menu=%s on_map=%d ui=%d uv=(%d,%d) "
-                "-> defer engine-state direct (W3244 classifier action suppressed)\n",
-                OGMDActionName(action), OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
-                _target->map_tap_on_ui ? 1 : 0, _target->dx, _target->dy);
-        [self deferAction:OGMD_PENDING_MAP_DIRECT];
-        return;
+    // W3244/W3245: sample-result routing priority.  With
+    // PS4_GNM_TOUCH_MAP_DIRECT=1 in the map scene a pure map tap (map_tap
+    // MOVE/CONFIRM, radar-less or probe-miss PASS, or a cursor-miss BLOCK) is
+    // deferred straight to the engine-state resolver; the classifier action
+    // is suppressed, so one tap has exactly one path.  Non-map menus/dialogue/
+    // back/details and genuine card-panel taps (map_tap_on_ui) stay on the old
+    // code below.  W3245: an unaccepted probe (no cursor) on a genuine card
+    // keeps map_tap_on_ui, returns DROP here and is forgotten: no direct
+    // queue, no Circle and no finishAction(PASS) fallthrough.
+    if (!_wheelFallback) {
+        const OgmdMapTapRoute route =
+            ogmd_touch_target_map_route(_target, action, _sceneState == OGMD_SCENE_MAP, OGMDMapDirectOn() != 0);
+        if (route == OGMD_MAP_TAP_ROUTE_DROP) {
+            fprintf(stderr,
+                    "[ios-touch] tap map-direct UI-blocked PASS -> drop "
+                    "(W3245: no direct, no Circle, no finishAction)\n");
+            [self forgetTactical];
+            return;
+        }
+        if (route == OGMD_MAP_TAP_ROUTE_DIRECT) {
+            fprintf(stderr,
+                    "[ios-touch] tap map-direct route action=%s menu=%s on_map=%d ui=%d uv=(%d,%d) "
+                    "-> defer engine-state direct (W3244 classifier action suppressed)\n",
+                    OGMDActionName(action), OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
+                    _target->map_tap_on_ui ? 1 : 0, _target->dx, _target->dy);
+            [self deferAction:OGMD_PENDING_MAP_DIRECT];
+            return;
+        }
     }
     if (action == OGMD_HIT_BLOCK && (_target->on_map || _target->retry_highlight) &&
         _attempts++ < 2) {

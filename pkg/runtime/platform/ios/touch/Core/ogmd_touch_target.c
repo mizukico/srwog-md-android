@@ -760,6 +760,10 @@ static OgmdMapProbeResult map_probe_impl(OgmdTouchTarget *t, int x, int y, bool 
     out.ally_card = ally_card;
     out.enemy_card = enemy_card;
     probe_fill_marks(t, ally_card, enemy_card);
+    // W3245: remember a genuine-card tap position even when no cursor is
+    // accepted (!bc.have or rejected below).  Otherwise the cleared
+    // map_tap_on_ui would let PASS fall through to map direct at a card tap.
+    t->map_tap_on_ui = (ally_card || enemy_card) && inside_card(x, y);
 
     ProbeBestCtx bc;
     memset(&bc, 0, sizeof bc);
@@ -831,10 +835,10 @@ static OgmdMapProbeResult map_probe_impl(OgmdTouchTarget *t, int x, int y, bool 
     out.goal_match = goal_match;
     t->menu = OGMD_MENU_MAP;
     t->on_map = true;
-    // W3244: only the probe's dark-panel + rail card counts as map UI here.
-    // A phantom rail over red ground is not flagged and stays eligible for
-    // the engine-state direct path.
-    t->map_tap_on_ui = (ally_card || enemy_card) && inside_card(x, y);
+    // map_tap_on_ui was already set right after probe_card_flags (W3245), so
+    // it also survives the unaccepted returns above.  Only the probe's
+    // dark-panel + rail card counts as map UI; a phantom rail over red ground
+    // stays eligible for the engine-state direct path.
     t->center_x = chosen.x;
     t->center_y = chosen.y;
     t->radius = chosen.r;
@@ -1006,9 +1010,15 @@ OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached)
 OgmdMapTapRoute ogmd_touch_target_map_route(const OgmdTouchTarget *t, int action,
                                             bool scene_is_map, bool map_direct_enabled) {
     if (t == NULL || !scene_is_map || !map_direct_enabled) return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
-    // A tap on a genuine card/UI panel (map_tap_on_ui) always stays with the
-    // classifier, for every action and even if the target state is stale.
-    if (t->map_tap_on_ui) return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
+    if (t->map_tap_on_ui) {
+        // W3245: the probe found a genuine card at the tap position but did
+        // not accept a cursor (PASS, menu NONE, on_map false).  Drop it: do
+        // not queue map direct and do not let the overlay run finishAction.
+        if (t->menu == OGMD_MENU_NONE && !t->on_map && action == OGMD_HIT_PASS)
+            return OGMD_MAP_TAP_ROUTE_DROP;
+        // Other card/UI-covered actions keep the old classifier path.
+        return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
+    }
     // A map-shaped classifier result: ordinary map_tap or the radar-less
     // probe accepted a cursor.  W3244 suppresses the classifier action for
     // MOVE/CONFIRM, a background PASS, and a pure cursor-miss BLOCK.

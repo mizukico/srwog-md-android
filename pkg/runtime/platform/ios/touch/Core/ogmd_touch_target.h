@@ -204,14 +204,21 @@ OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached)
 // enabled in the gameplay-map scene the classifier must not act on a pure map
 // tap: map MOVE/CONFIRM, a radar-less/probe-miss PASS, and a map BLOCK caused
 // only by a missing cursor are all deferred to the engine-state resolver
-// (OGMD_MAP_TAP_ROUTE_DIRECT).  Everything else keeps the classifier result
-// (OGMD_MAP_TAP_ROUTE_CLASSIFIER): non-map menus, dialogue confirm/back,
-// back/details actions, and taps inside a genuine card panel
-// (map_tap_on_ui), which must not leak through into map direct touch.
-// Flag OFF or scene != map always returns CLASSIFIER.
+// (OGMD_MAP_TAP_ROUTE_DIRECT).  Non-map menus, dialogue confirm/back,
+// back/details actions, and taps inside a genuine card panel (map_tap_on_ui)
+// keep the classifier result (OGMD_MAP_TAP_ROUTE_CLASSIFIER) so they cannot
+// leak through into map direct touch.
+//
+// W3245: the probe can see a genuine card (dark panel + rails) at the tap
+// position even when no cursor is accepted.  It leaves map_tap_on_ui set,
+// action PASS, menu NONE and on_map false; with the flag ON + map scene this
+// state returns OGMD_MAP_TAP_ROUTE_DROP.  The overlay must drop that tap
+// outright: no direct queue, no Circle and no finishAction(PASS) fallthrough.
+// Flag OFF or scene != map always returns CLASSIFIER (old PASS path intact).
 typedef enum OgmdMapTapRoute {
     OGMD_MAP_TAP_ROUTE_CLASSIFIER = 0,
-    OGMD_MAP_TAP_ROUTE_DIRECT = 1
+    OGMD_MAP_TAP_ROUTE_DIRECT = 1,
+    OGMD_MAP_TAP_ROUTE_DROP = 2
 } OgmdMapTapRoute;
 
 OgmdMapTapRoute ogmd_touch_target_map_route(const OgmdTouchTarget *target, int action,

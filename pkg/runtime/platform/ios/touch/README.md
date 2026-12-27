@@ -1557,8 +1557,9 @@ action, bool scene_is_map, bool map_direct_enabled)` in
 `OGMD_MAP_TAP_ROUTE_CLASSIFIER` / `OGMD_MAP_TAP_ROUTE_DIRECT`:
 
 - flag OFF, NULL target, or `scene_is_map == false` -> CLASSIFIER (old path);
-- flag ON + map scene + `map_tap_on_ui == true` -> CLASSIFIER for every
-  action (a genuine card/UI-covered tap never passes through to map direct);
+- flag ON + map scene + `map_tap_on_ui == true` -> CLASSIFIER for ordinary
+  actions (a genuine card/UI-covered tap never passes through to map direct);
+  the W3245 unaccepted-probe card PASS is the one DROP exception (see end);
 - otherwise `menu == OGMD_MENU_MAP && on_map` with action MOVE / CONFIRM /
   PASS / BLOCK -> DIRECT;
 - otherwise `menu == OGMD_MENU_NONE && !on_map && action == PASS` (no radar,
@@ -1625,16 +1626,18 @@ attack-target probe CONFIRM/MOVE/miss; genuine vs phantom card;
 dialogue-window confirm stays classifier; and resolver flag-on hit/miss
 leaving a nonzero legacy cursor untouched with no Circle on miss.
 
-Host result: **PASS 3944 checks, 0 failures** (W3227 2442 baseline + 1502
-new).  Real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2`:
+Host result after the W3245 follow-up: **PASS 3984 checks, 0 failures**
+(W3227 2442 baseline + W3244 1502 + W3245 40).  Real iPhoneOS 27.1 SDK /
+clang 23.1.4 `-c -O2` at the current tree:
 `ogmd_touch_target.c.o` 85,336 B sha256
-`56580B3B81DC384D09E9B39DF25900A5832A2CB919BBCE452A8253D1DBEF9C67`;
+`04AB5495B0307A9307FA9642DABDC13EA721FE83A3E1BCDB2A701C924931633A`;
 `ogmd_direct_touch.c.o` 29,112 B sha256
 `7F8BFCE852E8391949C708F8E07207B3EC4AC3D44A2D5B98D0330CF771814D58`;
-`OGMDTouchOverlayView.m.o` 269,376 B sha256
-`E06BE64FD8B6025A5EF85656A1CC46C7B838F20490ACFFB27E5719BFC068C83D`;
+`OGMDTouchOverlayView.m.o` 269,624 B sha256
+`C31CEA0FB911B1F3FF1722D8E76E5ECF3D1F6786D490E6644F88F5889DD77841`;
 compiled=3 fails=0 warnings=0.  `go build ./...`, `go vet ./...` and the
-pkg/cli source-selection tests pass.
+pkg/cli source-selection tests pass.  (W3244 commit ce8d95a itself had PASS
+3944 and object hashes `56580B3B…/7F8BFCE8…/E06BE64F…`.)
 
 ### Residual risk
 
@@ -1651,3 +1654,50 @@ guest-direct assumption the old code already made (now via engine-state).
 Double tap still means "confirm the current cursor" and does not first apply
 the first tap's deferred direct movement.  The W3227 risks for view-projection
 0x01047090, plane_y, H dimensions and the in-shim `_fn_0x19de20` call remain.
+
+### W3245 follow-up: unaccepted probe on a genuine card must drop
+
+W3244 set `map_tap_on_ui` only after the probe accepted a cursor.  The probe
+starts with `probe_clear_pass_state()`, so an unaccepted cursor (`!bc.have` or
+rejected: `action == PASS`, `menu == NONE`, `!on_map`) on a real card left
+`map_tap_on_ui == false`; the bare PASS then routed DIRECT (or, if kept
+CLASSIFIER, the overlay's old `finishAction(PASS)` -> `forwardSinglePassTap`
+would still queue the engine-state resolver).  W3245 fixes both halves:
+
+- `map_probe_impl()` now sets
+  `t->map_tap_on_ui = (ally_card || enemy_card) && inside_card(x, y)` right
+  after `probe_card_flags()`, before the `!bc.have` / `!accepted` returns.
+  The same probe dark-panel + rail card gate is used (phantom red-ground card
+  still does not count).  Accepted-cursor card taps are unchanged.
+- `ogmd_touch_target_map_route()` has a third outcome
+  `OGMD_MAP_TAP_ROUTE_DROP = 2`: flag ON + map scene + `map_tap_on_ui` +
+  (`menu == NONE`, `!on_map`, action PASS) -> DROP.  All other card/UI
+  actions stay CLASSIFIER exactly as W3244; flag OFF or `scene != 1` still
+  returns CLASSIFIER so the old PASS path is unchanged when the feature is off.
+- `sampleDidCompleteWithRGBA:` handles DROP before DIRECT: it logs
+  `tap map-direct UI-blocked PASS -> drop (W3245: no direct, no Circle, no
+  finishAction)`, calls `forgetTactical` and returns.  It does not call
+  `deferAction`, `forwardSinglePassTap`, `finishAction` or `finishAction(PASS)`;
+  there is no direct queue and no Circle.  The old probe return (`PASS`) is
+  kept, so with the flag off the probe/PASS behavior is unchanged.
+
+Host tests after W3245: **PASS 3984 checks, 0 failures** (W3244 3944 + 40).
+The W3244 exhaustive table now expects DROP for the one `enabled+scene+ui`
+bare-PASS combination (`direct=5, drop=1`); new section
+`map-route/probe-card-miss-no-leak` covers (a) genuine enemy card with no
+candidate at all (`!bc.have`, `pr.best==0`): action stays PASS, `map_tap_on_ui`
+true, in-card flag-ON route = DROP, flag-off = CLASSIFIER, same frame outside
+the card `map_tap_on_ui=false` route = DIRECT; (b) rejected cursor
+(`best>=16`, `second>=16`, margin<5) on a genuine card: in-card DROP,
+outside-card DIRECT; (c) accepted cursor + genuine card still BLOCK ->
+CLASSIFIER (W3244 path untouched).  W3244's 3944-check baseline stays green.
+`go build ./...`, `go vet ./...` and the pkg/cli source-selection tests pass;
+real iPhoneOS 27.1 SDK compile of the three changed units reports
+compiled=3 fails=0 warnings=0.  Residual risk is unchanged: no device/ObjC
+runtime run; a real card that the existing rail/dark-panel detector misses is
+not flagged; `DROP` is only reachable with the flag on.
+
+Residual W3245 risk: DROP depends on the probe's card evidence itself, so a
+card the existing detector misses still cannot be blocked; accepted-cursor
+card taps intentionally remain on the old classifier path (retry/drop), not
+DROP; no new UI detector or threshold was added.
