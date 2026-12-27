@@ -12,6 +12,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +26,11 @@
 #include "ogmd_virtual_pad.h"
 #include "ogmd_viewport.h"
 #include "ogmd_wheel.h"
+
+// W3244: internal deferred-action sentinel.  It schedules the engine-state
+// map direct queue after the double-tap window, like a normal deferred MOVE,
+// but never calls finishAction() (so no classifier MOVE/CONFIRM can run).
+enum { OGMD_PENDING_MAP_DIRECT = -3 };
 
 static NSString *const OGMDGuideDomain = @"moon_touch_guide_v1";
 static NSString *const OGMDKeyBeaconSeen = @"moon_touch_guide_v1.beacon_seen";
@@ -1801,6 +1807,16 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     if (action == -2) {
         [self cancelTacticalInput];
         [self openRadial];
+    } else if (action == OGMD_PENDING_MAP_DIRECT) {
+        // W3244: the only action for an engine-state map tap.  Queue it after
+        // the double-tap window; never call finishAction() for this tap.
+        const BOOL queued = [self callDirectTouchOnTapAtPoint:_upPoint];
+        fprintf(stderr, "[ios-touch] tap map-direct commit queued=%d (W3244 classifier action suppressed)\n",
+                queued ? 1 : 0);
+        if (!queued)
+            fprintf(stderr,
+                    "[ios-touch] tap map-direct queue rejected -> drop (no Circle, no classifier MOVE/CONFIRM)\n");
+        [self forgetTactical];
     } else if (action >= 0) {
         [self finishAction:action];
     }
@@ -1969,6 +1985,15 @@ static int OGMDTapSampleCaptureOn(void) {
 // shares the same 16-per-run cap and tap_<epoch_ms>.png directory as W3093.
 static int OGMDMapMoveSampleCaptureOn(void) {
     const char *v = getenv("PS4_GNM_TOUCH_MAP_CAPTURE_MOVES");
+    return v != NULL && strcmp(v, "1") == 0;
+}
+
+// W3244: the same exact-"1" gate as ogmd_direct_touch.c's map-direct resolver.
+// When ON, pure map taps bypass the colour classifier's MOVE/CONFIRM/PASS and
+// are deferred to the engine-state path.  Absent/other values keep the old
+// classifier-first behaviour byte-for-byte.
+static int OGMDMapDirectOn(void) {
+    const char *v = getenv("PS4_GNM_TOUCH_MAP_DIRECT");
     return v != NULL && strcmp(v, "1") == 0;
 }
 
@@ -2245,6 +2270,23 @@ static int OGMDNoRadarMapFallbackOn(void) {
     if (_wheelFallback && (!ogmd_touch_target_under_handle(_target) ||
                            (action == OGMD_HIT_BLOCK && !_target->retry_highlight))) {
         [self deferAction:-2];
+        return;
+    }
+    // W3244: sample-result routing priority.  With PS4_GNM_TOUCH_MAP_DIRECT=1
+    // in the map scene a pure map tap (map_tap MOVE/CONFIRM, radar-less or
+    // probe-miss PASS, or a cursor-miss BLOCK) is deferred straight to the
+    // engine-state resolver; the classifier action is suppressed, so one tap
+    // has exactly one path.  Non-map menus/dialogue/back/details and genuine
+    // card-panel taps (map_tap_on_ui) fall through to the old code unchanged.
+    if (!_wheelFallback &&
+        ogmd_touch_target_map_route(_target, action, _sceneState == OGMD_SCENE_MAP, OGMDMapDirectOn() != 0) ==
+            OGMD_MAP_TAP_ROUTE_DIRECT) {
+        fprintf(stderr,
+                "[ios-touch] tap map-direct route action=%s menu=%s on_map=%d ui=%d uv=(%d,%d) "
+                "-> defer engine-state direct (W3244 classifier action suppressed)\n",
+                OGMDActionName(action), OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
+                _target->map_tap_on_ui ? 1 : 0, _target->dx, _target->dy);
+        [self deferAction:OGMD_PENDING_MAP_DIRECT];
         return;
     }
     if (action == OGMD_HIT_BLOCK && (_target->on_map || _target->retry_highlight) &&

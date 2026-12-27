@@ -56,6 +56,11 @@ typedef struct OgmdTouchTarget {
     bool on_map;
     OgmdTouchMenu menu;
     bool retry_highlight;
+    // W3244: the sample tap lies inside a genuine card panel (map_tap's two
+    // card-rail rows, or the probe's dark-panel + rail test).  Such a tap is
+    // map UI, not a cursor miss; the W3244 map-direct priority must leave it
+    // on the classifier path (retry/drop) instead of passing it through.
+    bool map_tap_on_ui;
     int map_best; // W3086 diagnostic: cursor-detection score of the last map tap (0 elsewhere)
     int map_best_radius; // W3108 diagnostic: best candidate's radius even when map_best < 16
                          // (center_x/center_y also keep the best candidate in that case)
@@ -194,6 +199,23 @@ typedef enum OgmdTapPlan {
 
 OgmdTapPlan ogmd_touch_target_plan_after_sample(int action);
 OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached);
+
+// W3244: engine-state map direct-touch priority.  With the map-direct flag
+// enabled in the gameplay-map scene the classifier must not act on a pure map
+// tap: map MOVE/CONFIRM, a radar-less/probe-miss PASS, and a map BLOCK caused
+// only by a missing cursor are all deferred to the engine-state resolver
+// (OGMD_MAP_TAP_ROUTE_DIRECT).  Everything else keeps the classifier result
+// (OGMD_MAP_TAP_ROUTE_CLASSIFIER): non-map menus, dialogue confirm/back,
+// back/details actions, and taps inside a genuine card panel
+// (map_tap_on_ui), which must not leak through into map direct touch.
+// Flag OFF or scene != map always returns CLASSIFIER.
+typedef enum OgmdMapTapRoute {
+    OGMD_MAP_TAP_ROUTE_CLASSIFIER = 0,
+    OGMD_MAP_TAP_ROUTE_DIRECT = 1
+} OgmdMapTapRoute;
+
+OgmdMapTapRoute ogmd_touch_target_map_route(const OgmdTouchTarget *target, int action,
+                                            bool scene_is_map, bool map_direct_enabled);
 
 bool ogmd_touch_target_dialogue_frame(const OgmdTouchTarget *target);
 bool ogmd_touch_target_radar(const OgmdTouchTarget *target);

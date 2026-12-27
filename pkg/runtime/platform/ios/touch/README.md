@@ -1539,3 +1539,115 @@ not walkable; walkability/obstacle legality is not modelled by this
 geometry layer.  (e) The legacy path, colour thresholds and fixed steps are
 untouched; `-Wpointer-sign` on mincore was fixed with an `__APPLE__` cast
 only.
+
+## W3244 - map-direct priority over the colour classifier (default OFF)
+
+W3227 added the engine-state resolver behind the colour classifier's PASS
+fallback.  W3244 turns the same exact-`"1"` flag
+(`PS4_GNM_TOUCH_MAP_DIRECT=1`) into the map-scene priority: when it is on,
+the classifier's map MOVE/CONFIRM, its radar-less/probe-miss PASS, and a
+cursor-miss BLOCK must not act first or swallow the tap.  Absent/any other
+value keeps the old r014/r015 behaviour unchanged.
+
+### Pure routing decision
+
+`OgmdMapTapRoute ogmd_touch_target_map_route(const OgmdTouchTarget *t, int
+action, bool scene_is_map, bool map_direct_enabled)` in
+`Core/ogmd_touch_target.c` returns exactly one of
+`OGMD_MAP_TAP_ROUTE_CLASSIFIER` / `OGMD_MAP_TAP_ROUTE_DIRECT`:
+
+- flag OFF, NULL target, or `scene_is_map == false` -> CLASSIFIER (old path);
+- flag ON + map scene + `map_tap_on_ui == true` -> CLASSIFIER for every
+  action (a genuine card/UI-covered tap never passes through to map direct);
+- otherwise `menu == OGMD_MENU_MAP && on_map` with action MOVE / CONFIRM /
+  PASS / BLOCK -> DIRECT;
+- otherwise `menu == OGMD_MENU_NONE && !on_map && action == PASS` (no radar,
+  probe miss) -> DIRECT;
+- everything else (any other menu: action/forecast/weapon/status/unit/
+  command/scenario/difficulty/title/intermission/question; bottom-dialogue
+  CONFIRM with menu NONE; BACK/DETAILS; inconsistent state) -> CLASSIFIER.
+
+`OgmdTouchTarget` has one new field, `bool map_tap_on_ui` (W3244).  It means
+"this sample tap lands inside a genuine card/UI panel", not "a cursor was
+found".  `ogmd_touch_target_tap()` resets it; `map_tap()` sets
+`card && inside_card(tx, ty)` right after computing the two existing card
+rail rows (before its `best < 16` early return, so a cursor miss on a card
+is still UI); `probe_clear_pass_state()` resets it; the probe sets
+`(ally_card || enemy_card) && inside_card(x, y)` after accepting a cursor.
+Probe cards still require the dark panel plus rails, so the phantom
+red-ground "card" does not block (and stays eligible for map direct).
+`map_tap` keeps its old rail-only card definition, exactly the same inputs
+that already decided its card BLOCK; no threshold changed.
+
+`sampleDidCompleteWithRGBA:` in `OGMDTouchOverlayView.m` consults the pure
+route after the wheel/handle block and before the BLOCK-retry and
+`plan_after_sample` branch.  On DIRECT it logs
+`tap map-direct route ...` and calls `deferAction:OGMD_PENDING_MAP_DIRECT`
+(the internal sentinel `-3`), then returns, so the classifier's
+MOVE/CONFIRM is never handed to `finishAction:`.  The deferral uses the same
+first-up + 260 ms tap-sequence deadline as a normal single-tap MOVE;
+`commitSingle` handles the sentinel by calling
+`callDirectTouchOnTapAtPoint:_upPoint` once, logging
+`tap map-direct commit queued=...`, then `forgetTactical`.  If the direct
+queue rejects, it logs `tap map-direct queue rejected -> drop (no Circle, no
+classifier MOVE/CONFIRM)` and does nothing else.  A double tap still cancels
+the pending sentinel through the existing `singleGen`/`forgetTactical`
+second-tap CIRCLE path; the first tap does not queue direct before the
+double-tap window closes.  `_confirmTile`/recheck is only set by the old
+classifier MOVE path and is untouched.
+
+### Resolver priority
+
+`ogmd_direct_touch.c` keeps the W3227 map-direct branch first in the neutral
+map path.  With the flag on and the state snapshot/plan failing, it now logs
+`MAP_DIRECT miss ...` plus `W3244: no legacy cursor fallback` and returns
+`TAP_RESOLVE_REJECT`; it never falls through to the old GPU-only
+`0x1037b320` cursor read/CAS-teleport (a second map path) and never sends a
+Circle.  Branch A/B/C (intermission/tactical menu jumps), the `gy >= 0.72`
+dialogue safe-zone, and all non-map resolver behaviour are unchanged; with
+the flag off the legacy path is byte-for-byte the old one.
+
+### Host coverage (W3244)
+
+`test_touch_core.c` new sections (workspace harness, not part of the app
+target): `map-route/gate-and-map-actions`, `map-route/ui-card-and-nonmap`,
+`map-route/exhaustive-single-result`, `map-route/radar-map-color-results`,
+`map-route/radar-card-ui-block`, `map-route/radar-less-attack-probe`,
+`map-route/genuine-card-vs-phantom-card`,
+`map-route/dialogue-confirm-stays-classifier`, and
+`map-direct/flag-on-authoritative`.  They cover: flag OFF/scene gate;
+MOVE/CONFIRM/PASS/cursor-miss BLOCK -> DIRECT only when enabled; every other
+menu + dialogue CONFIRM + BACK/DETAILS -> CLASSIFIER; exhaustive
+13x2x6x2x2x2 combination table with exactly one route each; radar-visible
+synthetic cursor MOVE/CONFIRM and cursor-miss BLOCK; radar card occlusion
+(with and without a detected cursor) with `map_tap_on_ui`; radar-less
+attack-target probe CONFIRM/MOVE/miss; genuine vs phantom card;
+dialogue-window confirm stays classifier; and resolver flag-on hit/miss
+leaving a nonzero legacy cursor untouched with no Circle on miss.
+
+Host result: **PASS 3944 checks, 0 failures** (W3227 2442 baseline + 1502
+new).  Real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2`:
+`ogmd_touch_target.c.o` 85,336 B sha256
+`56580B3B81DC384D09E9B39DF25900A5832A2CB919BBCE452A8253D1DBEF9C67`;
+`ogmd_direct_touch.c.o` 29,112 B sha256
+`7F8BFCE852E8391949C708F8E07207B3EC4AC3D44A2D5B98D0330CF771814D58`;
+`OGMDTouchOverlayView.m.o` 269,376 B sha256
+`E06BE64FD8B6025A5EF85656A1CC46C7B838F20490ACFFB27E5719BFC068C83D`;
+compiled=3 fails=0 warnings=0.  `go build ./...`, `go vet ./...` and the
+pkg/cli source-selection tests pass.
+
+### Residual risk
+
+No device or ObjC runtime run: the priority policy and its pure host coverage
+are verified, UIKit call order is SDK-compiled only.  `map_tap_on_ui` reuses
+the classifier's existing card evidence: a real card the old detector fails
+to see (rails missing) would still be treated as a cursor miss and could go
+direct, and map_tap's normal path only has the rail rows (the probe has the
+dark-panel check).  Conversely a rail false positive keeps that tap on the
+old classifier path (never widens the false-touch surface).  Non-map menus are protected only
+when the classifier sets a non-MAP menu; an unrecognized non-map surface that
+returns bare PASS is treated as map background, which is the same PASS ->
+guest-direct assumption the old code already made (now via engine-state).
+Double tap still means "confirm the current cursor" and does not first apply
+the first tap's deferred direct movement.  The W3227 risks for view-projection
+0x01047090, plane_y, H dimensions and the in-shim `_fn_0x19de20` call remain.

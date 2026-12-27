@@ -398,6 +398,10 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
     // ogmd_touch_target_tap() calls map_tap() only when radar() is true; keep
     // the radar-visible state explicit for the W3194 circular HUD guard.
     const bool radar_visible = ogmd_touch_target_radar(t);
+    // W3244: keep the tap-position UI test even for the best<16 BLOCK below.
+    // map_tap_on_ui means "this sample tap lands on a genuine card panel", not
+    // "a cursor was found"; W3244 routing never sends such a tap to map direct.
+    t->map_tap_on_ui = card && inside_card(tx, ty);
     for (int i = 0; i < W * H; ++i) {
         if (card && inside_card(i % W, i / W)) {
             t->marks[i] = 0;
@@ -720,6 +724,7 @@ static void probe_clear_pass_state(OgmdTouchTarget *t) {
     t->retry_highlight = false;
     t->on_map = false;
     t->menu = OGMD_MENU_NONE;
+    t->map_tap_on_ui = false;
     t->dx = t->dy = 0;
     t->center_x = t->center_y = t->radius = 0;
     t->map_best = 0;
@@ -826,6 +831,10 @@ static OgmdMapProbeResult map_probe_impl(OgmdTouchTarget *t, int x, int y, bool 
     out.goal_match = goal_match;
     t->menu = OGMD_MENU_MAP;
     t->on_map = true;
+    // W3244: only the probe's dark-panel + rail card counts as map UI here.
+    // A phantom rail over red ground is not flagged and stays eligible for
+    // the engine-state direct path.
+    t->map_tap_on_ui = (ally_card || enemy_card) && inside_card(x, y);
     t->center_x = chosen.x;
     t->center_y = chosen.y;
     t->radius = chosen.r;
@@ -863,6 +872,7 @@ int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) 
     t->on_map = false;
     t->menu = OGMD_MENU_NONE;
     t->retry_highlight = false;
+    t->map_tap_on_ui = false;
     t->radius = 0;
     t->map_best = 0;
     t->map_best_radius = 0;
@@ -989,6 +999,33 @@ OgmdTapPlan ogmd_touch_target_plan_after_sample(int action) {
 
 OgmdTapPlan ogmd_touch_target_plan_after_move_recheck(bool on_map, bool reached) {
     return (on_map && reached) ? OGMD_TAP_PLAN_CONFIRM_CIRCLE : OGMD_TAP_PLAN_DROP;
+}
+
+// W3244: pure routing policy between the colour classifier and the
+// engine-state map-direct resolver.  Exactly one route is returned.
+OgmdMapTapRoute ogmd_touch_target_map_route(const OgmdTouchTarget *t, int action,
+                                            bool scene_is_map, bool map_direct_enabled) {
+    if (t == NULL || !scene_is_map || !map_direct_enabled) return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
+    // A tap on a genuine card/UI panel (map_tap_on_ui) always stays with the
+    // classifier, for every action and even if the target state is stale.
+    if (t->map_tap_on_ui) return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
+    // A map-shaped classifier result: ordinary map_tap or the radar-less
+    // probe accepted a cursor.  W3244 suppresses the classifier action for
+    // MOVE/CONFIRM, a background PASS, and a pure cursor-miss BLOCK.
+    if (t->menu == OGMD_MENU_MAP && t->on_map) {
+        if (action == OGMD_HIT_MOVE || action == OGMD_HIT_CONFIRM || action == OGMD_HIT_PASS ||
+            action == OGMD_HIT_BLOCK)
+            return OGMD_MAP_TAP_ROUTE_DIRECT;
+        return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
+    }
+    // No menu and no map cursor was recognized: the radar-less / probe-miss
+    // PASS case.  It was already intended for guest direct touch; route it
+    // through the engine-state resolver directly.
+    if (t->menu == OGMD_MENU_NONE && !t->on_map && action == OGMD_HIT_PASS)
+        return OGMD_MAP_TAP_ROUTE_DIRECT;
+    // Every other menu, dialogue confirm, BACK/DETAILS, or a stale/inconsistent
+    // target state keeps the old classifier path.
+    return OGMD_MAP_TAP_ROUTE_CLASSIFIER;
 }
 
 // --- cursor arrival verification ------------------------------------------

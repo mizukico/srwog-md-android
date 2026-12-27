@@ -697,6 +697,11 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         }
         touch_diag("MAP_DIRECT miss gx=%.4f gy=%.4f reason=%s", gx, gy,
                    state_ok ? "raycast_or_cell" : state.error);
+        // W3244: with the flag on the engine-state path is the only map
+        // path.  Never fall through to the legacy GPU-cursor read/teleport
+        // (a second path) and never turn the miss into a blind Circle.
+        touch_diag("MAP_DIRECT miss -> drop (W3244: no legacy cursor fallback, no Circle)");
+        return TAP_RESOLVE_REJECT;
     }
 
     CursorPoint cursor;
