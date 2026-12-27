@@ -28,6 +28,8 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include <TargetConditionals.h>
 
+#include "ps4_gnm_vfxdiag.h"
+
 #include <dispatch/dispatch.h>
 #include <dirent.h>
 #include <time.h>
@@ -2582,6 +2584,110 @@ bool OverlapsPendingWrite(uint64_t addr, uint64_t size, GpuWrite* hit = nullptr)
     if (!S.pending_writes.Overlaps(addr, size, hit ? &r : nullptr)) return false;
     if (hit) *hit = GpuWrite{r.addr, r.size, r.epoch};
     return true;
+}
+
+// W3228: default-on, first-hit witnesses for the small-window "same-address reuse" report.
+// Every helper below is observation only: it takes no locks other than the ledger's, changes no
+// state used by rendering and always lets the original path continue unchanged.  The
+// environment switch is read once per process (exact "0" disables).
+bool VfxOn() {
+    static const bool on = ps4gnm_vfxdiag::EnvEnabled();
+    return on;
+}
+
+uint64_t VfxTextHash(const char* s) {
+    uint64_t h = 1469598103934665603ull;
+    for (; s && *s; ++s) h = (h ^ (uint8_t)*s) * 1099511628211ull;
+    return h;
+}
+
+void VfxEmit(ps4gnm_vfxdiag::Kind kind, uint64_t address, const char* what,
+             const ps4gnm_vfxdiag::Site* site = nullptr) {
+    char line[768];
+    ps4gnm_vfxdiag::FormatNote(line, sizeof line, kind, address, what,
+                               site ? *site : ps4gnm_vfxdiag::ThreadSite());
+    fprintf(stderr, "%s\n", line);
+}
+
+// A lookup that still has no layout check (G6/G7 residual/G8/G9/G11).  Only the first hit per
+// (site, address, format) is printed; the periodic [gnm-vfx] summary keeps lifetime counts.
+void VfxBlind(const char* site, uint64_t address, id<MTLTexture> t) {
+    if (!VfxOn() || !t) return;
+    if (!ps4gnm_vfxdiag::GlobalLedger().Admit(ps4gnm_vfxdiag::BlindLookup, address, VfxTextHash(site),
+                                              (uint64_t)t.pixelFormat))
+        return;
+    char what[256];
+    snprintf(what, sizeof what, "site=%s target=%zux%zu mtl=%lu type=%lu", site, (size_t)t.width,
+             (size_t)t.height, (unsigned long)t.pixelFormat, (unsigned long)t.textureType);
+    VfxEmit(ps4gnm_vfxdiag::BlindLookup, address, what);
+}
+
+// Depth target read as a color image (DepthCompanion) or through its stencil-plane view.
+// Called after the existing layout/authority lookup has succeeded; this adds no check.
+void VfxDepthRead(const ImageDesc& img, id<MTLTexture> dt, bool stencil_plane) {
+    if (!VfxOn() || !dt) return;
+    const ps4gnm_vfxdiag::Kind kind =
+        stencil_plane ? ps4gnm_vfxdiag::StencilPlane : ps4gnm_vfxdiag::DepthCompanion;
+    const uint64_t a = ((uint64_t)img.width << 32) | img.height;
+    const uint64_t b = ((uint64_t)(uint32_t)img.dfmt << 32) | (uint32_t)img.nfmt;
+    if (!ps4gnm_vfxdiag::GlobalLedger().Admit(kind, img.address, a, b)) return;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    char what[320];
+    snprintf(what, sizeof what,
+             "t#=%ux%u f=%u/%u tile=%u pitch=%u s=%u depth=%zux%zu mtlfmt=%lu dtypes=%lu",
+             img.width, img.height, (uint32_t)img.dfmt, (uint32_t)img.nfmt, (uint32_t)sd.tile_mode, sd.pitch,
+             (uint32_t)img.num_samples, (size_t)dt.width, (size_t)dt.height,
+             (unsigned long)dt.pixelFormat, (unsigned long)dt.textureType);
+    VfxEmit(kind, img.address, what);
+}
+
+// Sampled mip chain assembled from per-level render targets (MipChainFor / SingleMipTarget).
+void VfxMipRead(const ImageDesc& img, id<MTLTexture> t, bool volume) {
+    if (!VfxOn() || !t) return;
+    const uint64_t a = ((uint64_t)img.width << 32) | img.height;
+    const uint64_t b = ((uint64_t)img.num_levels << 32) | (volume ? 1u : 0u);
+    if (!ps4gnm_vfxdiag::GlobalLedger().Admit(ps4gnm_vfxdiag::MipChain, img.address, a, b)) return;
+    char what[256];
+    snprintf(what, sizeof what,
+             "t#=%ux%u f=%u/%u tile=%u levels=%u view=%u target=%zux%zu mtl=%lu mip=%lu type=%lu volume=%u",
+             img.width, img.height, (uint32_t)img.dfmt, (uint32_t)img.nfmt, (uint32_t)img.tile_mode,
+             img.num_levels, img.NumViewLevels(), (size_t)t.width, (size_t)t.height,
+             (unsigned long)t.pixelFormat, (unsigned long)t.mipmapLevelCount, (unsigned long)t.textureType,
+             volume ? 1u : 0u);
+    VfxEmit(ps4gnm_vfxdiag::MipChain, img.address, what);
+}
+
+// Vertex/index/indirect buffer range vs pending GPU writes.  The same range is queried at most
+// once per present, so the hot path is a small linear dedupe (<= 64 entries per present) and
+// the pending-write lookup is paid once per distinct buffer, not per draw.  First overlap per
+// (address, size) is printed; later ones only bump the lifetime count in the summary.
+void VfxBufferHazard(const char* which, uint64_t addr, uint64_t size) {
+    if (!VfxOn() || !addr || !size) return;
+    struct Seen {
+        uint64_t present = ~0ull;
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    };
+    static thread_local Seen seen;
+    if (seen.present != S.present_idx) {
+        seen.present = S.present_idx;
+        seen.ranges.clear();
+    }
+    for (const auto& r : seen.ranges)
+        if (r.first == addr && r.second == size) return;
+    if (seen.ranges.size() >= 64) return;
+    seen.ranges.emplace_back(addr, size);
+    GpuWrite hit{};
+    if (!OverlapsPendingWrite(addr, size, &hit)) return;
+    if (ps4gnm_vfxdiag::GlobalLedger().Admit(ps4gnm_vfxdiag::BufferHazard, addr, size, 0)) {
+        char what[256];
+        snprintf(what, sizeof what,
+                 "buffer=%s size=%llu hit=0x%llx+%llu epoch=%llu present=%llu submit=%llu",
+                 which, (unsigned long long)size, (unsigned long long)hit.addr,
+                 (unsigned long long)hit.size, (unsigned long long)hit.epoch,
+                 (unsigned long long)S.present_idx, (unsigned long long)S.submit_idx);
+        const ps4gnm_vfxdiag::Site no_site;
+        VfxEmit(ps4gnm_vfxdiag::BufferHazard, addr, what, &no_site);
+    }
 }
 
 // =====================================================================================
@@ -6022,6 +6128,9 @@ id<MTLBuffer> GmDrawSlot() {
 bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_t>& flat, Binder& b,
                const BindCtx& bc, const gcn_push_data& push, std::string* why) {
     (void)ud;
+    // W3228: label the thread-local draw site set by DrawEncode (no-op while it is inactive).
+    ps4gnm_vfxdiag::ThreadSite().stage = (uint32_t)b.stage;
+    ps4gnm_vfxdiag::ThreadSite().shader = s->code_addr;
     static const bool dumpflat = getenv("PS4_GNM_TRACE_BUFS") != nullptr;
     if (ShouldTrace()) {
         if (dumpflat) {
@@ -6240,12 +6349,15 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
             } else if (id<MTLTexture> dt = StencilPlaneDepth(img)) {
                 // the stencil plane of a depth target, read as an 8-bit integer image
                 tex = [dt newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+                if (tex) VfxDepthRead(img, dt, true);
             } else if (id<MTLTexture> dt = DepthTargetAsColor(img)) {
                 tex = DepthCompanion(dt, false);
                 if (!tex) RLog("depth-as-color", "depth surface 0x%llx sampled as color: no companion",
                                (unsigned long long)img.address);
+                else VfxDepthRead(img, dt, false);
             } else if (id<MTLTexture> mc = MipChainFor(img, false)) {
                 tex = mc;
+                VfxMipRead(img, mc, img.mtl_texture_type == MTLTextureType3D);
             } else {
                 tex = SampleOrderCopy(SampledTexture(img), false);
                 static const bool texdbg3d = getenv("PS4_GNM_TEXDBG3D") != nullptr;
@@ -6280,6 +6392,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
         const MTLTextureType want = ShaderTextureType(ib);
         if (want == MTLTextureType2DMultisample && tex && tex.textureType == MTLTextureType2D) {
             id<MTLTexture> source = S.tex->FindColorTarget(img.address);
+            VfxBlind("eqaa-source", img.address, source);
             auto it = S.eqaa_twin.find((__bridge void*)source);
             if (it != S.eqaa_twin.end()) tex = it->second;
         }
@@ -6462,6 +6575,7 @@ uint32_t DepthSampleOrder(id<MTLTexture> t) {
 // texture of another sample count, copy that depth into t first.
 void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
     id<MTLTexture> sib = S.tex->FindDepthSibling(db, t);
+    VfxBlind("depth-sibling", db.z_read_address, sib);
     if (!sib) return;
     const uint64_t sw = S.depth_last_write[(__bridge void*)sib];
     uint64_t& tw = S.depth_last_write[(__bridge void*)t];
@@ -6496,6 +6610,7 @@ void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
 void SyncStorageToStencil(uint64_t z_addr, id<MTLTexture> src) {
     // the 1x surface (not a 2x twin bound later: SyncDepthSibling copies from the 1x one)
     id<MTLTexture> dt = S.tex->FindDepthTarget(z_addr, 1);
+    VfxBlind("stencil-sync", z_addr, dt);
     if (!dt || dt.sampleCount > 1 || dt.textureType != MTLTextureType2D || !HasStencil(dt.pixelFormat)) return;
     static std::unordered_map<uint32_t, id<MTLRenderPipelineState>>& psos = *new std::unordered_map<uint32_t, id<MTLRenderPipelineState>>;
     static __strong id<MTLDepthStencilState>& dss = *new __strong id<MTLDepthStencilState>(nil);
@@ -6542,6 +6657,7 @@ void SyncStorageToStencil(uint64_t z_addr, id<MTLTexture> src) {
 void SyncR32fToDepth(uint64_t addr, id<MTLTexture> src) {
     if (src.pixelFormat != MTLPixelFormatR32Float || src.sampleCount > 1) return;
     id<MTLTexture> dt = S.tex->FindDepthTarget(addr, 1); // the 1x surface, as above
+    VfxBlind("r32f-sync", addr, dt);
     if (!dt || dt.textureType != MTLTextureType2D) return;
     __strong id<MTLRenderPipelineState>& pso = S.depth_from_color_psos[(uint32_t)dt.pixelFormat];
     if (!pso && S.util_lib) {
@@ -7150,6 +7266,7 @@ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) 
             // A Metal texture2d_ms cannot alias a 1x render target. Spread its value to
             // every sample before binding it to the multisample shader.
             id<MTLTexture> src = S.tex->FindColorTarget(img.address);
+            VfxBlind("companion-hazard-color", img.address, src);
             if (src && src.textureType == MTLTextureType2D && src.width == img.width && src.height == img.height) {
                 id<MTLTexture> twin = EqaaTwin(src, 2);
                 if (twin) {
@@ -7158,7 +7275,9 @@ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) 
                 }
             }
         } else if (img.num_samples > 1) {
-            SampleOrderCopy(S.tex->FindColorTarget(img.address), true);
+            id<MTLTexture> src = S.tex->FindColorTarget(img.address);
+            VfxBlind("sample-order-color", img.address, src);
+            SampleOrderCopy(src, true);
         } else {
             ImageDesc mc = img; // MipChainFor changes it
             MipChainFor(mc, true);
@@ -7603,13 +7722,17 @@ static bool ImageHitsAttachment(const PassKey& pass, uint64_t address, uint64_t 
     }
     if (!S.tex) return false;
     if (pass.depth) {
-        if (id<MTLTexture> dt = S.tex->FindDepthTarget(address))
+        if (id<MTLTexture> dt = S.tex->FindDepthTarget(address)) {
+            VfxBlind("hazard-depth", address, dt);
             if (SameTextureOrView(dt, pass.depth)) return true;
+        }
     }
     if (any_color) {
-        if (id<MTLTexture> ct = S.tex->FindColorTarget(address))
+        if (id<MTLTexture> ct = S.tex->FindColorTarget(address)) {
+            VfxBlind("hazard-color", address, ct);
             for (int c = 0; c < 8; ++c)
                 if (pass.color[c] && SameTextureOrView(ct, pass.color[c])) return true;
+        }
     }
     return false;
 }
@@ -14037,6 +14160,16 @@ void DrawEncode(DrawRec& r) {
     const uint32_t* const vs_ud = r.vs_ud;
     const uint32_t* const ps_ud = r.ps_ud;
     const bool indirect = args.indirect_addr != 0;
+    // W3228: accepted-alias witnesses emitted by BindStage carry this draw's stage/shader/RT/
+    // viewport.  Inactive outside DrawEncode; the scope resets it on every return path.
+    ps4gnm_vfxdiag::SiteScope vfx_site;
+    {
+        auto& vsite = ps4gnm_vfxdiag::ThreadSite();
+        vsite.present = S.present_idx;
+        vsite.submit = S.submit_idx;
+        vsite.vs = vs_addr;
+        vsite.ps = ps_addr;
+    }
     char desc[512];
     StageImagesScope images(&r.vs_img, &r.ps_img, nullptr);
     FlushDeferredHleCopies();
@@ -14331,6 +14464,7 @@ void DrawEncode(DrawRec& r) {
         for (uint32_t i = 0; i < vs->attrs.size(); ++i) {
             const gcn_vertex_attrib& a = vs->attrs[i];
             const BufferDesc& bd = r.vtx[i].bd; // read and checked by Draw
+            VfxBufferHazard("vbo", bd.address, bd.size);
             const VertexFormatInfo& vf = r.vtx[i].vf;
             const uint32_t slot = vb_first + i;
             VertexAttr va{};
@@ -14526,6 +14660,12 @@ void DrawEncode(DrawRec& r) {
             }
             ib_len = bytes;
         }
+        if (args.index_base) {
+            const uint64_t isz = args.index_type == 1 ? 4 : 2;
+            const uint64_t n = std::max<uint64_t>(args.count, args.max_index);
+            VfxBufferHazard("ibo", args.index_base, n * isz);
+        }
+        if (indirect) VfxBufferHazard("indirect", args.indirect_addr, args.indexed ? 20 : 16);
         const uint32_t inst = std::max(1u, args.num_instances);
         uint32_t rect_vertices = 0; // the vertices of the complete rectangles
         uint32_t tri_first = 0, tri_slots = 0; // triangles: the captured vertex range's start, the expansion's vertices
@@ -14735,6 +14875,20 @@ void DrawEncode(DrawRec& r) {
             }
         }
 
+        {
+            auto& vsite = ps4gnm_vfxdiag::ThreadSite();
+            vsite.rt0 = rs.color[0].address;
+            vsite.rt_w = key.color[0] ? (uint32_t)key.color[0].width : 0;
+            vsite.rt_h = key.color[0] ? (uint32_t)key.color[0].height : 0;
+            vsite.vp_x = vp.originX;
+            vsite.vp_y = vp.originY;
+            vsite.vp_w = vp.width;
+            vsite.vp_h = vp.height;
+            vsite.sc_x = (int32_t)sc.x;
+            vsite.sc_y = (int32_t)sc.y;
+            vsite.sc_w = (uint32_t)sc.width;
+            vsite.sc_h = (uint32_t)sc.height;
+        }
         const gcn_push_data push = MakePushData(regs);
         BindCtx bc{&regs, 1};
         std::string why;
@@ -14994,6 +15148,16 @@ bool EncodeCs(DispatchRec& r, id<MTLComputePipelineState> pso, MTLSize tg, id<MT
               const GmTextures* tex_in = nullptr) {
     static const bool labels = getenv("PS4_GNM_LABELS") != nullptr;
     const RegSnap& regs = r.regs;
+    // W3228: a compute dispatch's sampled-alias witnesses carry the CS address and frame; the
+    // draw-only RT/viewport fields stay zero (a dispatch has no render target).
+    ps4gnm_vfxdiag::SiteScope vfx_site;
+    {
+        auto& vsite = ps4gnm_vfxdiag::ThreadSite();
+        vsite.present = S.present_idx;
+        vsite.submit = S.submit_idx;
+        vsite.stage = 2; // Compute
+        vsite.shader = r.addr;
+    }
     // profiling aid: one encoder per dispatch, named after the shader
     if (!forced && labels && S.be->OpenEncoder() == GnmEncoder::Compute) S.be->EndEncoder();
     if (!forced) ComputeEncoder();
@@ -16729,6 +16893,13 @@ template <class Describe> void PresentStats(Describe&& describe) {
             any = true;
         }
         fprintf(stderr, "%s%s\n", line, any ? "" : " none");
+        {
+            // W3228: lifetime witness totals, printed with the existing 300-present stats.
+            char vfxsum[1024];
+            ps4gnm_vfxdiag::FormatSummary(vfxsum, sizeof vfxsum, ps4gnm_vfxdiag::GlobalLedger(),
+                                          S.present_idx);
+            fprintf(stderr, "%s\n", vfxsum);
+        }
     }
 }
 
@@ -16772,7 +16943,11 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
         FlushDeferredHleCopies();
         RefreshGuestNewer(addr, nil, false); // a display buffer last written by buffer stores
         id<MTLTexture> src = S.tex->FindColorTarget(addr, width, height);
-        if (!src) src = S.tex->FindColorTarget(addr);
+        VfxBlind("present-exact", addr, src);
+        if (!src) {
+            src = S.tex->FindColorTarget(addr);
+            VfxBlind("present-any", addr, src);
+        }
         if (src && (src.sampleCount > 1 ||
                     (src.textureType != MTLTextureType2D && src.textureType != MTLTextureType2DArray)))
             src = nil;

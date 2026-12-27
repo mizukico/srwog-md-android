@@ -22,12 +22,22 @@
 #include "ps4_gnm_raster_map.h"
 #include "ps4_gnm_texcheck.h"
 #include "ps4_gnm_texalias.h"
+#include "ps4_gnm_vfxdiag.h"
 #include "ps4_hitch.h"
 
 #include <math.h>
 #include <string.h>
 
 #include <algorithm>
+
+namespace ps4gnm_vfxdiag {
+// W3228: one process-wide witness ledger, shared by the texture cache (this file) and the
+// draw binder (ps4_gnm_draw.mm).  Defined outside namespace ps4gnm to match the header.
+Ledger& GlobalLedger() {
+    static Ledger ledger;
+    return ledger;
+}
+} // namespace ps4gnm_vfxdiag
 
 namespace ps4gnm {
 
@@ -4111,6 +4121,54 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         layers = 1;
     }
 
+    // W3228: an accepted same-address Color alias is silent in the old diagnostics (they only
+    // reported layout rejections).  Witness the first occurrence of each (mode, address, T#
+    // signature) with the target's owner/layout fields.  This lambda only formats a line: no
+    // lookup or returned texture changes.
+    static const bool vfx_on = ps4gnm_vfxdiag::EnvEnabled();
+    const auto vfx_alias = [&](Entry* e, uint32_t mode) {
+        if (!vfx_on) return;
+        const uint64_t sign_a = ((uint64_t)width << 32) | height;
+        const uint64_t sign_b = ((uint64_t)img.pixel.mtl_format << 48) ^ ((uint64_t)sd.tile_mode << 32) ^
+                                ((uint64_t)sd.pitch << 8) ^ (uint64_t)levels;
+        if (!ps4gnm_vfxdiag::GlobalLedger().Admit((ps4gnm_vfxdiag::Kind)mode, img.address, sign_a, sign_b))
+            return;
+        ps4gnm_vfxdiag::ColorAliasInfo c;
+        c.address = img.address;
+        c.mode = mode;
+        c.width = width;
+        c.height = height;
+        c.depth = depth;
+        c.layers = layers;
+        c.samples = img.num_samples;
+        c.levels = levels;
+        c.base_level = img.base_level;
+        c.view_levels = img.NumViewLevels();
+        c.dfmt = (uint32_t)img.dfmt;
+        c.nfmt = (uint32_t)img.nfmt;
+        c.tile = (uint32_t)sd.tile_mode;
+        c.pitch = sd.pitch;
+        c.pow2 = sd.is_pow2 ? 1u : 0u;
+        c.alt = sd.alt_tile ? 1u : 0u;
+        c.bank = sd.bank_swizzle;
+        c.bytes = (have_image_layout && image_layout_valid) ? image_layout.total_size : 0;
+        c.target_width = e->width;
+        c.target_height = e->height;
+        c.target_mtl_format = e->mtl_format;
+        c.target_tile = (uint32_t)e->surf.tile_mode;
+        c.target_pitch = e->surf.pitch;
+        c.target_samples = e->samples;
+        c.target_bytes = e->size;
+        c.target_order = e->write_order;
+        c.target_gen = e->generation;
+        c.entries = (uint32_t)entries_.count(img.address);
+        const uint64_t now = use_ns_.load(std::memory_order_relaxed);
+        c.age_ms = (e->last_ns && now > e->last_ns) ? (now - e->last_ns) / 1000000ull : 0;
+        char line[768];
+        ps4gnm_vfxdiag::FormatColorAlias(line, sizeof line, c, ps4gnm_vfxdiag::ThreadSite());
+        fprintf(stderr, "%s\n", line);
+    };
+
     // 0) a volume rendered layer by layer, as PrepareVolume copied it
     if (Entry* e = VolumeSourceLocked(img); e && e->volume && e->volume.depth == img.depth) {
         const uint32_t key = img.pixel.mtl_format ^ ((uint32_t)img.view_swizzle.r << 16) ^
@@ -4125,6 +4183,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                                                               swizzle:ToMTLSwizzle(img.view_swizzle)];
             e->volume_key = key;
         }
+        vfx_alias(e, 3); // ColorVolume
         stats.rt_aliased++;
         return TouchLocked(e), e->volume_view;
     }
@@ -4274,6 +4333,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                                                          swizzle:swz];
                 e->alias_key = key;
             }
+            vfx_alias(e, 0); // ColorView
             return TouchLocked(e), e->alias;
         }
         // different dimensions: copy the overlapping region into a sampled texture, then a newer
@@ -4339,6 +4399,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
             e->alias_generation = e->generation;
             e->alias_key = 0;
         }
+        vfx_alias(e, prefix ? 2u : 1u); // ColorPrefix / ColorCopy
         return TouchLocked(e), e->alias;
     }
 
@@ -5687,6 +5748,30 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
             c->surf.layers, c->surf.layers};
         return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
     };
+    // W3228: storage T# reusing a cached GPU-owned Color target.  A storage image is GPU-owned
+    // from the first bind onward; reuse with another format is a view of that target.  Witness
+    // the first (address, T#) so a storage/stencil candidate is distinguishable from a sampled
+    // Color accept.  Formatting only: the reuse decision itself is unchanged.
+    const auto vfx_storage = [&](Entry* e) {
+        static const bool enabled = ps4gnm_vfxdiag::EnvEnabled();
+        if (!enabled) return;
+        if (!ps4gnm_vfxdiag::GlobalLedger().Admit(ps4gnm_vfxdiag::StorageReuse, img.address,
+                                                   ((uint64_t)width << 32) | height,
+                                                   (uint64_t)img.pixel.mtl_format))
+            return;
+        char what[256];
+        snprintf(what, sizeof what,
+                 "t#=%ux%u f=%u/%u tile=%u pitch=%u s=%u target=%ux%u mtl=%u tile=%u pitch=%u "
+                 "order=%llu gen=%llu",
+                 width, height, (uint32_t)img.dfmt, (uint32_t)img.nfmt, (uint32_t)sd.tile_mode, sd.pitch,
+                 (uint32_t)img.num_samples, e->width, e->height, e->mtl_format,
+                 (uint32_t)e->surf.tile_mode, e->surf.pitch, (unsigned long long)e->write_order,
+                 (unsigned long long)e->generation);
+        char line[640];
+        ps4gnm_vfxdiag::FormatNote(line, sizeof line, ps4gnm_vfxdiag::StorageReuse, img.address, what,
+                                    ps4gnm_vfxdiag::ThreadSite());
+        fprintf(stderr, "%s\n", line);
+    };
     if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
         const Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
         const auto newest_aliasable = [&](const Entry* c) {
@@ -5715,6 +5800,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
             e->generation++;
             GpuWroteLocked(e); // stored to: earlier buffer writes no longer describe it
             StampWriteLocked(e);
+            vfx_storage(e);
             return TouchLocked(e), e->tex;
         }
         const uint32_t storage_key = img.pixel.mtl_format ^ (0x80000000u) ^ ((uint32_t)e->tex.textureType << 12) ^
@@ -5731,6 +5817,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
             e->generation++;
             GpuWroteLocked(e);
             StampWriteLocked(e);
+            vfx_storage(e);
             return TouchLocked(e), e->alias;
         }
         }
