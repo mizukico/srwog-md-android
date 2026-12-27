@@ -397,6 +397,15 @@ the core limit algorithm or to `ps4_metal_screen.*`):
 W3153 (2026-12-27; radar-less map probe for the attack-target screen; built on
 the W3149 read-only report):
 
+> **Superseded default and probe rules (W3164, below).**  Real 2026-12-27
+> attack frames (52972/53778/54262) showed this default-on probe accepted
+> top-HUD legend white candidates (best 18/20/19 at centers (134,25)/(134,24)/
+> (119,25)) and red-ground enemy candidates, while the real pink-tinted white
+> cursor was not marked.  W3164 changes the switch to **default OFF, opt-in
+> only** (`PS4_GNM_TOUCH_NO_RADAR_MAP=1`) and replaces the probe detector as
+> described in the W3164 section.  The W3153 PASS-sample capture, recheck
+> wiring and diagnostic fields remain.
+
 - **Why**: in the attack/target-selection screen the top-right radar can be
   hidden or tinted, so `radar()` (the four cyan patches at 324/13, 307/32,
   346/33, 325/54) is false.  `ogmd_touch_target_tap()` then returns PASS
@@ -524,3 +533,146 @@ centre changes):
 - **Build**: `OGMDTouchOverlayView.m` and `ogmd_back_tab.c` compile with the
   real iPhoneOS 27.1 SDK / clang 23.1.4, `-target arm64-apple-ios27.0 -c -O2`
   with **no warnings** (2/2 OK).  Not verified on a device in this task.
+
+W3164 (2026-12-27; corrected attack-target probe; opt-in, default OFF):
+
+- **Evidence**: the read-only replay report
+  `_i1_selftest\触屏-攻击态真实抓帧回放-20261227.md` (workspace, W3162)
+  reconstructed the 384x216 classifier input from three real 1920x1080
+  attack-target dumps: 52972 (cursor on own unit), 53778 (white four-arrow
+  cursor), 54262 (enemy red brackets + enemy card).  `radar()` is 0 on all
+  three (`radarCounts` (17,40,32,21)/(17,35,32,21)/(17,35,31,21), first
+  rect 17 <= 23).  The old W3153 probe (re-running W3153 `map_tap` rules)
+  returned false MOVE candidates from the top HUD legend / red danger ground
+  on every frame (best 18/20/19, centers (134,25),(134,24),(119,25)) and
+  would emit bogus d-pad steps.  The real white cursor is pink-tinted by the
+  red ground, e.g. (251,235,232)/(204,188,184), and missed W3108's
+  `b >= r-12`; the salmon ground (210,133,105) filled the old enemy gate.
+  53778 has no card but old `card_rail` set `enemy_card=1` from the red
+  ground (rows 122/181: 75/70 of 78); 52972/54262 have genuine ally/enemy
+  cards (78/78 both rows).
+- **Default OFF / opt-in only (security fix)**: `OGMDNoRadarMapFallbackOn`
+  now calls `ogmd_touch_target_no_radar_probe_enabled(getenv(
+  "PS4_GNM_TOUCH_NO_RADAR_MAP"))`.  Only the exact value `"1"` enables the
+  probe; unset, `"0"`, `"true"`, `"01"` etc. keep the safe old PASS path
+  (no probe call, no bogus d-pad).  The old W3153 semantics ("default ON;
+  only 0 disables") are gone.  `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1` in
+  `Documents/PS4Recomp/diag.env` still captures the initial scene-MAP PASS
+  sample to `tap_<epoch_ms>.png`; with the probe off the log shows
+  `probe=0 probeBest=-1`.  To test the corrected probe set both
+  `PS4_GNM_TOUCH_NO_RADAR_MAP=1` and `PS4_GNM_TOUCH_SAMPLE_CAPTURE=1`.
+- **Separate probe detector, normal map path untouched**: `ogmd_touch_target_tap()`
+  and `map_tap()` are byte-for-byte the W3153/W3108 logic.  The probe uses
+  its own marks only after the ordinary tap returned PASS, scene==MAP and
+  the opt-in switch is 1:
+  - white: `r>80 && r<253 && b>=r-22 && b<=r+34 && |g-r|<18` (blue lower
+    bound relaxed from `r-12` to `r-22`; r ceiling/neutral condition kept),
+    so the measured pink-tinted white cursor marks (53778 five cursor ROIs:
+    0 -> 21/27/29/21/17 pixels; 52972 diamond 4 -> 29; 54262 diamond 0 -> 25);
+  - ally: W3108 cyan gate unchanged (with the ally-card enhancement only
+    when a genuine ally card is found);
+  - enemy: only bright saturated red brackets `r>180 && g<95 && b<100 &&
+    r-g>100` (measured (235,69,66)); salmon ground (207,125,98)/(210,133,105)
+    is not marked.  Real 54262 has 177 such pixels, 102 in the red bracket
+    box; raw old-gate enemy pixels were 19,764 / 20,469 / 15,815 on the three
+    frames;
+  - candidate centre is `middle/W` (the W3153 scan's `center_y`), restricted
+    to `center_y >= 56`: the top HUD legend false candidates sit at y 19..25
+    and are excluded (a synthetic pink cursor at (134,24) yields best=0);
+  - confidence margin: the best candidate must beat every candidate at a
+    different site (`|dx|>6 || |dy|>6`) by at least 5 score points; otherwise
+    PASS.  The candidate at the same cursor yields radius/tilt variants within
+    +/-2 px that are one site.  Measured on the three real frames: 53778
+    best 28 vs second 12 (margin 16); 54262 best 21 vs second 16
+    (margin 5, at the threshold); 52972 start best 14 vs second 8
+    (margin 6);
+  - genuine card evidence for the probe: `card_rail` rows 122 AND 181 plus
+    a dark panel in x38..136,y114..189 (`max(R,G,B)<96` on >= 1/3 of the
+    7524 pixels; measured 52972 ally card 0.670, 54262 enemy card 0.837,
+    53778 phantom red-ground 0.080).  Only genuine cards clear marks in the
+    box and return BLOCK for taps inside it.  53778 `enemy_card` is now false
+    and taps in the old box move normally; 54262/52972 cards still block;
+  - own-unit start cursor: only when no normal candidate reaches 16, the
+    best candidate is an ally 3-corner shape scoring 12..15, is the unique
+    best site with margin >= 5, and has a compact bright warm-white diamond
+    14..28 px directly above it (`probe_diamond_above`: 16..64 warm-white
+    pixels, bbox <= 12x11, centroid x within 4 px; 52972 diamond x209..215,
+    y117..122, 26 px, centroid offset ~21.6 px).  52972 then accepts
+    `(212,141) r14` (score 14, second 8, margin 6) as the start cursor:
+    tapping the real enemy/log point tile (278,101) gives MOVE dx=0,dy=-4
+    (goal (276,102), on the real green enemy at (276,98)); tiles (294,105)
+    and (241,121)/(239,125) give dx=1,dy=-4 and dx=0,dy=-2.  Without the
+    diamond, or with a diamond not above the base, the probe stays PASS.
+- **API and diagnostics**: new
+  `ogmd_touch_target_map_probe_ex(t,x,y,expand)` returns
+  `OgmdMapProbeResult { action, best, second, center_x, center_y, radius,
+  color, accepted, start_cursor, ally_card, enemy_card }`.  The old
+  `ogmd_touch_target_map_probe(..., &probe_best)` wrapper remains for
+  compatibility and reports `.best` (which is 12..15 for an accepted start
+  cursor).  The overlay initial and recheck lines keep
+  `probe= probeBest= radarCounts=` and add
+  `probeSecond= probeMargin= probeStart= probeCard= allyCard= enemyCard=
+  probeCand=(x,y,r)`.  `probe=1` now means the probe accepted; `probeBest=-1`
+  means it was not attempted (switch off).  On a refused probe `probeBest` /
+  `probeSecond` / `probeCand` carry the rejected winner for diagnosis while
+  the target restores the plain PASS state.  `probeMargin = best - second`.
+- **Real-frame replay (new code, scene-MAP tap already PASS)**:
+
+  | frame / tap tile | probe action | best, second, margin | center/radius | start | cards ally/enemy |
+  |---|---|---|---|---|---|
+  | 52972 (278,101) | MOVE dx=0,dy=-4 | 14, 8, 6 | (212,141) r14 | 1 | 1/0 |
+  | 52972 (239,125) | MOVE dx=0,dy=-2 | 14, 8, 6 | (212,141) r14 | 1 | 1/0 |
+  | 52972 (100,150) | BLOCK (genuine ally card) | 14, 8, 6 | (212,141) r14 | 1 | 1/0 |
+  | 53778 (278,101) | MOVE dx=0,dy=-4 | 28, 12, 16 | (222,136) r15 | 0 | 0/0 |
+  | 53778 (241,121) enemy | MOVE dx=0,dy=-1 | 28, 12, 16 | (222,136) r15 | 0 | 0/0 |
+  | 53778 (100,150) old phantom card box | MOVE dx=-3,dy=4 (no BLOCK) | 28, 12, 16 | (222,136) r15 | 0 | 0/0 |
+  | 54262 (239,125) red bracket | CONFIRM | 21, 16, 5 | (239,125) r16 | 0 | 0/1 |
+  | 54262 (241,121) | CONFIRM | 21, 16, 5 | (239,125) r16 | 0 | 0/1 |
+  | 54262 (278,101) | MOVE dx=0,dy=-3 | 21, 16, 5 | (239,125) r16 | 0 | 0/1 |
+  | 54262 (100,150) genuine enemy card | BLOCK | 21, 16, 5 | (239,125) r16 | 0 | 0/1 |
+
+  The normal `map_tap()` on the same frames is unchanged (still best 18/20/19
+  at the HUD false candidates); that is why the probe is a separate opt-in
+  path.  Old 16 real normal-map tap samples: 96 `tap()` point checks (six
+  points x 16 samples) against a HEAD-baseline binary gave 0 differences;
+  their `MAP_TAP action/best/center/radius` also matched exactly.
+- **Tests**: host C **1253 checks, 0 failures** (W3159 1134 + 119 W3164
+  checks).  New sections: `touch-target/no-radar-probe-opt-in`;
+  `probe-pink-white-cursor` (measured colour, old-gate rejection,
+  confirm/MOVE, normal radar path still BLOCK); `probe-red-brackets-vs-ground`
+  (salmon cursor accepted by the untouched normal radar path but ignored by
+  the probe; salmon ground alone PASS; red brackets on ground CONFIRM/MOVE);
+  `probe-hud-false-candidate-excluded` (pink cursor at (134,24) gives PASS
+  best=0; with a play-field cursor it does not disturb the winner);
+  `probe-confidence-margin` (two cursors -> PASS with best==second, target
+  fields cleared); `probe-real-cards-vs-phantom` (salmon box no card/no
+  BLOCK; dark maroon enemy card + dark navy ally card still BLOCK);
+  `probe-own-unit-start` (3 blue base blobs + compact diamond -> MOVE
+  dx=0,dy=-4 to (278,101), CONFIRM on the base centre; base only, diamond
+  only, and mislocated diamond all stay PASS).  Existing W3153 synthetic
+  probe cases were kept, except the old solid-red "enemy_card" fixture now
+  uses a genuine dark maroon card panel (the solid red background no longer
+  creates a probe card).
+- **Build**: regenerated `_i2_touch_gen` from this commit's tree and compiled
+  with real iPhoneOS 27.1 SDK + clang 23.1.4, `-target arm64-apple-ios27.0
+  -c -O2`: `ogmd_touch_target.c` OK 83,832 B; `OGMDTouchOverlayView.m` OK
+  266,656 B; **2/2 OK, 0 warnings**.
+- **Not verified on device / remaining**:
+  - These are offline replays of dump frames captured ~3 s after returning
+    to the foreground (the 2026-12-27 11:17 report was build 2026122607 and
+    contains no tap-time samples).  The next real build with the opt-in
+    switch and capture on must collect tap-instant `tap_*.png` for all three
+    states and nearby pulse phases.
+  - 54262's margin is exactly 5 (21 vs 16).  Any dimmer red bracket frame
+    falls below the margin gate and stays PASS (safe, no false move); if
+    that happens on device the margin/threshold needs more real samples.
+  - 52972's start rule is joint diamond+ally-base evidence from one real
+    frame plus synthetic variants; a brighter/whiter own-unit base (normal
+    16+ cursor) would take the ordinary path, a dimmer or occluded diamond
+    will conservatively PASS.  Real 2702 samples are needed for wider
+    confidence.
+  - Normal `map_tap()` (radar=1) still has its old color gates; the probe
+    changes do not apply there by design.  Only the probe's card test fixes
+    the phantom red-ground card; normal-map card semantics are unchanged.
+  - The probe remains opt-in (default OFF) pending those real tap samples
+    and the main Bot's decision on enabling it by default.

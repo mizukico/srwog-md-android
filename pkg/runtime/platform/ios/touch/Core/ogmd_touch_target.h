@@ -81,18 +81,51 @@ void ogmd_touch_target_set_rgba(OgmdTouchTarget *target, const uint8_t *rgba);
 // initial touch; a re-check of a queued map move must pass false.
 int ogmd_touch_target_tap(OgmdTouchTarget *target, int x, int y, bool expand_cursor);
 
-// W3153: radar-less map probe for the attack-target overlay screen.  The
+// W3153/W3164: radar-less map probe for the attack-target overlay screen.  The
 // caller invokes it only when the ordinary tap() returned PASS while the draw
-// classifier reports scene 1 (>= OGMD_SCENE_MAP); it reuses map_tap() verbatim.
-// A hit requires map_best >= 16 (the ordinary map gate).  On a hit menu=MAP,
-// on_map=true and the map_tap result is returned: MOVE/CONFIRM, or BLOCK from
-// map_tap's card/tap guard (the caller must then treat it as a map BLOCK, not
-// a PASS/direct fallback).  On a miss the target is reset to the ordinary PASS
-// state (menu NONE, on_map false, dx/dy/center/radius/map_best cleared) and
-// PASS is returned.  radar() thresholds and the W3108 colour gates are not
-// touched.  `probe_best` (optional) receives map_best even on a miss.
+// classifier reports scene 1 (>= OGMD_SCENE_MAP).  W3164 keeps the normal
+// map_tap() thresholds untouched and uses a separate probe detector:
+//  - pink-tinted white cursor pixels (b down to r-22, |g-r| < 18);
+//  - bright saturated red enemy brackets only (r>180, g<95, b<100, r-g>100),
+//    never the salmon danger ground;
+//  - candidate centres at y>=56 (the top HUD legend/bar is not a map cursor);
+//  - candidates must beat every candidate at another site (>6 px in x or y) by
+//    at least OGMD_PROBE_MIN_MARGIN (5 score points), otherwise PASS;
+//  - genuine cards need the existing two-row rail test AND a dark panel in
+//    x[38..136],y[114..189] (red ground alone no longer clears marks or BLOCKs);
+//  - if no normal candidate reaches 16, an ally 3-corner base (score 12..15)
+//    directly below an isolated bright warm-white diamond is accepted as the
+//    own-unit start cursor (score unchanged; `start` is reported separately).
+// A hit sets menu=MAP, on_map=true, centre/radius and returns MOVE/CONFIRM, or
+// BLOCK for a tap inside a genuine card.  A miss restores the plain PASS state
+// (menu NONE, on_map false, dx/dy/center/radius/map_best cleared) and returns
+// PASS.  radar() thresholds and the normal W3108 tap gates are untouched.
+// The legacy wrapper reports `.best` through `probe_best` (it may be <16 for an
+// accepted own-unit start; use _ex to distinguish acceptance).
 int ogmd_touch_target_map_probe(OgmdTouchTarget *target, int x, int y, bool expand_cursor,
                                 int *probe_best);
+
+// W3164: the radar-less probe is opt-in.  Only the exact value "1" enables it;
+// absent, "0" and every other value leave the default-off safe PASS path.
+bool ogmd_touch_target_no_radar_probe_enabled(const char *env_value);
+
+// W3164: one probe attempt's diagnostic result.
+typedef struct OgmdMapProbeResult {
+    int action;        // OGMD_HIT_* returned to the caller
+    int best;          // best in-play candidate score (0 if none / invalid tap)
+    int second;        // best score at a different site (>6 px in x or y)
+    int center_x;      // best candidate's centre (also on a rejected miss)
+    int center_y;
+    int radius;
+    int color;         // 0 none, 1 white, 2 ally, 3 enemy
+    bool accepted;     // true iff the probe accepted a cursor/start candidate
+    bool start_cursor; // accepted through the diamond + ally base start rule
+    bool ally_card;    // genuine-card flags used by the probe pass
+    bool enemy_card;
+} OgmdMapProbeResult;
+
+OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *target, int x, int y,
+                                                  bool expand_cursor);
 
 // W3102: single-tap outcome policy for the overlay's sample callback, pure so
 // the host tests pin it without UIKit.  After a classifier sample a BLOCK is

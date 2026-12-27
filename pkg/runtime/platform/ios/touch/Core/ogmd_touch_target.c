@@ -456,26 +456,211 @@ static int map_tap(OgmdTouchTarget *t, int tx, int ty, bool expand_cursor) {
     return action;
 }
 
-// W3153: radar-less map probe (see header).  The overlay only calls this after
-// the ordinary tap() returned PASS on the gameplay map; all menu detectors and
-// the radar gate have already failed there.  Here the cursor template alone is
-// allowed to decide, with the same map_best >= 16 gate as map_tap().
-int ogmd_touch_target_map_probe(OgmdTouchTarget *t, int x, int y, bool expand_cursor,
-                                int *probe_best) {
-    if (probe_best) *probe_best = 0;
-    if (!t || x < 0 || y < 0 || x >= W || y >= H) return OGMD_HIT_PASS;
-    const int action = map_tap(t, x, y, expand_cursor);
-    const int best = t->map_best;
-    if (probe_best) *probe_best = best;
-    if (best >= 16) {
-        t->menu = OGMD_MENU_MAP;
-        t->on_map = true;
-        // Includes BLOCK returned by map_tap's card/tap guard: once the
-        // cursor threshold is met this is a map outcome, never PASS/direct.
-        return action;
+// --- W3164: radar-less probe (opt-in; see header) --------------------------
+//
+// The normal tap()/map_tap() path above is deliberately left untouched.  The
+// attack-target screen has a salmon-red danger ground and a white HUD legend
+// that break map_tap's assumptions: the real white cursor is tinted pink, the
+// old enemy gate marks the whole red ground, and the HUD legend forms white
+// corner patterns.  The probe therefore has its own marks and gates.
+enum {
+    OGMD_PROBE_MIN_SCORE = 16,      // same cursor threshold as map_tap
+    OGMD_PROBE_MIN_MARGIN = 5,      // win over the best candidate at another site
+    OGMD_PROBE_MIN_CENTER_Y = 56,   // top HUD legend/bar (centres at y~19..25) is not a cursor
+    OGMD_PROBE_SAME_SITE = 6,       // candidate centres within this box are one site
+    OGMD_PROBE_START_SCORE = 12,    // ally base floor for the own-unit start rule
+    OGMD_PROBE_CARD_DARK_MAX = 96,  // genuine cards are dark panels; red ground is bright
+    OGMD_PROBE_DIAMOND_MIN_PIXELS = 16
+};
+
+bool ogmd_touch_target_no_radar_probe_enabled(const char *env_value) {
+    // Default OFF.  Only the exact value "1" opts in (W3153's default-on
+    // probe accepted HUD/red-ground false candidates on real attack frames).
+    return env_value != NULL && strcmp(env_value, "1") == 0;
+}
+
+// A genuine card is a dark panel spanning the card box.  Measured darkness
+// (max(R,G,B) < 96) in x[38..136],y[114..189]: ally card 0.670, enemy card
+// 0.837, phantom red-ground "card" 0.080.  The existing card_rail rows alone
+// cannot tell the red ground from a real card.
+static bool card_has_dark_panel(const OgmdTouchTarget *t) {
+    int dark = 0, total = 0;
+    for (int y = 114; y <= 189; ++y) {
+        for (int x = 38; x <= 136; ++x) {
+            const uint32_t p = t->pixels[y * W + x];
+            const int r = red(p), g = green_of(p), b = blue_of(p);
+            const int hi = imax(r, imax(g, b));
+            if (hi < OGMD_PROBE_CARD_DARK_MAX) dark++;
+            total++;
+        }
     }
-    // No cursor: restore the exact plain-PASS state so the caller's existing
-    // direct/other PASS handling stays unchanged.
+    return dark * 3 >= total; // >= 1/3 of the card box is dark panel
+}
+
+static void probe_card_flags(const OgmdTouchTarget *t, bool *ally_card, bool *enemy_card) {
+    const bool panel = card_has_dark_panel(t);
+    if (ally_card)
+        *ally_card = panel && card_rail(t, 122, true) && card_rail(t, 181, true);
+    if (enemy_card)
+        *enemy_card = panel && card_rail(t, 122, false) && card_rail(t, 181, false);
+}
+
+static void probe_fill_marks(OgmdTouchTarget *t, bool ally_card, bool enemy_card) {
+    const bool card = ally_card || enemy_card;
+    for (int i = 0; i < W * H; ++i) {
+        if (card && inside_card(i % W, i / W)) {
+            t->marks[i] = 0;
+            continue;
+        }
+        const uint32_t p = t->pixels[i];
+        const int r = red(p), g = green_of(p), b = blue_of(p);
+        // W3164: pink-tinted white cursor under the red danger overlay.  The
+        // B lower bound is r-22 (was r-12) so (251,235,232) / (204,188,184)
+        // mark, while the neutral/salmon conditions still reject red ground.
+        const bool white =
+            r > 80 && r < 253 && b >= r - 22 && b <= r + 34 && iabs(g - r) < 18;
+        // W3108 cyan/blue cursor gate is unchanged.
+        bool ally = b > 96 && b - r > 74 && g - r > 41 && r < 62 && g < 163;
+        if (ally_card && b > 175 && b - r > 110 && g - r > 50 && b - g > 24 && r < 89) ally = true;
+        // W3164: only bright saturated red brackets (235,69,66) are enemy
+        // cursor marks.  The salmon ground (207,125,98) has g~110-135 and is
+        // not marked; the old r>118/r-g>65/r-b>60 rule marked 15-20k ground px.
+        const bool enemy = r > 180 && g < 95 && b < 100 && r - g > 100;
+        t->marks[i] = (int8_t)(white ? 1 : ally ? 2 : enemy ? 3 : 0);
+    }
+}
+
+typedef struct OgmdProbeCandidate {
+    int score, x, y, r, color, kind;
+} OgmdProbeCandidate;
+typedef void (*OgmdProbeVisit)(void *ctx, const OgmdProbeCandidate *c);
+
+// Same corner scoring as map_tap, with probe marks and the play-field gate.
+// No normal tap() path calls this.
+static void probe_scan(const OgmdTouchTarget *t, bool ally_card, bool enemy_card,
+                       OgmdProbeVisit visit, void *ctx) {
+    for (int y = 28; y < H - 7; ++y) {
+        for (int x = 28; x < W - 28; ++x) {
+            const int bottom = y * W + x;
+            const int color = t->marks[bottom];
+            if (color == 0 || t->marks[bottom + W * 3] == color) continue;
+            if (x >= 300 && y < 68) continue; // radar, not a map cursor
+            for (int r = 11; r <= 21; ++r) {
+                const int middle = bottom - jround(r * .55f) * W;
+                const int cy = middle / W;
+                if (cy < OGMD_PROBE_MIN_CENTER_Y) continue; // top HUD/legend is never a cursor
+                for (int tilt = -4; tilt <= 4; ++tilt) {
+                    const int left = middle - r + tilt * W, right = middle + r - tilt * W;
+                    if (mark_at(t, right) != color) continue;
+                    int score;
+                    const int kind = mark_at(t, left) == color ? 1 : 2;
+                    if (kind == 1) {
+                        score = corner(t, left, color, 1, 0) + corner(t, right, color, -1, 0) +
+                                corner(t, bottom, color, 0, -1);
+                    } else if (((ally_card && color == 2) || (enemy_card && color == 3)) &&
+                               x > 136 && r >= 13 && r <= 18 && iabs(tilt) <= 2 &&
+                               inside_card(x - r, left / W)) {
+                        // One arrow occluded by a genuine card: both exposed
+                        // arrows must match, normalised to the 3-corner score.
+                        const int side = corner(t, right, color, -1, 0);
+                        const int base = corner(t, bottom, color, 0, -1);
+                        if (side < 4 || base < 4) continue;
+                        score = (side + base) * 3 / 2;
+                    } else {
+                        continue;
+                    }
+                    if (color == 1 && score >= 11) {
+                        // White four-arrow cursor: add its top arrow score.
+                        const int top = middle - (bottom - middle);
+                        int peak = 0;
+                        for (int row = 0; row <= 3; ++row) {
+                            const int v = corner(t, top + row * W, color, 0, 1);
+                            if (v > peak) peak = v;
+                        }
+                        score += peak;
+                    }
+                    if (score <= 0) continue;
+                    const OgmdProbeCandidate c = {score, x, cy, r, color, kind};
+                    visit(ctx, &c);
+                }
+            }
+        }
+    }
+}
+
+typedef struct ProbeBestCtx {
+    OgmdProbeCandidate best;
+    bool have;
+} ProbeBestCtx;
+
+static void probe_visit_best(void *ctx, const OgmdProbeCandidate *c) {
+    ProbeBestCtx *b = (ProbeBestCtx *)ctx;
+    if (!b->have || c->score > b->best.score) {
+        b->best = *c;
+        b->have = true;
+    }
+}
+
+typedef struct ProbeSecondCtx {
+    OgmdProbeCandidate best;
+    int cx, cy;
+    bool have;
+} ProbeSecondCtx;
+
+static void probe_visit_second(void *ctx, const OgmdProbeCandidate *c) {
+    ProbeSecondCtx *b = (ProbeSecondCtx *)ctx;
+    // A cursor yields many candidates at almost the same centre (radius/tilt
+    // variants).  Only a candidate at a different site (beyond +/-6 px in x or
+    // y) is the confidence runner-up.
+    if (iabs(c->x - b->cx) <= OGMD_PROBE_SAME_SITE &&
+        iabs(c->y - b->cy) <= OGMD_PROBE_SAME_SITE)
+        return;
+    if (!b->have || c->score > b->best.score) {
+        b->best = *c;
+        b->have = true;
+    }
+}
+
+// W3164 own-unit start rule: the 52972 state draws only a bright pink-white
+// diamond above the player's blue base (the ally base scores 12..15 as a
+// 3-corner shape, below the normal 16 gate).  Require a compact, isolated
+// warm-white diamond directly above the ally candidate.  Measured diamond
+// pixels: 52972 x209..215,y117..122 (26 px, 7x6), centroid offset 21.6 px.
+static bool probe_diamond_above(const OgmdTouchTarget *t, int cx, int cy) {
+    int x0 = cx - 8, x1 = cx + 8, y0 = cy - 28, y1 = cy - 14;
+    if (x0 < 0) x0 = 0;
+    if (x1 >= W) x1 = W - 1;
+    if (y0 < 0) y0 = 0;
+    if (y1 >= H) y1 = H - 1;
+    int count = 0, minx = W, maxx = -1, miny = H, maxy = -1;
+    long sumx = 0, sumy = 0;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            const uint32_t p = t->pixels[y * W + x];
+            const int r = red(p), g = green_of(p), b = blue_of(p);
+            // Bright warm white, slightly pink from the red-ground blend.
+            if (r < 180 || r >= 253 || g < 155 || b < 145 || g > r || b > r ||
+                r - g > 30 || r - b > 32 || g - b > 20)
+                continue;
+            count++;
+            sumx += x;
+            sumy += y;
+            if (x < minx) minx = x;
+            if (x > maxx) maxx = x;
+            if (y < miny) miny = y;
+            if (y > maxy) maxy = y;
+        }
+    }
+    if (count < OGMD_PROBE_DIAMOND_MIN_PIXELS || count > 64) return false;
+    if (maxx - minx > 12 || maxy - miny > 11) return false; // must be one compact marker
+    const int centx = (int)((sumx + count / 2) / count);
+    const int centy = (int)((sumy + count / 2) / count);
+    if (iabs(centx - cx) > 4) return false;
+    const int above = cy - centy;
+    return above >= 14 && above <= 28;
+}
+
+static void probe_clear_pass_state(OgmdTouchTarget *t) {
     t->retry_highlight = false;
     t->on_map = false;
     t->menu = OGMD_MENU_NONE;
@@ -483,7 +668,84 @@ int ogmd_touch_target_map_probe(OgmdTouchTarget *t, int x, int y, bool expand_cu
     t->center_x = t->center_y = t->radius = 0;
     t->map_best = 0;
     t->map_best_radius = 0;
-    return OGMD_HIT_PASS;
+}
+
+OgmdMapProbeResult ogmd_touch_target_map_probe_ex(OgmdTouchTarget *t, int x, int y,
+                                                  bool expand_cursor) {
+    OgmdMapProbeResult out;
+    memset(&out, 0, sizeof out);
+    out.action = OGMD_HIT_PASS;
+    if (!t) return out;
+    probe_clear_pass_state(t);
+    if (x < 0 || y < 0 || x >= W || y >= H) return out;
+
+    bool ally_card = false, enemy_card = false;
+    probe_card_flags(t, &ally_card, &enemy_card);
+    out.ally_card = ally_card;
+    out.enemy_card = enemy_card;
+    probe_fill_marks(t, ally_card, enemy_card);
+
+    ProbeBestCtx bc;
+    memset(&bc, 0, sizeof bc);
+    probe_scan(t, ally_card, enemy_card, probe_visit_best, &bc);
+    if (!bc.have) return out;
+    const OgmdProbeCandidate best = bc.best;
+
+    ProbeSecondCtx sc;
+    memset(&sc, 0, sizeof sc);
+    sc.cx = best.x;
+    sc.cy = best.y;
+    probe_scan(t, ally_card, enemy_card, probe_visit_second, &sc);
+    const int second = sc.have ? sc.best.score : 0;
+    const int margin = best.score - second;
+
+    out.best = best.score;
+    out.second = second;
+    out.center_x = best.x;
+    out.center_y = best.y;
+    out.radius = best.r;
+    out.color = best.color;
+
+    bool start = false;
+    if (best.score < OGMD_PROBE_MIN_SCORE) {
+        // Own-unit start cursor: only an ally 3-corner shape scoring 12..15,
+        // the unique best site with a clean margin, and a compact white
+        // diamond directly above it.  Nothing else may pass this branch.
+        start = best.color == 2 && best.kind == 1 && best.score >= OGMD_PROBE_START_SCORE &&
+                margin >= OGMD_PROBE_MIN_MARGIN && probe_diamond_above(t, best.x, best.y);
+    }
+    if (!start) {
+        if (best.score < OGMD_PROBE_MIN_SCORE || margin < OGMD_PROBE_MIN_MARGIN) {
+            // No confident cursor: keep the exact plain PASS state.  out still
+            // carries best/second/site so the overlay can log why it refused.
+            return out;
+        }
+    }
+
+    out.accepted = true;
+    out.start_cursor = start;
+    t->menu = OGMD_MENU_MAP;
+    t->on_map = true;
+    t->center_x = best.x;
+    t->center_y = best.y;
+    t->radius = best.r;
+    t->map_best = best.score;
+    t->map_best_radius = best.r;
+    int action = project(t, x, y, expand_cursor);
+    // Only genuine cards (dark panel + rails) may block a map tap behind them.
+    if ((ally_card || enemy_card) && inside_card(x, y) && action != OGMD_HIT_CONFIRM) {
+        t->dx = t->dy = 0;
+        action = OGMD_HIT_BLOCK;
+    }
+    out.action = action;
+    return out;
+}
+
+int ogmd_touch_target_map_probe(OgmdTouchTarget *t, int x, int y, bool expand_cursor,
+                                int *probe_best) {
+    const OgmdMapProbeResult r = ogmd_touch_target_map_probe_ex(t, x, y, expand_cursor);
+    if (probe_best) *probe_best = r.best;
+    return r.action;
 }
 
 int ogmd_touch_target_tap(OgmdTouchTarget *t, int x, int y, bool expand_cursor) {

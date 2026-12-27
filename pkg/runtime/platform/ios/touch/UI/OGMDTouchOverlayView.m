@@ -1952,13 +1952,14 @@ static int OGMDTapSampleCaptureOn(void) {
     return v != NULL && strcmp(v, "1") == 0;
 }
 
-// W3153: attack-target screens can hide/occlude the top-right radar, so the
-// ordinary radar() gate says PASS while the map cursor is still drawn.  The
-// radar-less map probe is ON by default; only an exact "0" in diag.env
-// (PS4_GNM_TOUCH_NO_RADAR_MAP=0) disables it for an on-device A/B test.
+// W3153/W3164: attack-target screens can hide/occlude the top-right radar, so
+// the ordinary radar() gate says PASS while the map cursor is still drawn.
+// W3164 makes the radar-less probe OPT-IN: only the exact value "1" in
+// diag.env (PS4_GNM_TOUCH_NO_RADAR_MAP=1) enables it.  Absent, "0" or any
+// other value keeps the old PASS/direct path: W3153's default-on probe
+// accepted white HUD-legend and red-ground false candidates on real frames.
 static int OGMDNoRadarMapFallbackOn(void) {
-    const char *v = getenv("PS4_GNM_TOUCH_NO_RADAR_MAP");
-    return v == NULL || strcmp(v, "0") != 0;
+    return ogmd_touch_target_no_radar_probe_enabled(getenv("PS4_GNM_TOUCH_NO_RADAR_MAP")) ? 1 : 0;
 }
 
 - (void)logMapSampleStats {
@@ -2083,24 +2084,35 @@ static int OGMDNoRadarMapFallbackOn(void) {
         }
         int tileAction = ogmd_touch_target_tap(_target, _tileX, _tileY, false);
         int probeBest = -1;
+        OgmdMapProbeResult probe;
+        memset(&probe, 0, sizeof probe);
+        probe.best = -1;
         if (tileAction == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP &&
             OGMDNoRadarMapFallbackOn()) {
-            tileAction = ogmd_touch_target_map_probe(_target, _tileX, _tileY, false, &probeBest);
+            probe = ogmd_touch_target_map_probe_ex(_target, _tileX, _tileY, false);
+            tileAction = probe.action;
+            probeBest = probe.best;
         }
         const BOOL reached = _target->on_map &&
                              (tileAction == OGMD_HIT_CONFIRM || ogmd_touch_target_reached_cell(_target));
         int radarCounts[4];
         ogmd_touch_target_radar_counts(_target, radarCounts);
+        const int probeMargin = probe.best - probe.second;
+        const int probeCard = (probe.ally_card || probe.enemy_card) ? 1 : 0;
         fprintf(stderr,
                 "[ios-touch] tap confirm-recheck tile=(%d,%d) menu=%s on_map=%d action=%s reached=%d "
                 "scene=%ld attempts=%d best=%d cand=(%d,%d,%d) radar=%d probe=%d probeBest=%d "
-                "radarCounts=(%d,%d,%d,%d)\n",
+                "probeSecond=%d probeMargin=%d probeStart=%d probeCard=%d allyCard=%d enemyCard=%d "
+                "probeCand=(%d,%d,%d) radarCounts=(%d,%d,%d,%d)\n",
                 _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
                 OGMDActionName(tileAction), reached ? 1 : 0, (long)_sceneState, _attempts,
                 _target->map_best, _target->on_map ? _target->center_x : -1,
                 _target->on_map ? _target->center_y : -1,
                 _target->on_map ? _target->map_best_radius : 0,
-                ogmd_touch_target_radar(_target) ? 1 : 0, probeBest >= 16 ? 1 : 0, probeBest,
+                ogmd_touch_target_radar(_target) ? 1 : 0, probe.accepted ? 1 : 0, probeBest,
+                probe.second, probeMargin, probe.start_cursor ? 1 : 0, probeCard,
+                probe.ally_card ? 1 : 0, probe.enemy_card ? 1 : 0, probe.center_x, probe.center_y,
+                probe.radius,
                 radarCounts[0], radarCounts[1], radarCounts[2], radarCounts[3]);
         // W3153: a radar-less probe miss (PASS with the radar hidden) must
         // retry like a normal map recheck; otherwise one dim pulse frame at
@@ -2135,12 +2147,16 @@ static int OGMDNoRadarMapFallbackOn(void) {
     const int rawAction = ogmd_touch_target_tap(_target, _tileX, _tileY, true);
     int action = rawAction;
     int probeBest = -1;
-    // W3153: attack-target screens can hide the radar (radar()==false, PASS).
-    // Only in the gameplay-map scene, only after the ordinary tap() already
-    // returned PASS, and only with the normal map_best >= 16 gate, try the
-    // map cursor template once more without the radar gate.
+    OgmdMapProbeResult probe;
+    memset(&probe, 0, sizeof probe);
+    probe.best = -1;
+    // W3153/W3164: attack-target screens can hide the radar (radar()==false,
+    // PASS).  Only in the gameplay-map scene, only after the ordinary tap()
+    // already returned PASS, and only when the opt-in probe switch is on.
     if (action == OGMD_HIT_PASS && _sceneState == OGMD_SCENE_MAP && OGMDNoRadarMapFallbackOn()) {
-        action = ogmd_touch_target_map_probe(_target, _tileX, _tileY, true, &probeBest);
+        probe = ogmd_touch_target_map_probe_ex(_target, _tileX, _tileY, true);
+        action = probe.action;
+        probeBest = probe.best;
     }
     // W3153: opt-in diagnostic sample for an initial map PASS such as the
     // attack-target screen.  Only the first sample of this tap, only when
@@ -2154,17 +2170,23 @@ static int OGMDNoRadarMapFallbackOn(void) {
     }
     int radarCounts[4];
     ogmd_touch_target_radar_counts(_target, radarCounts);
+    const int probeMargin = probe.best - probe.second;
+    const int probeCard = (probe.ally_card || probe.enemy_card) ? 1 : 0;
     fprintf(stderr,
             "[ios-touch] tap tile=(%d,%d) menu=%s on_map=%d action=%s scene=%ld dx=%d dy=%d radar=%d "
             "best=%d finger=(%.1f,%.1f) bounds=%.0fx%.0f vp=(%d,%d,%d,%d %dx%d) cand=(%d,%d,%d) "
-            "probe=%d probeBest=%d radarCounts=(%d,%d,%d,%d)\n",
+            "probe=%d probeBest=%d probeSecond=%d probeMargin=%d probeStart=%d probeCard=%d "
+            "allyCard=%d enemyCard=%d probeCand=(%d,%d,%d) radarCounts=(%d,%d,%d,%d)\n",
             _tileX, _tileY, OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
             OGMDActionName(action), (long)_sceneState, _target->dx, _target->dy,
             ogmd_touch_target_radar(_target) ? 1 : 0, _target->map_best, (double)_fingerPoint.x,
             (double)_fingerPoint.y, (double)size.width, (double)size.height, viewport.left,
             viewport.top, viewport.right, viewport.bottom, viewport.width, viewport.height,
             _target->on_map ? _target->center_x : -1, _target->on_map ? _target->center_y : -1,
-            _target->on_map ? _target->map_best_radius : 0, probeBest >= 16 ? 1 : 0, probeBest,
+            _target->on_map ? _target->map_best_radius : 0, probe.accepted ? 1 : 0, probeBest,
+            probe.second, probeMargin, probe.start_cursor ? 1 : 0, probeCard,
+            probe.ally_card ? 1 : 0, probe.enemy_card ? 1 : 0, probe.center_x, probe.center_y,
+            probe.radius,
             radarCounts[0], radarCounts[1], radarCounts[2], radarCounts[3]);
     // A weak pulse can hide the cursor for a frame.  A retry must never
     // confirm a different menu or fall through to direct touch.
