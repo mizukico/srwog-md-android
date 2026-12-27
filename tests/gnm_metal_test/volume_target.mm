@@ -544,6 +544,39 @@ int main() {
         Check(cache.FindColorTargetForImage(g5_addr, 128, 128, g5_img.pixel.mtl_format, g5_layout, 1) == g5_old_tex,
               "G5 compatible Color lookup after restoring its write order");
 
+        // W3152: the old compatible target may be only the non-covering texel_fits fallback
+        // (`!rt -> rt=newest`): 64x64 extent with 128-texel pitch/layout. A newer incompatible
+        // owner must supersede that fallback too, not let GetTexture return its old alias/copy.
+        const uint64_t g5_fallback_addr = 0x71000;
+        ColorTarget g5_fallback_old = g5_old;
+        g5_fallback_old.address = g5_fallback_addr;
+        g5_fallback_old.extent_width = g5_fallback_old.extent_height = 64;
+        g5_fallback_old.pitch = g5_fallback_old.height = 128;
+        g5_fallback_old.slice_bytes = 128 * 128 * 4;
+        g5_fallback_old.tile_mode = TileMode::DisplayLinearAligned;
+        id<MTLTexture> g5_fallback_old_tex = cache.GetColorTarget(g5_fallback_old, false);
+        ImageDesc g5_fallback_img = g5_img;
+        g5_fallback_img.address = g5_fallback_addr;
+        id<MTLTexture> g5_fallback_baseline = cache.GetTexture(g5_fallback_img);
+        Check(g5_fallback_old_tex != nil && g5_fallback_baseline != nil,
+              "G5 fallback baseline with non-covering old target");
+        ColorTarget g5_fallback_new = g5_fallback_old;
+        g5_fallback_new.extent_width = g5_fallback_new.extent_height = 128;
+        g5_fallback_new.tile_mode = TileMode::Thin2DThin;
+        id<MTLTexture> g5_fallback_new_tex = cache.GetColorTarget(g5_fallback_new, false);
+        Check(g5_fallback_new_tex != nil && g5_fallback_new_tex != g5_fallback_old_tex,
+              "G5 fallback newer incompatible Color");
+        id<MTLTexture> g5_fallback_after = cache.GetTexture(g5_fallback_img);
+        Check(g5_fallback_after != nil && g5_fallback_after != g5_fallback_baseline &&
+                  g5_fallback_after != g5_fallback_old_tex && g5_fallback_after != g5_fallback_new_tex,
+              "G5 GetTexture fallback returned old compatible target/alias after newer incompatible Color");
+        Check(cache.GetColorTarget(g5_fallback_old, false) == g5_fallback_old_tex,
+              "G5 fallback restore old Color");
+        id<MTLTexture> g5_fallback_restored = cache.GetTexture(g5_fallback_img);
+        Check(g5_fallback_restored != nil && g5_fallback_restored != g5_fallback_after &&
+                  g5_fallback_restored != g5_fallback_new_tex,
+              "G5 fallback old compatible target did not recover after re-write");
+
         // Same rule for EnsureColorTargetUsage/GetStorageTexture: a newer incompatible Color
         // (different tile) must not be bypassed to reuse the older compatible storage target.
         const uint64_t g5_store_addr = 0x60000;

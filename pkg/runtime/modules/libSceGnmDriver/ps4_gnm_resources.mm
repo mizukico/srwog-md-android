@@ -4195,11 +4195,15 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
                 c->surf.layers, c->surf.layers};
             return ps4gnm_texalias::Compatible(sampled_alias_layout, color_alias_layout);
         };
+        // The final candidate may be the non-covering texel_fits fallback (`newest`), not only
+        // the initial covering rt. Test the candidate that will actually be returned; an old
+        // fallback must not bypass G5 just because the initial covering rt was null.
+        Entry* selected = rt ? rt : newest;
         const bool superseded = ps4gnm_texalias::ColorAliasSuperseded(
-            rt != nullptr, rt ? rt->write_order : 0, true, any_newest != nullptr,
+            selected != nullptr, selected ? selected->write_order : 0, true, any_newest != nullptr,
             any_newest ? any_newest->write_order : 0, any_color_aliasable(any_newest));
         if (!rt) {
-            rt = newest;
+            rt = superseded ? nullptr : newest;
         } else if (!superseded && newest && newest->write_order > rt->write_order &&
                    skipped_newer_logged_.insert(img.address).second) {
             // The newer surface's bytes are part of the image, but only the covering surface is
