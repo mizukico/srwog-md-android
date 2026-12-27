@@ -1318,38 +1318,6 @@ static void ScanDcbWords(GuestContext *ctx, const uint32_t *words, uint32_t dw,
         [](uint32_t) {});
 }
 
-ps4_gnm_submission_profile ps4_gnm_metal_scan_submission(GuestContext *ctx, uint32_t count,
-                                                         const uint64_t *dcb_gpu_addrs,
-                                                         const uint32_t *dcb_sizes_in_bytes) {
-    ps4_gnm_submission_profile out{};
-    if (!ctx || !dcb_gpu_addrs || !dcb_sizes_in_bytes) return out;
-    for (uint32_t b = 0; b < count; b++) {
-        if (!dcb_gpu_addrs[b] || !dcb_sizes_in_bytes[b]) continue;
-        const uint32_t *words = (const uint32_t *)GuestMemPtr(ctx, dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]);
-        if (!words) {
-            out.has_compute = true; // unknown: let the normal renderer fail/handle this frame
-            continue;
-        }
-        ScanDcbWords(ctx, words, dcb_sizes_in_bytes[b] / 4, &out);
-    }
-    return out;
-}
-
-bool ps4_gnm_metal_render_skip_diagnostics_active(void) {
-    return ps4draw::RenderSkipDiagnosticsActive();
-}
-
-// W3178 B2: consumed by the next process_command_buffers call on this same CP thread and
-// copied into every GfxSubmit it enqueues; the per-stream flag then travels with the stream.
-static thread_local bool t_next_submit_skip_draws = false;
-void ps4_gnm_metal_set_submit_skip(bool skip) {
-    t_next_submit_skip_draws = skip;
-}
-
-uint64_t ps4_gnm_metal_render_skip_skipped_draws(void) {
-    return ps4draw::RenderSkipSkippedDrawCount();
-}
-
 static void ComputeDispatch(GuestContext *ctx, uint32_t slot, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,
                             const char *name) {
     if (!ps4draw::Enabled() && !ps4draw::Init(ctx)) return;
@@ -1787,6 +1755,41 @@ static void StartGfxWatchdog() {
 }
 
 } // namespace
+
+// These four functions are declared with C linkage in ps4_gnm_metal.h and called from the C
+// translation unit ps4_gnmdriver.c. Keep their definitions at file scope: inside the anonymous
+// namespace above they had internal linkage and the linker could not resolve the driver's calls.
+ps4_gnm_submission_profile ps4_gnm_metal_scan_submission(GuestContext *ctx, uint32_t count,
+                                                         const uint64_t *dcb_gpu_addrs,
+                                                         const uint32_t *dcb_sizes_in_bytes) {
+    ps4_gnm_submission_profile out{};
+    if (!ctx || !dcb_gpu_addrs || !dcb_sizes_in_bytes) return out;
+    for (uint32_t b = 0; b < count; b++) {
+        if (!dcb_gpu_addrs[b] || !dcb_sizes_in_bytes[b]) continue;
+        const uint32_t *words = (const uint32_t *)GuestMemPtr(ctx, dcb_gpu_addrs[b], dcb_sizes_in_bytes[b]);
+        if (!words) {
+            out.has_compute = true; // unknown: let the normal renderer fail/handle this frame
+            continue;
+        }
+        ScanDcbWords(ctx, words, dcb_sizes_in_bytes[b] / 4, &out);
+    }
+    return out;
+}
+
+bool ps4_gnm_metal_render_skip_diagnostics_active(void) {
+    return ps4draw::RenderSkipDiagnosticsActive();
+}
+
+// W3178 B2: consumed by the next process_command_buffers call on this same CP thread and
+// copied into every GfxSubmit it enqueues; the per-stream flag then travels with the stream.
+static thread_local bool t_next_submit_skip_draws = false;
+void ps4_gnm_metal_set_submit_skip(bool skip) {
+    t_next_submit_skip_draws = skip;
+}
+
+uint64_t ps4_gnm_metal_render_skip_skipped_draws(void) {
+    return ps4draw::RenderSkipSkippedDrawCount();
+}
 
 extern "C" void ps4_gnm_metal_flip_label_released(void) {
     if (g_flip_wait_suspended.load(std::memory_order_acquire)) ps4draw::FlipWaits().wakes.fetch_add(1, std::memory_order_relaxed);
