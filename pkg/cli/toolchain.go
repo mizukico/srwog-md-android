@@ -11,12 +11,11 @@ import (
 	"ps4-recomp/pkg/target"
 )
 
-// iosDeploymentTarget is the minimum iOS release of the device target. 26.0 is the
-// static floor for the current source: the compiled-in optional Metal 4 backend uses
-// MTL4* APIs introduced in iOS 26.0, and targets below 26.0 fail availability checks
-// on that backend and other newer Metal APIs without conditional-compilation fallbacks.
-// This is a compile/link floor, not a runtime validation on older systems.
-const iosDeploymentTarget = "26.0"
+// iosDeploymentTarget is the minimum iOS release of the device target. 17.0 is the
+// static floor for the current source: the Metal 4 backend is compiled only behind
+// runtime availability checks and older systems select the Metal 3 fallback (W3218).
+// This is a compile/link floor, not a runtime validation on older systems (W3239).
+const iosDeploymentTarget = "17.0"
 
 // appleTriple is the clang target triple that selects an Apple Mach-O object target. It
 // depends only on the selected target ABI, never on the host the recompiler runs on: a

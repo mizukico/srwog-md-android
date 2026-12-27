@@ -99,7 +99,7 @@ func TestIOSInfoPlist(t *testing.T) {
 	for _, want := range []string{
 		"<key>CFBundleIdentifier</key>\n    <string>org.ps4recomp.CUSA04712</string>",
 		"<key>CFBundleExecutable</key>\n    <string>eboot</string>",
-		"<key>MinimumOSVersion</key>\n    <string>26.0</string>",
+		"<key>MinimumOSVersion</key>\n    <string>17.0</string>",
 		"<key>UIDeviceFamily</key>",
 		"<integer>1</integer>", "<integer>2</integer>",
 		"<key>UIRequiredDeviceCapabilities</key>", "<string>arm64</string>",
@@ -238,7 +238,7 @@ func TestPackageIOSAppFlatBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	plist := string(plistBytes)
-	for _, want := range []string{"<string>eboot</string>", "<string>26.0</string>", "<key>UIFileSharingEnabled</key>"} {
+	for _, want := range []string{"<string>eboot</string>", "<string>17.0</string>", "<key>UIFileSharingEnabled</key>"} {
 		if !strings.Contains(plist, want) {
 			t.Errorf("bundle Info.plist lacks %q", want)
 		}

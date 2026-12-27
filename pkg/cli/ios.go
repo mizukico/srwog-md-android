@@ -65,7 +65,7 @@ func isRuntimeSourceForTarget(name, rel string, abi target.ABI) bool {
 
 // iosInfoPlist is the Info.plist of the flat game .app bundle. It is a device (iPhoneOS) bundle:
 // no Contents/, no macOS keys. MinimumOSVersion is shared with the clang triple
-// (iosDeploymentTarget), whose statically verified floor is 26.0.
+// (iosDeploymentTarget), whose statically verified floor is 17.0.
 func iosInfoPlist(appName string, meta bundleMeta) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

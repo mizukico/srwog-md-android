@@ -41,12 +41,12 @@ func TestTargetCompileFlagsDependOnlyOnTarget(t *testing.T) {
 			t.Errorf("darwin flags lack %q: %q", want, darwin)
 		}
 	}
-	if containsFlag(darwin, "arm64-apple-ios26.0") {
+	if containsFlag(darwin, "arm64-apple-ios17.0") {
 		t.Errorf("darwin flags mention the iOS triple: %q", darwin)
 	}
 
 	iosFlags := targetCompileFlags(target.IOSARM64, true)
-	if !hasFlagPair(iosFlags, "-target", "arm64-apple-ios26.0") {
+	if !hasFlagPair(iosFlags, "-target", "arm64-apple-ios17.0") {
 		t.Fatalf("ios flags = %q", iosFlags)
 	}
 	if !containsFlag(iosFlags, "-DRECOMP_ARM64_ASM=1") {
@@ -152,7 +152,7 @@ func TestGenerateNinjaBuildIsTargetDriven(t *testing.T) {
 
 	// iOS is a Mach-O target too; its framework set swaps Cocoa for UIKit. Set a fake SDK
 	// root so the -isysroot flag is deterministic on builders without Xcode.
-	t.Setenv("IPHONEOS_SDKROOT", "/SDKs/iPhoneOS26.0.sdk")
+	t.Setenv("IPHONEOS_SDKROOT", "/SDKs/iPhoneOS27.1.sdk")
 	if err := generateNinjaBuild([]string{cFile, sFile}, outDir, []string{incDir}, bin, "2", false, false, target.IOSARM64); err != nil {
 		t.Fatal(err)
 	}
@@ -162,8 +162,8 @@ func TestGenerateNinjaBuildIsTargetDriven(t *testing.T) {
 	}
 	text = string(data)
 	for _, want := range []string{
-		"-target arm64-apple-ios26.0",
-		"-isysroot /SDKs/iPhoneOS26.0.sdk",
+		"-target arm64-apple-ios17.0",
+		"-isysroot /SDKs/iPhoneOS27.1.sdk",
 		"-framework UIKit",
 		"-framework Metal",
 		"-DRECOMP_ARM64_ASM=1",
