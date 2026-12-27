@@ -85,6 +85,19 @@ uint64_t ps4_metal_screen_held_count(void);
 // 2 = 20 Hz) and the flip mode of the last sceVideoOutSubmitFlip.
 void ps4_metal_screen_set_guest_flip_rate(int flip_rate);
 void ps4_metal_screen_set_guest_flip_mode(int flip_mode);
+// Presentation-only output rate cap (W3131): 0 = off (default), or 30 / 60 frames per wall
+// second actually handed to a drawable. It does not change guest timing, ps4_vblank_clock speed,
+// render content or resolution. Frames over the cap are dropped by the presenter without
+// blocking the producer; no catch-up credits are accumulated. Safe from any thread; a changed
+// value takes effect on the next frame and starts a fresh interval grid.
+// The value is loaded once from NSUserDefaults key "moon_present_limit_fps" (default 0) and
+// then overridden by PS4_PRESENT_LIMIT when it is 0, 30 or 60. Invalid startup values fall back
+// to 0 and log; an invalid set is rejected (-1) and keeps the previous value. On iOS the
+// Documents/PS4Recomp/diag.env filter only admits PS4_GNM_* names, so PS4_GNM_PRESENT_LIMIT is
+// accepted with the same values as an alias for no-UI device checks.
+// ps4_metal_screen_present_limit returns the accepted value (0/30/60).
+int ps4_metal_screen_set_present_limit(int fps);
+int ps4_metal_screen_present_limit(void);
 // PS4_PRESENT_PACE (ps4_pace_spec in ps4_present_queue.h): what late frames are paced by.
 // ps4_metal_screen_pace_word reads the title's step count for the flip being submitted
 // (PS4_PACE_NO_WORD without "ticks:..." or when the address cannot be read); the renderer hands it

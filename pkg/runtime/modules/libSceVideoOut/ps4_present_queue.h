@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "ps4_present_limit.h"
 
 #ifdef __cplusplus
 extern "C" {
