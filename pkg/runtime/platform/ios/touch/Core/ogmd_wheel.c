@@ -6,6 +6,9 @@
 
 #define OGMD_PI 3.14159265358979323846f
 
+_Static_assert(OGMD_WHEEL_WING_COUNT - OGMD_WHEEL_VISIBLE_SLOTS == (int)OGMD_WHEEL_MAX_SCROLL,
+               "the last wing must be reachable with the final visible slot");
+
 static float fmin3(float a, float b, float c) { return fminf(a, fminf(b, c)); }
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static float smoothstep01(float t) {
@@ -44,8 +47,9 @@ float ogmd_wheel_slot_y(const OgmdWheelFrame *f, float slot) {
 }
 
 float ogmd_wheel_slot_visibility(float slot) {
-    if (slot >= 0.0f && slot <= 4.0f) return 1.0f;
-    const float over = slot < 0.0f ? -slot : (slot - 4.0f);
+    const float last = (float)(OGMD_WHEEL_VISIBLE_SLOTS - 1);
+    if (slot >= 0.0f && slot <= last) return 1.0f;
+    const float over = slot < 0.0f ? -slot : (slot - last);
     return fmaxf(0.0f, 1.0f - over / 0.82f);
 }
 

@@ -110,7 +110,6 @@ typedef NS_ENUM(NSInteger, OGMDRoute) {
     OGMDRouteWorkshop,
     OGMDRouteSpeedBadge,
     OGMDRouteSkipBadge,
-    OGMDRoutePresentLimit,
     OGMDRoutePicker,
     OGMDRouteIgnore
 };
@@ -190,7 +189,6 @@ enum { kOGMDMaxTouches = 8, kOGMDWingCount = OGMD_WHEEL_WING_COUNT };
     UITouch *_workshopTouch;
     UITouch *_speedBadgeTouch;
     UITouch *_skipBadgeTouch;
-    UITouch *_presentLimitTouch;
 
     // --- save picker UI ---
     BOOL _pickerVisible;
@@ -373,7 +371,7 @@ static void ogmd_h_diag(void *user, const char *line) {
         _padTransparency = MAX(0, MIN(85, [d integerForKey:OGMDKeyPadTransparency]));
     else
         _padTransparency = 35;
-    // W3133: fallback for standalone use; the host overwrites this with the
+    // W3134: fallback for standalone use; the host overwrites this with the
     // effective value from ps4_metal_screen_present_limit() after attach (the
     // core may have an env override).  This only reads defaults, never writes.
     _presentLimitFPS = ogmd_present_limit_normalize((int)[d integerForKey:OGMDKeyPresentLimit]);
@@ -474,9 +472,9 @@ static void ogmd_h_diag(void *user, const char *line) {
 }
 - (NSInteger)displayScaleMode { return _displayScaleMode; }
 
-// W3133: presentation-only FPS cap chip state.  The host assigns the initial
+// W3134: presentation-only FPS cap wing state.  The host assigns the initial
 // effective value (ps4_metal_screen_present_limit) through this setter; it
-// updates the visible state only and never writes defaults or calls the core.
+// updates the visible wing only and never writes defaults or calls the core.
 - (void)setPresentLimitFPS:(NSInteger)fps {
     const NSInteger value = (NSInteger)ogmd_present_limit_normalize((int)fps);
     if (_presentLimitFPS == value) return;
@@ -485,10 +483,11 @@ static void ogmd_h_diag(void *user, const char *line) {
 }
 - (NSInteger)presentLimitFPS { return _presentLimitFPS; }
 
-// Chip tap: original(0) -> 60 -> 30 -> original.  The handler applies the
-// requested value through ps4_metal_screen_set_present_limit and returns the
-// value the core accepted (0/30/60), or -1 if it rejected it.  Only an accepted
-// value is shown and persisted to NSUserDefaults "moon_present_limit_fps".
+// Wheel wing hit: original(0) -> 60 -> 30 -> original; the caller keeps the
+// wheel open.  The handler applies the requested value through
+// ps4_metal_screen_set_present_limit and returns the value the core accepted
+// (0/30/60), or -1 if it rejected it.  Only an accepted value is shown and
+// persisted to NSUserDefaults "moon_present_limit_fps".
 - (void)cyclePresentLimitFPS {
     const NSInteger requested = (NSInteger)ogmd_present_limit_next((int)_presentLimitFPS);
     if (self.presentLimitHandler == nil) {
@@ -955,40 +954,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     return _speedMode == OGMD_SPEED_SMART ? OGMD_CYAN : OGMD_GOLD;
 }
 
-// W3133: presentation-only FPS cap chip ("限帧 原/60/30") at the top-left,
-// inside the left safe-area inset so it never overlaps the centre Dynamic
-// Island or the right-side radar.  Geometry is computed in Core and mirrored
-// to the right safe edge for RTL; the visual is 88x32 pt and the hit rect is
-// expanded 6 pt per side (100x44 pt, Apple's minimum target height).
-// It is always visible during normal play (never default-hidden); it only
-// yields to the modal save picker, the transparency gauge and gamepad mode,
-// exactly like the existing speed/auto-skip badges.
-- (BOOL)presentLimitChipShown {
-    return !_gaugeVisible && !_gamepadAttached && !_pickerVisible;
-}
-
-- (CGRect)presentLimitChipRect {
-    const UIEdgeInsets insets = self.safeAreaInsets;
-    OgmdPresentLimitRect lr = {0, 0, 0, 0};
-    const bool rtl =
-        self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
-    if (!ogmd_present_limit_chip_rect((float)self.bounds.size.width, (float)self.bounds.size.height,
-                                      (float)insets.left, (float)insets.top, (float)insets.right,
-                                      (float)insets.bottom, rtl, &lr))
-        return CGRectZero;
-    return CGRectMake(lr.x, lr.y, lr.w, lr.h);
-}
-
-- (CGRect)presentLimitHitRect {
-    const CGRect r = [self presentLimitChipRect];
-    if (CGRectIsEmpty(r)) return CGRectZero;
-    return CGRectInset(r, -6.0, -6.0);
-}
-
-- (NSString *)presentLimitChipText {
-    return [NSString stringWithUTF8String:ogmd_present_limit_label((int)_presentLimitFPS)];
-}
-
 // 0..85 from a point inside the gauge track (HudGaugeBar.updateFromX).
 - (int)gaugeValueAtPoint:(CGPoint)p {
     const CGRect r = [self gaugeRect];
@@ -1331,11 +1296,15 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         OGMDHapticKey();
         [self cycleDisplayScale];
         return;
-    case 7: // workshop dock toggle, then close
+    case 7: // W3134: FPS cap cycle (original -> 60 -> 30): stays open
+        OGMDHapticKey();
+        [self cyclePresentLimitFPS];
+        return;
+    case 8: // workshop dock toggle, then close
         OGMDHapticKey();
         [self toggleWorkshop];
         break;
-    case 8: // optional virtual pad toggle: stays open
+    case 9: // optional virtual pad toggle: stays open
         OGMDHapticKey();
         [self toggleVirtualPad];
         return;
@@ -1602,7 +1571,6 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         _workshopTouch = nil;
         _speedBadgeTouch = nil;
         _skipBadgeTouch = nil;
-        _presentLimitTouch = nil;
         _wheelTouch = nil;
     }
     [self updateCoachBar:_gamepadAttached ? NO : [self wheelShowingOrOpening]];
@@ -2450,9 +2418,6 @@ static int OGMDTapSampleCaptureOn(void) {
     if (_speedBadgeTouch != nil) return OGMDRouteSpeedBadge;
     if ([self speedBadgeShown] && CGRectContainsPoint([self speedBadgeRect], p))
         return OGMDRouteSpeedBadge;
-    if (_presentLimitTouch != nil) return OGMDRoutePresentLimit;
-    if ([self presentLimitChipShown] && CGRectContainsPoint([self presentLimitHitRect], p))
-        return OGMDRoutePresentLimit;
     if (CGRectContainsPoint([self handleZoneRect], p)) return OGMDRouteHandle;
     if (_virtualPadEnabled) return OGMDRoutePad;
     return OGMDRouteTactical;
@@ -2540,9 +2505,6 @@ static int OGMDTapSampleCaptureOn(void) {
             break;
         case OGMDRouteSkipBadge:
             _skipBadgeTouch = touch;
-            break;
-        case OGMDRoutePresentLimit:
-            if (_presentLimitTouch == nil) _presentLimitTouch = touch;
             break;
         case OGMDRouteTactical: {
             // Guide tracking (MainActivity.dispatchTouchEvent): first gameplay
@@ -2737,15 +2699,6 @@ static int OGMDTapSampleCaptureOn(void) {
                 }
             }
             break;
-        case OGMDRoutePresentLimit:
-            if (touch == _presentLimitTouch) {
-                _presentLimitTouch = nil;
-                if ([self presentLimitChipShown] && CGRectContainsPoint([self presentLimitHitRect], p)) {
-                    OGMDHapticKey();
-                    [self cyclePresentLimitFPS];
-                }
-            }
-            break;
         case OGMDRouteTactical: {
             if (_tacticalTouchCount > 0) _tacticalTouchCount--;
             if (_trackGameplayTouch && _tacticalTouchCount == 0) {
@@ -2833,9 +2786,6 @@ static int OGMDTapSampleCaptureOn(void) {
             break;
         case OGMDRouteSkipBadge:
             if (touch == _skipBadgeTouch) _skipBadgeTouch = nil;
-            break;
-        case OGMDRoutePresentLimit:
-            if (touch == _presentLimitTouch) _presentLimitTouch = nil;
             break;
         case OGMDRouteTactical: {
             if (_tacticalTouchCount > 0) _tacticalTouchCount--;
@@ -3183,19 +3133,6 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
                              OGMDColor(OGMD_GOLD), YES);
         CGContextRestoreGState(ctx);
     }
-    if ([self presentLimitChipShown]) {
-        const CGRect r = [self presentLimitChipRect];
-        if (!CGRectIsEmpty(r)) {
-            const CGFloat alpha = _sceneState == OGMD_SCENE_HIDDEN ? 0.82 : 0.94;
-            CGContextSaveGState(ctx);
-            CGContextSetAlpha(ctx, alpha);
-            OGMDDrawPlate(ctx, r, 7.0, OGMD_PLATE_SOFT_TOP, OGMD_PLATE_SOFT_MID, OGMD_PLATE_SOFT_BOTTOM,
-                          OGMD_BORDER_SOFT, OGMD_ICE, 0.0);
-            OGMDDrawCenteredText([self presentLimitChipText], CGRectGetMidX(r), CGRectGetMidY(r), 14.0,
-                                 r.size.width - 14.0, OGMDColor(OGMD_TEXT), YES);
-            CGContextRestoreGState(ctx);
-        }
-    }
 }
 
 - (void)drawWorkshopDock:(CGContextRef)ctx {
@@ -3519,15 +3456,18 @@ static void og_text_centered_block(NSString *text, CGRect rect, UIFont *font, UI
     case 6:
         if (_displayScaleMode == OGMD_SCALE_FIT_16X9) return @"原生 16:9";
         return _displayScaleMode == OGMD_SCALE_SMART ? @"畫面智能" : @"畫面全屏";
-    case 7: return _workshopVisible ? @"收起整備" : @"整備操作";
-    case 8: return _virtualPadEnabled ? @"虛擬按鍵 開" : @"虛擬按鍵 關";
+    case 7: return [NSString stringWithUTF8String:ogmd_present_limit_label((int)_presentLimitFPS)];
+    case 8: return _workshopVisible ? @"收起整備" : @"整備操作";
+    case 9: return _virtualPadEnabled ? @"虛擬按鍵 開" : @"虛擬按鍵 關";
     default: return @"";
     }
 }
 
 - (uint32_t)wingAccentAtIndex:(int)i {
-    if (i == 8 && _virtualPadEnabled) return OGMD_CYAN;
-    if (i == 7 && _workshopVisible) return OGMD_CYAN;
+    if (i == 9 && _virtualPadEnabled) return OGMD_CYAN;
+    if (i == 8 && _workshopVisible) return OGMD_CYAN;
+    if (i == 7 && _presentLimitFPS == OGMD_PRESENT_LIMIT_60) return OGMD_CYAN;
+    if (i == 7 && _presentLimitFPS == OGMD_PRESENT_LIMIT_30) return OGMD_GOLD;
     if ((i == 0 && _speedMode == OGMD_SPEED_2X) || (i == 5 && _autoSkipBattle) ||
         (i == 6 && _displayScaleMode == OGMD_SCALE_FIT_16X9))
         return OGMD_GOLD;
@@ -3585,12 +3525,24 @@ static void og_text_centered_block(NSString *text, CGRect rect, UIFont *font, UI
         break;
     }
     case 7:
+        // W3134: FPS cap wing — a small clock/gauge (time budget), directly
+        // after display scale.  Four hour ticks keep it distinct from the
+        // circular unit-details glyph (case 3) which has no outer ticks.
+        og_circleStroke(ctx, 0, 0, 8.8);
+        og_line(ctx, 0, -7.0, 0, -5.3);
+        og_line(ctx, 7.0, 0, 5.3, 0);
+        og_line(ctx, 0, 7.0, 0, 5.3);
+        og_line(ctx, -7.0, 0, -5.3, 0);
+        og_line(ctx, 0, 0, 0, -5.0);
+        og_line(ctx, 0, 0, 4.0, 2.6);
+        break;
+    case 8:
         for (int y = -6; y <= 6; y += 6) {
             og_line(ctx, -9, y, 9, y);
             og_circleStroke(ctx, y == 0 ? 4 : -4, y, 2);
         }
         break;
-    case 8: {
+    case 9: {
         CGPathRef outer = CGPathCreateWithRoundedRect(CGRectMake(-10, -6, 20, 12), 4, 4, NULL);
         CGContextAddPath(ctx, outer);
         CGContextStrokePath(ctx);
@@ -3745,7 +3697,8 @@ static void og_text_centered_block(NSString *text, CGRect rect, UIFont *font, UI
                    alpha:230.0 * pCore / 255.0];
         CGContextRestoreGState(ctx);
     }
-    // 3) Rotary Mecha Wheel: five visible slots on a curved arc, 9 wings total.
+    // 3) Rotary Mecha Wheel: five visible slots on a curved arc, 10 wings total
+    // (W3134: wing 7 = FPS cap, inserted right below display scale).
     const CGFloat baseH = ogmd_wheel_wing_height(f), baseW = ogmd_wheel_wing_width(f);
     for (int i = 0; i < kOGMDWingCount; ++i) {
         const CGFloat slot = (CGFloat)i - _wheelScroll;

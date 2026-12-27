@@ -60,15 +60,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger displayScaleMode;
 @property (nonatomic, copy, nullable) void (^displayScaleHandler)(NSInteger mode);
 
-// W3133: presentation-only FPS cap chip: 0 = original, 60 or 30 (never 45).
-// The host must seed presentLimitFPS with ps4_metal_screen_present_limit()
-// after attach so a diagnostic env override is reflected.  Assigning this
-// property only updates the visible chip; it does not persist or call the
-// handler.  A chip tap cycles 0 -> 60 -> 30 -> 0, calls presentLimitHandler
-// with the requested value and expects the value the core accepted back
-// (0/30/60), or -1 when the core rejected it.  The overlay persists the
-// accepted value to NSUserDefaults "moon_present_limit_fps"; on rejection it
-// keeps the previous state and logs.  The value survives background/foreground.
+// W3134: presentation-only FPS cap wing of the radial command wheel, directly
+// below the display-scale wing: 0 = original, 60 or 30 (never 45).  The host
+// seeds presentLimitFPS with ps4_metal_screen_present_limit() after attach so
+// a diagnostic env override is reflected.  A wing hit cycles 0 -> 60 -> 30 ->
+// 0 and keeps the wheel open; it calls presentLimitHandler with the requested
+// value and expects the value the core accepted back (0/30/60), or -1 when
+// the core rejected it.  The overlay persists only the accepted value to
+// NSUserDefaults "moon_present_limit_fps"; on rejection it keeps the previous
+// state and logs.  The value survives background/foreground.  Assigning
+// presentLimitFPS itself only refreshes the wing label, never persists.
 @property (nonatomic, assign) NSInteger presentLimitFPS;
 @property (nonatomic, copy, nullable) NSInteger (^presentLimitHandler)(NSInteger fps);
 

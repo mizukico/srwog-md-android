@@ -21,7 +21,7 @@ Layout:
 - `UI/` — UIKit/CoreGraphics/GameController overlay: `OGMDTouchOverlayView`
   (single full-screen touch target: gesture routing, implicit left stick,
   double-tap confirm, two-finger cancel/pinch/swipe, long-press fast-forward,
-  9-wing command wheel, optional virtual pad, speed badges, save/load panel,
+  10-wing command wheel (wing 7 = FPS cap), optional virtual pad, speed badges, save/load panel,
   haptics, left-edge back), `OGMDGamepadBridge` (GCController poller feeding the
   same ScePad snapshot) and `OGMDTouchStyle` (CG plate material).
 - `Assets/` — two optional decoration sprites copied from the Android port
@@ -318,68 +318,77 @@ the map cursor still scores below 16 on real frames):
   real colours, and blue-tile / bright-cyan / grey-block negatives plus the
   preserved `map_best_radius`.
 
-W3133 (2026-12-27; UI entry for the presentation-only FPS cap from core
-`1cb7492`; no change to the core limit algorithm):
 
-- **Control**: a small top-left chip labelled **"限帧 原" / "限帧 60" /
-  "限帧 30"** (0 = original/no cap).  One tap cycles **0 -> 60 -> 30 -> 0**;
-  45 is deliberately absent (`ogmd_present_limit_next` in
-  `Core/ogmd_present_limit.c`; host-tested from every state and with invalid
-  inputs).  It is always visible during normal play (not default-hidden): the
-  only hide conditions are the modal save picker, the transparency gauge and
-  gamepad takeover, mirroring the existing speed/auto-skip badges.  Drawn in
-  the same chamfered armour-plate style (soft plate, `OGMD_ICE` accent, 14 pt
-  semibold), 0.94 alpha in normal scenes / 0.82 on HIDDEN.
-- **Placement**: top-left, 8 pt inside the left safe-area inset and 6 pt below
-  the top inset (`ogmd_present_limit_chip_rect`, host-tested from the 874x402
-  device bounds with safe insets L/R 62, bottom 20).  Visual **88 x 32 pt** at
-  **(70, 6)**; hit rect is expanded 6 pt each side to **100 x 44 pt** (at
-  64,0) so the 44 pt minimum target is met.  It is entirely left of the
-  centre Dynamic Island and clear of the top-centre speed/skip badges, the
-  right handle/radar and the bottom coach/workshop.  RTL mirrors the chip to
-  the right safe edge (x = 716 on the same bounds); a very narrow safe span
-  shrinks the chip instead of crossing the safe boundary.  Geometry is in
-  Core so the RTL/safe-area cases are in host tests, not just ObjC.
-- **Persistence / effective value**: `OGMDKeyPresentLimit` is
-  `NSUserDefaults` **`moon_present_limit_fps`**.  After a user tap the
-  overlay persists only the value the core accepted and updates the label
-  immediately (logs `[ios-touch] present limit: user A -> B (persisted)`);
-  the host then calls `ps4_metal_screen_set_present_limit`.  If the handler
-  returns anything other than the requested accepted 0/30/60 (core reject /
-  -1) the chip keeps its old value, does not persist and logs
-  `present limit: core rejected ... -> keep N`.
-  Initial state: `commonInit` reads the defaults as a fallback, then
-  `ps4_ios_touch_host.m` sets `overlay.presentLimitFPS =
-  ps4_metal_screen_present_limit()` **before** adding the overlay, so the
-  chip shows the core's effective startup value (defaults 0, or an env
-  override).  Assigning `presentLimitFPS` only changes the visible chip; it
-  never writes defaults or calls the core.  The host handler maps the core's
-  0/-1 status to the accepted value via `ps4_metal_screen_present_limit()`.
-  Tapping with env forced: the change takes effect and is saved, but the env
-  override wins again on the next launch (diagnostic env only); the chip will
-  show the env value again.  Without env, the saved choice is loaded by the
-  core on next launch.  Background/foreground does not reset the ivar (the
-  foreground handler only redraws), so the chip stays in sync.
-- **Routing**: `OGMDRoutePresentLimit`, handled in touchesBegan/Moved/Ended/
-  Cancelled exactly like the speed badge (owner touch; the tap fires only if
-  the touch ends inside the hit rect; haptic key).  `routeForNewTouchAtPoint`
-  checks it after the speed/skip badges and **before the right handle zone,
-  virtual pad and the Tactical game route**; a touch on the chip never
-  reaches `tacticalBeginAtPoint`, the pixel classifier, long-press fast
-  forward, or direct touch.  Modal picker and wheel/workshop/gauge priority
-  is unchanged (same order as the existing badges; when the wheel is showing
-  new touches still go to the wheel).  The chip is behind the existing
-  always-visible-overlay order: drawn with the badges, before wheel/gauge.
-  A gamepad takeover clears the chip's owner touch.
-- **Tests / build**: host C suite **1042 checks, 0 failures** (963 + W3133
-  cycle/label/rect tests); new `ogmd_present_limit.c`, `OGMDTouchOverlayView.m`
+W3134 (2026-12-27; the user rejected W3133's standalone top-left chip; the
+presentation-only FPS cap now lives in the radial command wheel; no change to
+the core limit algorithm or to `ps4_metal_screen.*`):
+
+- **Chip fully removed**: `OGMDRoutePresentLimit`, `_presentLimitTouch`, the
+  chip rect/hit rect/text/shown helpers, the top-left drawing, and all
+  `touchesBegan/Moved/Ended/Cancelled` chip handling are gone.  There is no
+  ordinary-play touch hit area for FPS any more; the only entry is the wheel
+  wing below.  `ogmd_present_limit_chip_rect` and `OgmdPresentLimitRect` were
+  deleted from Core with their tests, so no dead chip code remains.
+- **Wing order (10 total, 5 visible slots)**: 0 speed, 1 skip scene, 2 command
+  list, 3 unit details, 4 cycle unit, 5 auto-skip, 6 display scale, **7 FPS
+  cap**, 8 workshop, 9 virtual pad.  `OgmdWheelAction` now has
+  `OGMD_WHEEL_PRESENT_LIMIT = 7`, `OGMD_WHEEL_WORKSHOP = 8`,
+  `OGMD_WHEEL_VIRTUAL_PAD = 9`; the Android original order (speed..vpad) is
+  otherwise preserved, with the iOS-only cap inserted directly below display
+  scale.  Core: `OGMD_WHEEL_WING_COUNT = 10`,
+  `OGMD_WHEEL_MAX_SCROLL = 5.0f`, `OGMD_WHEEL_VISIBLE_SLOTS = 5`; a
+  `_Static_assert` pins `WING_COUNT - VISIBLE_SLOTS == MAX_SCROLL`.
+  `ogmd_wheel_slot_visibility` uses the visible-slot last index (0..4) so the
+  visible window is unchanged.  Scrolling to 3 shows wing 7 at slot 4; fully
+  down (5) shows wings 5..9 with wing 7 at slot 2.  The bottom scroll chevron
+  already keys on `OGMD_WHEEL_MAX_SCROLL`, so it disappears only at 5; all
+  hit/detent/snap/rubber-band limits follow the same constant.
+- **Label/icon/state**: wing 7's label is the three-state helper text
+  **"限帧 原" / "限帧 60" / "限帧 30"** from
+  `ogmd_present_limit_label(_presentLimitFPS)`.  Its new line icon (case 7 in
+  `drawWingSymbol:`) is a small clock/gauge: circle, four hour ticks and two
+  hands — distinct from the unit-details glyph.  The old workshop lines icon
+  and virtual-pad pill icon moved to cases 8/9; labels and the cyan active
+  accents for workshop/virtual pad moved to 8/9 respectively.  Wing 7 is
+  `OGMD_ICE` when original, `OGMD_CYAN` at 60 and `OGMD_GOLD` at 30.  Labels
+  use the existing centred auto-shrink text (`maxWidth 94*sx`), so "限帧 60"
+  fits in the fixed wing width.
+- **Interaction**: `fireWheelWing:atX:` case 7 = haptic key, then
+  `cyclePresentLimitFPS`, then `return` (the wheel stays open like display
+  scale).  Cycle is **original(0) -> 60 -> 30 -> original**; 45 never
+  appears.  The handler contract and persistence are unchanged from W3133:
+  `presentLimitHandler(requested)` maps to the host's
+  `ps4_metal_screen_set_present_limit` (0/-1 status) + accepted-value read;
+  only `accepted == requested && accepted ∈ {0,30,60}` updates
+  `_presentLimitFPS`, writes `NSUserDefaults` **`moon_present_limit_fps`**,
+  and logs `[ios-touch] present limit: user A -> B (persisted)`.  A reject
+  keeps the old value, persists nothing and logs the error.  The host seed
+  `overlay.presentLimitFPS = ps4_metal_screen_present_limit()` stays, so the
+  initial label/cycle start is the core's effective value even with an env
+  override.  Env override still wins next launch unless removed; the value
+  survives background/foreground (ivar never reset).
+- **Touch routing**: the standalone `routeForNewTouchAtPoint` checks and
+  route cases are deleted.  A tap on wing 7 arrives through the wheel's
+  `ogmd_wheel_hit_node` (now 10 wings / max scroll 5), into
+  `wheelTouchEnded -> fireWheelWing:`, so it consumes only the wheel gesture
+  and cannot leak to Tactical/pixel-classifier/direct touch/long-press.
+  Picker/gauge/handle/pad priorities are unchanged.  Hot highlight works for
+  wing 7 through `_wheelHot` like the other wings.
+- **Tests / build**: host C **1023 checks, 0 failures** (W3108 963 plus the
+  wheel/growth and FPS cycle tests; the deleted W3133 chip-rect checks are
+  gone).  New/updated tests cover 10 wings, max scroll 5, the
+  `WING_COUNT - VISIBLE_SLOTS == MAX_SCROLL` invariant, wing 7 hit at scrolls
+  3 / 4.5 / 5, neighbours 5/6/8/9 still hit, old wing 8/9 targets at the
+  bottom slots, rubber-band/detent/snap at 5, and 0->60->30->0 with 45
+  rejected.  `ogmd_wheel.c`, `ogmd_present_limit.c`, `OGMDTouchOverlayView.m`
   and `ps4_ios_touch_host.m` compile with the real iPhoneOS 27.1 SDK / clang
-  23.1.4 at `-target arm64-apple-ios27.0 -c -O2` (3/3 OK; only the existing
-  `UIScreen.mainScreen` deprecation warning).
-- **Device check**: tap the top-left chip a few times; log should show
-  `[ios-touch] present limit: user 0 -> 60 (persisted)` (then 30, then 原) and
-  `[metal-screen] present limit 60 fps (set)`.  The presenter's existing
-  `[metal-screen] present: ...` / `displayed` statistics should show the
-  admitted/presented rate drop to the cap.  Kill/relaunch to confirm the
-  chosen value reloads; remove any `PS4_PRESENT_LIMIT` / `PS4_GNM_PRESENT_LIMIT`
-  from the environment first, otherwise that diagnostic override wins.
+  23.1.4 at `-target arm64-apple-ios27.0 -c -O2` — see W3134 self-check log
+  for the exact warning list (no new warnings expected).
+- **Device check**: open the right-edge wheel, scroll down past display scale
+  (two slots; scroll cue at bottom), see **限帧 原** directly below **畫面全屏 /
+  畫面智能 / 原生 16:9**, and tap it three times — the wheel remains open and
+  the label cycles 原 → 60 → 30 → 原.  Log: `[ios-touch] present limit: user
+  0 -> 60 (persisted)` + `[metal-screen] present limit 60 fps (set)`; the
+  existing `[metal-screen] present: displayed …` / `present limit … admitted
+  … dropped by limit …` stats show the presented rate.  Relaunch (remove env
+  first) to confirm `moon_present_limit_fps` reloads.
