@@ -956,21 +956,24 @@ public:
     // The depth surface at the address with `samples` samples (a 1x surface and its 2x twin of PS4
     // Pro checkerboard rendering share the memory); nil if none.
     id<MTLTexture> FindDepthTarget(uint64_t address, uint32_t samples) const;
-    // The depth target a color/stencil-plane read of `img` may use: same layout as checked by
-    // DepthHoldsImage/StencilHoldsImage (tile_mode/pitch/POW2PAD; extent and texel size fit).
-    // Unlike FindDepthTarget, never returns a covering-but-layout-incompatible depth surface.
+    // The depth target a color/stencil-plane read of `img` may use: the same single newest
+    // authority entry as DepthHoldsImage/StencilHoldsImage, approved only when that authority
+    // has the required layout, extent, texel size (and for color, matching samples) and no
+    // applicable Color surface written after it. Never falls back to older entries.
     id<MTLTexture> FindDepthTargetForColorImage(const ImageDesc& img) const;
     id<MTLTexture> FindDepthTargetForStencilImage(const ImageDesc& img, uint64_t z_address) const;
-    // A true depth T# (ib.is_depth) lookup: only depth entries whose surface layout is compatible
-    // with img; samples preference is the old first-exact-then-any order. Never returns an
-    // incompatible old entry when a newer covering depth exists (G4/G7).
+    // A true depth T# (ib.is_depth) lookup: the same single newest Depth authority must have
+    // compatible layout, covering extent, matching bytes/format and matching sample count.
+    // There is no older exact-sample/compatible fallback; nil falls back to DepthFromMemory.
     id<MTLTexture> FindDepthTargetForDepthImage(uint64_t address, const ImageDesc& img) const;
-    // Whether the depth target at the image's address is what a color read of it finds: the texel
-    // size and extent fit, and no color surface there that fits was written later. Otherwise the
-    // memory was a depth surface once and holds something else now (a streamed texture).
+    // Whether the globally newest Depth entry at the image's address is what a color read of it
+    // finds: that authority must fit texel size/extent/sample/layout and no Color surface there
+    // that fits was written later. No older depth is consulted when the authority fails.
+    // Otherwise the memory was a depth surface once and holds something else now.
     bool DepthHoldsImage(const ImageDesc& img) const;
-    // The same for an image at the stencil address of the depth target at z_address: an 8-bit image
-    // that fits it. The address alone says nothing: the game reuses that memory.
+    // The same authority rule for an 8-bit image at the stencil address of the depth target at
+    // z_address: extent/layout fit, color freshness, then the caller's stencil format check.
+    // The address alone says nothing: the game reuses that memory.
     bool StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const;
     // Another depth surface of the same memory, format and size but a different sample count
     // (PS4 Pro checkerboard rendering uses one buffer as 2x and as 1x depth); nil if none.
@@ -1109,6 +1112,23 @@ public:
 
 private:
     struct Entry;
+    // W3146: one shared depth selection result for DepthHoldsImage / StencilHoldsImage and the
+    // three FindDepthTargetFor*Image lookups. `entry` is always the globally newest valid Depth
+    // Entry at the address (no layout/bytes/extent/sample prefilter); the boolean fields are
+    // checked only on that authority. `approved` is the final decision for the requested purpose.
+    enum class DepthAuthorityPurpose : uint8_t { ColorRead, StencilRead, TrueDepth };
+    struct DepthAuthority {
+        const Entry* entry = nullptr;
+        bool layout_ok = false;
+        bool bytes_ok = false;
+        bool extent_ok = false;
+        bool samples_ok = false;
+        bool color_allows = true;
+        bool approved = false;
+    };
+    DepthAuthority SelectDepthAuthorityLocked(const ImageDesc& img, uint64_t address,
+                                               const ps4gnm_texalias::Layout& sampled_layout,
+                                               DepthAuthorityPurpose purpose) const;
     bool UploadLocked(Entry* e);
     bool UploadLockedImpl(Entry* e);
     bool UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed);

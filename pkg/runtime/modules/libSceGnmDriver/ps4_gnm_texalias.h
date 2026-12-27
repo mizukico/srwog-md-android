@@ -89,18 +89,14 @@ static inline bool DepthCompatible(const Layout& sampled, const Layout& depth) {
     return true;
 }
 
-// G4 (W3143): selection rule for the depth lookups that filter by layout. `filtered` is the
-// newest layout-compatible covering depth, `covering` the newest covering depth under
-// bytes/extent alone (no layout filter; samples preference stays with the caller). If the
-// newest covering depth is newer than the filtered choice and its layout is incompatible, the
-// old compatible entry must not be used: the guest address was last written by a surface of a
-// different layout. A newer compatible entry is harmless even when its sample count differs.
-static inline bool DepthSelectionAllowed(bool has_filtered, uint64_t filtered_order,
-                                         bool has_covering, uint64_t covering_order,
-                                         bool covering_layout_ok) {
-    if (!has_filtered) return false;
-    if (has_covering && covering_order > filtered_order && !covering_layout_ok) return false;
-    return true;
+// W3146 depth authority rule. All depth lookups first take the globally newest valid Depth Entry
+// at the address (no layout/bytes/extent/sample prefilter), then check that one authority for
+// their purpose. If any required property is false the result is false/nil; there is no fallback
+// to an older exact-sample, compatible-layout or larger-extent entry. This helper is pure so the
+// host test can pin the rule (the TextureCache selector supplies these fields from its authority).
+static inline bool DepthAuthorityAllowed(bool has_authority, bool layout_ok, bool bytes_ok,
+                                          bool extent_ok, bool samples_ok, bool purpose_ok) {
+    return has_authority && layout_ok && bytes_ok && extent_ok && samples_ok && purpose_ok;
 }
 
 } // namespace ps4gnm_texalias

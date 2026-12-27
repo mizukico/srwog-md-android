@@ -212,6 +212,7 @@ int main() {
         later.num_slices = 1;
         Check(cache.GetColorTarget(later, false) != nil, "color target missing");
         Check(!cache.DepthHoldsImage(read), "a color surface written later");
+        Check(cache.FindDepthTargetForColorImage(read) == nil, "color finder must match bool after newer Color");
         Check(cache.GetDepthTarget(depth) != nil && cache.DepthHoldsImage(read), "the depth target written again");
 
         ImageDesc plane = read;
@@ -220,6 +221,13 @@ int main() {
         plane.nfmt = NumberFormat::Uint;
         plane.pixel = GetPixelFormat(plane.dfmt, plane.nfmt);
         plane.tile_mode = depth.tile_mode;
+        ImageDesc depth_view = read;
+        depth_view.raw_dfmt = (uint32_t)DataFormat::Format32;
+        depth_view.raw_nfmt = (uint32_t)NumberFormat::Float;
+        depth_view.dfmt = DataFormat::Format32;
+        depth_view.nfmt = NumberFormat::Float;
+        depth_view.pixel = GetPixelFormat(depth_view.dfmt, depth_view.nfmt);
+        depth_view.num_samples = 1;
 
         // G4/G7: W3140 may keep two Depth entries at one address (different tile/pitch). A newer
         // incompatible covering depth must block the older compatible one for color, stencil and
@@ -230,11 +238,98 @@ int main() {
         Check(cache.GetDepthTarget(depth_b) != nil, "second same-address depth target");
         Check(!cache.DepthHoldsImage(read), "older compatible depth after a newer incompatible depth");
         Check(cache.FindDepthTargetForColorImage(read) == nil, "older color depth target after newer incompatible");
-        Check(cache.FindDepthTargetForDepthImage(262144, read) == nil, "older true-depth target after newer incompatible");
+        Check(cache.FindDepthTargetForDepthImage(262144, depth_view) == nil,
+              "older true-depth target after newer incompatible");
         Check(!cache.StencilHoldsImage(plane, 262144), "older stencil depth after newer incompatible");
         Check(cache.FindDepthTargetForStencilImage(plane, 262144) == nil, "older stencil target after newer incompatible");
         Check(cache.GetDepthTarget(depth) != nil && cache.DepthHoldsImage(read), "restored depth layout for color");
-        Check(cache.FindDepthTargetForDepthImage(262144, read) != nil, "restored true-depth layout");
+        Check(cache.FindDepthTargetForDepthImage(262144, depth_view) != nil, "restored true-depth layout");
+
+        // W3146 F1: same-layout E1(s1) -> Color C -> newer E2(s2). E2 is the sole authority;
+        // an s1 view must not fall back to E1 before C. A matching s2 view uses E2.
+        const uint64_t f1_addr = 0xE0000;
+        DepthTarget f1_s1 = depth;
+        f1_s1.z_read_address = f1_s1.z_write_address = f1_addr;
+        Check(cache.GetDepthTarget(f1_s1) != nil, "F1 old s1 depth");
+        ColorTarget f1_color = later;
+        f1_color.address = f1_addr;
+        f1_color.pitch = f1_color.height = 64;
+        f1_color.num_slices = 1;
+        Check(cache.GetColorTarget(f1_color, false) != nil, "F1 color C between E1 and E2");
+        DepthTarget f1_s2 = f1_s1;
+        f1_s2.num_samples = 2;
+        Check(cache.GetDepthTarget(f1_s2) != nil, "F1 newer s2 depth");
+        ImageDesc f1_read = read;
+        f1_read.address = f1_addr;
+        f1_read.num_samples = 1;
+        Check(!cache.DepthHoldsImage(f1_read), "F1 older s1 depth after newer s2 authority");
+        Check(cache.FindDepthTargetForColorImage(f1_read) == nil, "F1 finder returned older exact-sample s1");
+        ImageDesc f1_depth = depth_view;
+        f1_depth.address = f1_addr;
+        f1_depth.num_samples = 1;
+        Check(cache.FindDepthTargetForDepthImage(f1_addr, f1_depth) == nil,
+              "F1 true-depth finder returned older exact-sample s1");
+        ImageDesc f1_read_ms = f1_read;
+        f1_read_ms.num_samples = 2;
+        Check(cache.DepthHoldsImage(f1_read_ms), "F1 matching s2 view uses the authority");
+        id<MTLTexture> f1_e2 = cache.FindDepthTargetForColorImage(f1_read_ms);
+        Check(f1_e2 != nil && f1_e2.sampleCount == 2, "F1 matching s2 finder returns authority E2");
+        Check(cache.GetDepthTarget(f1_s1) != nil && cache.DepthHoldsImage(f1_read),
+              "F1 restored s1 authority for color");
+        Check(cache.FindDepthTargetForColorImage(f1_read) != nil, "F1 restored s1 color finder");
+        Check(cache.FindDepthTargetForDepthImage(f1_addr, f1_depth) != nil, "F1 restored s1 true-depth finder");
+
+        // W3146 F2a: a newer Depth16Unorm (2 B) at the same address supersedes the older
+        // Depth32Float (4 B) authority even though it no longer matches a 4-byte color T#.
+        const uint64_t f2_bpp_addr = 0xF0000;
+        DepthTarget f2_d32 = depth;
+        f2_d32.z_read_address = f2_d32.z_write_address = f2_bpp_addr;
+        Check(cache.GetDepthTarget(f2_d32) != nil, "F2 Depth32 baseline");
+        ImageDesc f2_read = read;
+        f2_read.address = f2_bpp_addr;
+        Check(cache.DepthHoldsImage(f2_read), "F2 Depth32 baseline color read");
+        ImageDesc f2_depth_view = depth_view;
+        f2_depth_view.address = f2_bpp_addr;
+        Check(cache.FindDepthTargetForDepthImage(f2_bpp_addr, f2_depth_view) != nil, "F2 Depth32 baseline true-depth");
+        DepthTarget f2_d16 = f2_d32;
+        f2_d16.z_format = ZFormat::Z16;
+        f2_d16.mtl_format = MTLPixelFormatDepth16Unorm;
+        f2_d16.bpp = 16;
+        f2_d16.slice_bytes = 64 * 64 * 2;
+        Check(cache.GetDepthTarget(f2_d16) != nil, "F2 newer Depth16 depth");
+        Check(!cache.DepthHoldsImage(f2_read), "F2 newer Depth16 blocked the older Depth32");
+        Check(cache.FindDepthTargetForColorImage(f2_read) == nil, "F2 color finder returned older Depth32");
+        Check(cache.FindDepthTargetForDepthImage(f2_bpp_addr, f2_depth_view) == nil,
+              "F2 true-depth finder returned older Depth32 over Depth16 authority");
+
+        // W3146 F2b: a newer but smaller-extent Depth supersedes older depth for both color and
+        // stencil lookups; the older larger target must not be used.
+        const uint64_t f2_extent_addr = 0xF8000;
+        DepthTarget f2_big = depth;
+        f2_big.z_read_address = f2_big.z_write_address = f2_extent_addr;
+        Check(cache.GetDepthTarget(f2_big) != nil, "F2 large baseline");
+        ImageDesc f2_extent_read = read;
+        f2_extent_read.address = f2_extent_addr;
+        ImageDesc f2_extent_depth = depth_view;
+        f2_extent_depth.address = f2_extent_addr;
+        ImageDesc f2_extent_plane = plane;
+        f2_extent_plane.address = 0x60000;
+        Check(cache.DepthHoldsImage(f2_extent_read) && cache.StencilHoldsImage(f2_extent_plane, f2_extent_addr),
+              "F2 large baseline color/stencil");
+        Check(cache.FindDepthTargetForDepthImage(f2_extent_addr, f2_extent_depth) != nil,
+              "F2 large baseline true-depth");
+        DepthTarget f2_small = f2_big;
+        f2_small.extent_width = f2_small.extent_height = 32;
+        Check(cache.GetDepthTarget(f2_small) != nil, "F2 newer smaller-extent depth");
+        Check(!cache.DepthHoldsImage(f2_extent_read), "F2 smaller newer depth blocked older color depth");
+        Check(cache.FindDepthTargetForColorImage(f2_extent_read) == nil,
+              "F2 color finder returned older larger depth");
+        Check(!cache.StencilHoldsImage(f2_extent_plane, f2_extent_addr),
+              "F2 smaller newer depth blocked older stencil depth");
+        Check(cache.FindDepthTargetForStencilImage(f2_extent_plane, f2_extent_addr) == nil,
+              "F2 stencil finder returned older larger depth");
+        Check(cache.FindDepthTargetForDepthImage(f2_extent_addr, f2_extent_depth) == nil,
+              "F2 true-depth finder returned older larger depth");
 
         // An image at the stencil address of that depth target: its stencil plane only as an 8-bit
         // image that fits. Hogwarts Legacy reuses the memory for 34x34 blocks of virtual texture
@@ -259,7 +354,7 @@ int main() {
         Check(cache.GetStorageTexture(plane) != nil && cache.StencilHoldsImage(plane, 262144),
               "a storage image over the whole plane is copied into the stencil");
         other = plane;
-        other.width = other.height = other.pitch = 32;
+        other.width = other.height = 32; // smaller view keeps the plane's 64-texel row pitch
         Check(cache.StencilHoldsImage(other, 262144), "a smaller read of the plane");
         Check(cache.GetStorageTexture(other) != nil && !cache.StencilHoldsImage(other, 262144),
               "a smaller 8-bit surface written later");

@@ -8,7 +8,7 @@
 
 using ps4gnm_texalias::Compatible;
 using ps4gnm_texalias::DepthCompatible;
-using ps4gnm_texalias::DepthSelectionAllowed;
+using ps4gnm_texalias::DepthAuthorityAllowed;
 using ps4gnm_texalias::Layout;
 using ps4gnm_texalias::Pow2PadIsNoOp;
 
@@ -132,14 +132,14 @@ int main() {
     depth_neo.bank_swizzle = 7;
     CHECK(DepthCompatible(Sampled(13, 1024, 1024), depth_neo));
 
-    // ---- W3143 G4: newest covering depth wins even when it is layout-incompatible ----------
-    // filtered = newest layout-compatible entry, covering = newest under bytes/extent only.
-    CHECK(!DepthSelectionAllowed(/*has_filtered=*/false, 0, false, 0, true));
-    CHECK(DepthSelectionAllowed(/*has_filtered=*/true, 5, /*has_covering=*/false, 0, false));
-    CHECK(!DepthSelectionAllowed(true, 5, true, /*covering_order=*/6, /*covering_layout_ok=*/false));
-    CHECK(DepthSelectionAllowed(true, 5, true, 6, /*covering_layout_ok=*/true));
-    CHECK(DepthSelectionAllowed(true, 5, true, 4, false));
-    CHECK(DepthSelectionAllowed(true, 5, true, 5, false)); // same entry cannot newly block itself
+    // ---- W3146 G4: the one newest authority must satisfy every condition; no old-entry fallback --
+    CHECK(!DepthAuthorityAllowed(/*has_authority=*/false, true, true, true, true, true));
+    CHECK(DepthAuthorityAllowed(true, true, true, true, true, true));
+    CHECK(!DepthAuthorityAllowed(true, /*layout_ok=*/false, true, true, true, true));
+    CHECK(!DepthAuthorityAllowed(true, true, /*bytes_ok=*/false, true, true, true));
+    CHECK(!DepthAuthorityAllowed(true, true, true, /*extent_ok=*/false, true, true));
+    CHECK(!DepthAuthorityAllowed(true, true, true, true, /*samples_ok=*/false, true));
+    CHECK(!DepthAuthorityAllowed(true, true, true, true, true, /*purpose_ok=*/false));
 
     if (failures) {
         std::printf("gnm_texalias_test: %d FAILED\n", failures);

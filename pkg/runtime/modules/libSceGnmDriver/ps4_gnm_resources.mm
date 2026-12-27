@@ -4910,49 +4910,83 @@ static const char* DepthEntryFormatName(uint32_t fmt) {
     }
 }
 
+TextureCache::DepthAuthority TextureCache::SelectDepthAuthorityLocked(
+    const ImageDesc& img, uint64_t address, const ps4gnm_texalias::Layout& sampled_layout,
+    DepthAuthorityPurpose purpose) const {
+    DepthAuthority a;
+    // The authority is the one globally newest valid Depth entry at this address. Do not prefilter
+    // by layout, bytes, extent or sample count: every newer Depth (even Depth16 or a smaller
+    // extent, or another sample count) supersedes older entries for this address.
+    a.entry = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
+    if (!a.entry) return a;
+    const Entry* d = a.entry;
+    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+    a.extent_ok = extent(d);
+    a.layout_ok = ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(d->surf));
+    const uint32_t depth_bytes = d->mtl_format == MTLPixelFormatDepth16Unorm ? 2u : 4u;
+    if (purpose == DepthAuthorityPurpose::ColorRead) {
+        a.bytes_ok = depth_bytes == img.pixel.bytes_per_block;
+        // DepthCompanion keeps dt.sampleCount (1x R32F or a 2DMultisample companion), and
+        // AdaptTexture does not convert 2D <-> 2DMultisample. A sample mismatch is rejected for
+        // both the bool and the finder rather than falling back to an older exact-sample entry.
+        a.samples_ok = d->tex.sampleCount == std::max(1u, img.num_samples);
+        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+            return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
+        });
+        a.color_allows = !c || c->write_order <= d->write_order;
+        a.approved = ps4gnm_texalias::DepthAuthorityAllowed(true, a.layout_ok, a.bytes_ok, a.extent_ok,
+                                                             a.samples_ok, a.color_allows);
+    } else if (purpose == DepthAuthorityPurpose::StencilRead) {
+        // An 8-bit stencil T# has no depth texel-size or sample check; the old path compared only
+        // extent/layout. The caller still requires the Depth32Float_Stencil8 pixel format.
+        a.bytes_ok = true;
+        a.samples_ok = true;
+        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
+            // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
+            if (e->mtl_format == MTLPixelFormatR8Uint && e->width == d->width && e->height == d->height) return false;
+            return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == 1 && extent(e);
+        });
+        a.color_allows = !c || c->write_order <= d->write_order;
+        a.approved = ps4gnm_texalias::DepthAuthorityAllowed(true, a.layout_ok, true, a.extent_ok, true,
+                                                             a.color_allows);
+    } else {
+        a.bytes_ok = depth_bytes == img.pixel.bytes_per_block;
+        a.samples_ok = d->tex.sampleCount == std::max(1u, img.num_samples);
+        bool format_ok = false;
+        switch (img.raw_dfmt) {
+        case 2: format_ok = d->mtl_format == (uint32_t)MTLPixelFormatDepth16Unorm; break;
+        case 4: format_ok = d->mtl_format == (uint32_t)MTLPixelFormatDepth32Float ||
+                            d->mtl_format == (uint32_t)MTLPixelFormatDepth32Float_Stencil8; break;
+        default: break;
+        }
+        a.color_allows = true;
+        a.approved = ps4gnm_texalias::DepthAuthorityAllowed(true, a.layout_ok, a.bytes_ok, a.extent_ok,
+                                                             a.samples_ok, format_ok);
+    }
+    return a;
+}
+
 bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
     if (img.pixel.compressed) return false;
     const SurfaceDesc sd = img.ToSurfaceDesc();
     const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
-    bool result = false, log_reject = false;
+    bool approved = false, log_reject = false;
     uint32_t log_w = 0, log_h = 0, log_fmt = 0, log_pitch = 0, log_tile = 0;
     {
         TimedLock lk(mutex_);
-        const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
-        const auto bytes_ok = [&](const Entry* c) {
-            return (c->mtl_format == MTLPixelFormatDepth16Unorm ? 2u : 4u) == img.pixel.bytes_per_block;
-        };
-        const auto layout_ok = [&](const Entry* c) {
-            return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
-        };
-        // G4: the newest covering depth (bytes/extent only, any layout) is the authority. A
-        // newer incompatible Depth B must not silently fall back to an older compatible A.
-        const Entry* covering = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
-            return bytes_ok(c) && extent(c);
-        });
-        const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
-            return bytes_ok(c) && extent(c) && layout_ok(c);
-        });
-        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
-            return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
-        });
-        if (ps4gnm_texalias::DepthSelectionAllowed(d != nullptr, d ? d->write_order : 0, covering != nullptr,
-                                                   covering ? covering->write_order : 0,
-                                                   covering != nullptr && layout_ok(covering))) {
-            result = !c || c->write_order <= d->write_order;
-        } else {
-            // The new layout filter refused every covering depth candidate. Log once per address
-            // only if the old bytes/extent-only test would have hit one and no newer/same Color
-            // target would have hidden it (the W3140 2607 red-block case).
-            if (covering && (!c || c->write_order <= covering->write_order) && !layout_ok(covering) &&
-                depth_layout_reject_logged_.insert(img.address).second) {
-                log_reject = true;
-                log_w = covering->width;
-                log_h = covering->height;
-                log_fmt = covering->mtl_format;
-                log_pitch = covering->surf.pitch;
-                log_tile = (uint32_t)covering->surf.tile_mode;
-            }
+        const DepthAuthority a =
+            SelectDepthAuthorityLocked(img, img.address, sampled_layout, DepthAuthorityPurpose::ColorRead);
+        approved = a.approved;
+        // Log only from the actual authority and only when its layout is the reason it fails the
+        // old bytes/extent-compatible rule (no older entry may be substituted in the message).
+        if (!a.approved && a.entry && !a.layout_ok && a.bytes_ok && a.extent_ok && a.color_allows &&
+            depth_layout_reject_logged_.insert(img.address).second) {
+            log_reject = true;
+            log_w = a.entry->width;
+            log_h = a.entry->height;
+            log_fmt = a.entry->mtl_format;
+            log_pitch = a.entry->surf.pitch;
+            log_tile = (uint32_t)a.entry->surf.tile_mode;
         }
     }
     if (log_reject) {
@@ -4962,7 +4996,7 @@ bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
                 (unsigned long long)img.address, img.width, img.height, NameOf(img.dfmt), sd.pitch,
                 (unsigned)sd.tile_mode, log_w, log_h, DepthEntryFormatName(log_fmt), log_pitch, log_tile);
     }
-    return result;
+    return approved;
 }
 
 bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const {
@@ -4970,24 +5004,8 @@ bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) c
     const SurfaceDesc sd = img.ToSurfaceDesc();
     const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
     TimedLock lk(mutex_);
-    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
-    const auto layout_ok = [&](const Entry* c) {
-        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
-    };
-    const Entry* covering = LastWrittenLocked(z_address, Entry::Depth, extent);
-    const Entry* d = LastWrittenLocked(z_address, Entry::Depth, [&](const Entry* c) {
-        return extent(c) && layout_ok(c);
-    });
-    if (!ps4gnm_texalias::DepthSelectionAllowed(d != nullptr, d ? d->write_order : 0, covering != nullptr,
-                                                covering ? covering->write_order : 0,
-                                                covering != nullptr && layout_ok(covering)))
-        return false;
-    const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
-        // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
-        if (e->mtl_format == MTLPixelFormatR8Uint && e->width == d->width && e->height == d->height) return false;
-        return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == 1 && extent(e);
-    });
-    return !c || c->write_order <= d->write_order;
+    return SelectDepthAuthorityLocked(img, z_address, sampled_layout,
+                                      DepthAuthorityPurpose::StencilRead).approved;
 }
 
 id<MTLTexture> TextureCache::FindDepthTargetForColorImage(const ImageDesc& img) const {
@@ -4995,26 +5013,10 @@ id<MTLTexture> TextureCache::FindDepthTargetForColorImage(const ImageDesc& img) 
     const SurfaceDesc sd = img.ToSurfaceDesc();
     const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
     TimedLock lk(mutex_);
-    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
-    const auto layout_ok = [&](const Entry* c) {
-        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
-    };
-    const auto valid = [&](const Entry* c) {
-        const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
-        return bytes == img.pixel.bytes_per_block && extent(c) && layout_ok(c);
-    };
-    const Entry* covering = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
-        const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
-        return bytes == img.pixel.bytes_per_block && extent(c);
-    });
-    const Entry* e = LastWrittenLocked(img.address, Entry::Depth,
-                                       [&](const Entry* c) { return valid(c) && c->tex.sampleCount == std::max(1u, img.num_samples); });
-    if (!e) e = LastWrittenLocked(img.address, Entry::Depth, valid);
-    if (!ps4gnm_texalias::DepthSelectionAllowed(e != nullptr, e ? e->write_order : 0, covering != nullptr,
-                                                covering ? covering->write_order : 0,
-                                                covering != nullptr && layout_ok(covering)))
-        return nil;
-    return e ? (TouchLocked(e), e->tex) : nil;
+    const DepthAuthority a =
+        SelectDepthAuthorityLocked(img, img.address, sampled_layout, DepthAuthorityPurpose::ColorRead);
+    if (!a.approved) return nil;
+    return TouchLocked(a.entry), a.entry->tex;
 }
 
 id<MTLTexture> TextureCache::FindDepthTargetForStencilImage(const ImageDesc& img, uint64_t z_address) const {
@@ -5022,41 +5024,21 @@ id<MTLTexture> TextureCache::FindDepthTargetForStencilImage(const ImageDesc& img
     const SurfaceDesc sd = img.ToSurfaceDesc();
     const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
     TimedLock lk(mutex_);
-    const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
-    const auto layout_ok = [&](const Entry* c) {
-        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
-    };
-    const Entry* covering = LastWrittenLocked(z_address, Entry::Depth, extent);
-    const Entry* e = LastWrittenLocked(z_address, Entry::Depth, [&](const Entry* c) {
-        return extent(c) && layout_ok(c);
-    });
-    if (!ps4gnm_texalias::DepthSelectionAllowed(e != nullptr, e ? e->write_order : 0, covering != nullptr,
-                                                covering ? covering->write_order : 0,
-                                                covering != nullptr && layout_ok(covering)))
-        return nil;
-    return e ? (TouchLocked(e), e->tex) : nil;
+    const DepthAuthority a =
+        SelectDepthAuthorityLocked(img, z_address, sampled_layout, DepthAuthorityPurpose::StencilRead);
+    if (!a.approved) return nil;
+    return TouchLocked(a.entry), a.entry->tex;
 }
 
 id<MTLTexture> TextureCache::FindDepthTargetForDepthImage(uint64_t address, const ImageDesc& img) const {
+    if (img.pixel.compressed) return nil;
     TimedLock lk(mutex_);
     const SurfaceDesc sd = img.ToSurfaceDesc();
     const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
-    const auto layout_ok = [&](const Entry* c) {
-        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
-    };
-    // G7: a true depth T# must describe the same depth surface layout. Keep the old
-    // first-exact-samples-then-any preference, but among layout-compatible entries only; G4
-    // still blocks an older compatible entry when a newer covering depth has another layout.
-    const Entry* covering = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
-    const Entry* e = LastWrittenLocked(address, Entry::Depth, [&](const Entry* c) {
-        return layout_ok(c) && c->tex.sampleCount == std::max(1u, img.num_samples);
-    });
-    if (!e) e = LastWrittenLocked(address, Entry::Depth, layout_ok);
-    if (!ps4gnm_texalias::DepthSelectionAllowed(e != nullptr, e ? e->write_order : 0, covering != nullptr,
-                                                covering ? covering->write_order : 0,
-                                                covering != nullptr && layout_ok(covering)))
-        return nil;
-    return e ? (TouchLocked(e), e->tex) : nil;
+    const DepthAuthority a =
+        SelectDepthAuthorityLocked(img, address, sampled_layout, DepthAuthorityPurpose::TrueDepth);
+    if (!a.approved) return nil;
+    return TouchLocked(a.entry), a.entry->tex;
 }
 
 bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_t written_bytes,
