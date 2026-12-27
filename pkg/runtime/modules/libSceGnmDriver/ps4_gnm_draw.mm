@@ -6688,10 +6688,14 @@ void SyncR32fToDepth(uint64_t addr, id<MTLTexture> src) {
     if (HasStencil(dt.pixelFormat)) pd.stencil = {dt, nil, 0, GnmLoad::Load, GnmStore::Store};
     pd.width = (uint32_t)std::min(dt.width, src.width);
     pd.height = (uint32_t)std::min(dt.height, src.height);
-    FullscreenPass(*S.be, pd, pso, S.depth_copy_dss, src);
+    const bool copied = FullscreenPass(*S.be, pd, pso, S.depth_copy_dss, src);
     S.pending = true;
     BumpDepthVersion(dt);
     LogWork("storage -> depth copy");
+    // W3238 B2: the R32F storage image is a Color entry newer than the depth target. The copy into
+    // the depth surface is a real GPU write, so a successfully encoded pass must make the Depth
+    // entry the newest write again; a failed BeginRender must not.
+    if (copied) S.tex->NoteDepthTargetWritten(dt);
 }
 
 // Copies what the dispatch stored to linear images into guest memory, where the hardware writes it

@@ -82,8 +82,8 @@ static ImageDesc Sample(uint64_t address, uint32_t size, TileMode tile, DataForm
     return img;
 }
 
-static ImageDesc TrueDepth(uint64_t address, uint32_t size) {
-    ImageDesc img = Sample(address, size, TileMode::DisplayLinearAligned, DataFormat::Format32,
+static ImageDesc TrueDepth(uint64_t address, uint32_t size, TileMode tile) {
+    ImageDesc img = Sample(address, size, tile, DataFormat::Format32,
                            NumberFormat::Float);
     img.raw_dfmt = (uint32_t)DataFormat::Format32;
     img.raw_nfmt = (uint32_t)NumberFormat::Float;
@@ -119,6 +119,8 @@ int main() {
                   "H1 baseline: the sampled T# reads the Color target at A");
             DepthTarget depth = Depth32(A, 64);
             Check(cache.GetDepthTarget(depth) != nil, "H1: newer Depth at A missing");
+            // The layout mismatch also makes DepthHoldsImage false without H1; the H1 regression is
+            // the stale Color alias checks below (FindColorTargetForImage / GetTexture / storage).
             Check(!cache.DepthHoldsImage(read), "H1: the newer Depth makes the depth-as-color authority stale");
             Check(cache.FindColorTargetForImage(A, 64, 64, read.pixel.mtl_format, SampledLayout(read), 1) == nil,
                   "H1: FindColorTargetForImage returned the old Color target through a newer Depth");
@@ -139,7 +141,7 @@ int main() {
             id<MTLTexture> dtex = cache.GetDepthTarget(depth);
             Check(dtex != nil, "H2: Depth target at A missing");
             ImageDesc read = Sample(A, 64, depth.tile_mode, DataFormat::Format8_8_8_8, NumberFormat::Unorm);
-            ImageDesc true_depth = TrueDepth(A, 64);
+            ImageDesc true_depth = TrueDepth(A, 64, depth.tile_mode);
             Check(cache.DepthHoldsImage(read), "H2 baseline: depth-as-color is accepted");
             Check(cache.FindDepthTargetForDepthImage(A, true_depth) != nil, "H2 baseline: true-depth is accepted");
             // RGBA16F = 8 bytes per texel; the old Color freshness filter ignored it (4-byte only).
@@ -156,6 +158,37 @@ int main() {
             Check(!cache.DepthHoldsImage(read), "H2 ColorRead: a newer smaller Color did not supersede the Depth");
             Check(cache.FindDepthTargetForDepthImage(A, true_depth) == nil,
                   "H2 TrueDepth: a newer smaller Color did not supersede the Depth");
+        }
+
+        // ---- R32F storage -> depth sync (SyncR32fToDepth): the source Color is newer than the
+        // depth target until the copy succeeds; the post-copy write-order stamp restores all reads. ----
+        {
+            std::vector<uint8_t> memory(1 << 20);
+            TextureCache cache(device, queue, memory.data(), memory.size());
+            const uint64_t A = 0x58000;
+            DepthTarget depth = Depth32(A, 64);
+            id<MTLTexture> dtex = cache.GetDepthTarget(depth);
+            Check(dtex != nil, "R32F sync: Depth target at A missing");
+            ImageDesc read = Sample(A, 64, depth.tile_mode, DataFormat::Format8_8_8_8, NumberFormat::Unorm);
+            ImageDesc true_depth = TrueDepth(A, 64, depth.tile_mode);
+            Check(cache.DepthHoldsImage(read), "R32F sync baseline: depth-as-color is accepted");
+            Check(cache.FindDepthTargetForDepthImage(A, true_depth) != nil,
+                  "R32F sync baseline: true-depth is accepted");
+            ImageDesc storage = Sample(A, 64, TileMode::DisplayLinearAligned, DataFormat::Format32, NumberFormat::Float);
+            id<MTLTexture> r32f = cache.GetStorageTexture(storage);
+            Check(r32f != nil && r32f.pixelFormat == MTLPixelFormatR32Float,
+                  "R32F sync: R32F storage image at A missing");
+            Check(!cache.DepthHoldsImage(read),
+                  "R32F sync: the newer R32F Color supersedes the Depth before the copy stamp");
+            Check(cache.FindDepthTargetForDepthImage(A, true_depth) == nil,
+                  "R32F sync: true-depth lookup returned the old Depth before the copy stamp");
+            // SyncR32fToDepth stamps the Depth entry after its FullscreenPass is encoded successfully.
+            cache.NoteDepthTargetWritten(dtex);
+            Check(cache.DepthHoldsImage(read), "R32F sync: the post-copy stamp restores depth-as-color");
+            Check(cache.FindDepthTargetForColorImage(read) != nil,
+                  "R32F sync: the post-copy stamp restores the color finder");
+            Check(cache.FindDepthTargetForDepthImage(A, true_depth) != nil,
+                  "R32F sync: the post-copy stamp restores the true-depth finder");
         }
 
         // ---- H2 StencilRead: different bpp / smaller Color supersedes; a post-copy stamp restores ----
