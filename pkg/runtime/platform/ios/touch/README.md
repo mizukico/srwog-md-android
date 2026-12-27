@@ -909,16 +909,18 @@ diagnostic; default OFF):
   exact `"1"` only.  Unset, `0`, `true`, `01`, empty and all other values are
   off.  When off, `ogmd_touch_state_diff_on_pad_read()` returns before any
   read, allocation, file or log.
-- **Hook and zero-write guarantee** (updated by W3201): `shim_scePadReadState`
+- **Hook and zero-write guarantee** (updated by W3201/W3209): `shim_scePadReadState`
   and `shim_scePadRead` (`Core/ogmd_ios_input.c`) first call the real
   `scePadReadState`/`scePadRead`, then pass the exact `OrbisPadData.buttons`
   just returned to `ogmd_touch_state_diff_on_pad_read(ctx, buttons, valid)`,
-  still before `SHIM_RETURN` to the guest.  The module
-  (`Core/ogmd_touch_state_diff.{c,h}`) reads `*(uint64_t*)0x10c3608` and the
-  input manager metadata `+0xf0` (disabled) and `+0xf4` (player slot); it does
-  not read the guest `+0x108+player*0xbc` held word for edges.  The snapshot
-  regions go through bounds-, extent-protection- and mincore-checked read-only
-  helpers.  It never writes guest memory, pad data, never calls
+  still before `SHIM_RETURN` to the guest.  W3209 removes every guest
+  input-manager read (pointer, `+0xf0` disabled, `+0xf4` slot, `+0x108` held):
+  a valid raw `buttons` value and the module's own previous-buttons shadow are
+  the only trigger inputs, and the event-header `player` field is always 0.
+  Any caller context is accepted; its `process_ctx` (or itself) is used as
+  the root holding the vm extent list/mutex.  Snapshot regions are still
+  limited to the filtered anon/heap extents and initial image and checked with
+  mincore.  It never writes guest memory, pad data, never calls
   CAS/`guest_commit_cursor`, never pulses buttons, never touches
   `ogmd_direct_touch`'s queue or the normal touch state machine and never
   changes W3171's switches (only the opt-in env above).  (The only non-const
@@ -957,7 +959,7 @@ diagnostic; default OFF):
   - 32-byte file header: `"OGMDSD01"` (8), version=2, header_size=32,
     block_size=256, max_events=8, max_records=4096, record_size=16 (all u32).
   - Per event: 64-byte event header (magic `0x31545645` = `"EVT1"`, u16
-    dir_bits, u16 flags, u32 seq, u32 player, u32 buttons_before, u32
+    dir_bits, u16 flags, u32 seq, u32 player (always 0), u32 buttons_before, u32
     buttons_after, u32 n_records, u32 n_changed, u32 n_blocks, u32
     skipped_blocks, u64 scanned_bytes, u64 eligible_bytes, u32
     frames_press_to_after, u32 after_reads) followed by `n_records` × 16 bytes:
@@ -974,8 +976,12 @@ diagnostic; default OFF):
     so the footprint stays below 80 MiB.  Buffers are allocated once on the
     first event and freed by the test reset helper (or process exit).
 - **Logs** (stderr -> `runtime.log`, prefix `[ios-touch-diag]`):
-  `STATE_DIFF ready path=... scanCap=67108864 maxEvents=8 maxRecords=4096
-  block=256`; per event `STATE_DIFF event seq=... dir=... player=...
+  `STATE_DIFF armed ctx=... process_ctx=... root=... nonroot=... mem=...
+  root_mem=... usable=... buttons=0x... valid=1 reason=...` once on the first
+  valid read under env `1` (before context/root returns; no direction press
+  needed), then `STATE_DIFF ready path=... scanCap=67108864 maxEvents=8
+  maxRecords=4096 block=256` when the first event starts; per event
+  `STATE_DIFF event seq=... dir=... player=...`
   buttonsBefore=... buttonsAfter=... frames=... afterReads=... records=...
   changed=... blocks=... skipped=... scanned=... eligible=... flags=...
   fileBytes=... path=...`
@@ -1003,7 +1009,7 @@ diagnostic; default OFF):
   initial image, input object and pointer variable).  W3191 adds 12
   lock-domain checks and W3201 adds press-frame timing, consecutive/raw-mask,
   no-change, invalid-read, and both-shim same-frame regression checks (see
-  W3201 below); current `tests_result.txt`: **PASS 1594 checks, 0 failures**.
+  W3209 below); current `tests_result.txt`: **PASS 1621 checks, 0 failures**.
 - **Not yet validated on device**: this commit only adds the diagnostic.
   No game start, no window, no push; the map-cursor write prototype and the
   final direct-click switch remain future work, gated on a real log showing
@@ -1019,15 +1025,17 @@ W3191 (2026-12-27; W3190 independent-review lock fix; on top of `664903c`):
   coalesces / frees extent nodes while holding that mutex (and the renderer
   may take it too), so a real-device race could have caused a use-after-free.
 - **Fix**: the complete input read block at that commit (`input`, `+0xf0`,
-  `+0xf4`, `+0x108+player*0xbc`; W3201 later removes the held-word read and
-  keeps the pointer/disabled/player metadata) now runs inside one
+  `+0xf4`, `+0x108+player*0xbc`; W3201 later removed the held-word read, and
+  W3209 removed the pointer/disabled/player metadata and this lock block
+  entirely) ran inside one
   `pthread_mutex_lock(&ctx->vm_mutex)` ... `pthread_mutex_unlock(...)`
   leaf section; the mutex is released before the state machine calls
   `diag_begin_event()` / `diag_finish_event()` (both of which take the mutex
   themselves for their own extent/memory scan).  All early-return error paths
   unlock before calling `diag_abort_event()` or returning.  `diag_read_*` /
-  `diag_range_readable` are now documented as `LOCKED` helpers whose only
-  call site is that critical section; `diag_collect_regions`,
+  `diag_range_readable` were documented as `LOCKED` helpers whose only
+  call site was that critical section (all removed in W3209);
+  `diag_collect_regions`,
   `diag_snapshot_baseline` and `diag_diff` remain under their callers'
   mutex (`diag_begin_event` / `diag_finish_event`).  No scan range, budget,
   format, output path or log field changed.
@@ -1119,9 +1127,9 @@ W3201 (2026-12-27; state-diff trigger timing against the returned pad state):
   `SHIM_RETURN` to the guest.  The baseline is taken after the real read but
   before the guest executes that frame's logic.  Edge detection uses the
   module-owned `g_prev_buttons` shadow (full raw mask; direction bits
-  `0xf0`).  It never reads `input+0x108+player*0xbc` for an edge anymore;
-  only `*(0x10c3608)` / `+0xf0` / `+0xf4` are still read as player metadata,
-  under the same short leaf `vm_mutex` lock released before snapshot/diff.
+  `0xf0`).  W3201 still read `*(0x10c3608)` / `+0xf0` / `+0xf4` as player
+  metadata; W3209 removes those reads too, so the player field is always 0
+  and no metadata failure can block an event.
   Invalid reads (`valid=false`, NULL data or failed read) advance neither the
   shadow nor the frame counter.  No guest write, pad-data write, pulse,
   queue change or default touch/probe change.
@@ -1150,8 +1158,9 @@ W3201 (2026-12-27; state-diff trigger timing against the returned pad state):
   u32 after.  Host log uses `buttonsBefore=... buttonsAfter=...` and adds
   `afterReads=...` on the `STATE_DIFF event` line; all other prefixes/flags
   and the `STATE_DIFF record` format are unchanged.
-- **Tests**: `run_host_tests.ps1` now reports **PASS 1594 checks, 0 failures**
-  (1521 + 73).  New sections:
+- **Tests**: W3201 raised the host count to **PASS 1594 checks, 0 failures**
+  (1521 + 73); W3209 updates the metadata/lock cases and current count is
+  **PASS 1621 checks, 0 failures** (see W3209 below).  W3201 sections:
   `state-diff/press-frame-timing` models the exact regression: raw press is
   returned while guest `+0x108` is still zero, guest immediately moves one
   32-bit cell word and only then updates `+0x108`, the next pad read is still
@@ -1169,7 +1178,7 @@ W3201 (2026-12-27; state-diff trigger timing against the returned pad state):
   `state-diff/shim-abi-hook-readonly` drives the real
   `shim_scePadReadState` and `shim_scePadRead` with
   `ogmd_ios_input_set_gamepad` raw masks and verifies BOTH shims contain the
-  same-frame cell change.  Existing binary-format, player metadata, block
+  same-frame cell change.  Existing binary-format, block
   boundaries, nonresident skip, 4096-record truncation, 64 MiB scan budget,
   scan filter, 8-event cap and byte-for-byte zero-write checks were updated
   for the 8-read window and v2 fields and all still pass.
@@ -1198,3 +1207,89 @@ W3201 (2026-12-27; state-diff trigger timing against the returned pad state):
   press edge.  No device run has validated the v2 sample yet; the
   `PS4_GNM_TOUCH_STATE_DIFF=1` default-off switch and no-guest-write guarantee
   are unchanged.
+
+W3209 (2026-12-27; remove remaining input-manager dependency from state-diff):
+
+- **Defect**: r012/r013 showed `tap action=MOVE` and gamepad use, but sent
+  zips contained no `diag/touch_state_diff.bin` and zero `STATE_DIFF` log
+  lines despite `diag.env applied=1`.  W3201 had moved edge detection to raw
+  returned buttons, but `ogmd_touch_state_diff_on_pad_read()` still read
+  `*(0x10c3608)` and `+0xf0` (disabled) / `+0xf4` (slot) BEFORE testing the
+  edge.  A null/unreadable pointer or nonzero disabled field returned early
+  (and `diag_abort_event` while IDLE logs nothing), so no event, baseline,
+  bin or armed marker could ever be produced.
+- **Fix — trigger/event path is now independent of guest input-manager
+  metadata**: W3201 raw `buttons` (exact `OrbisPadData.buttons` returned by
+  the real pad read before the guest consumes it) plus the module-owned
+  `g_prev_buttons` shadow are the only edge inputs.  All input-manager
+  pointer/status/slot reads and their early returns were deleted; the event
+  header's `player` field is **always 0** (not resolved/parsed).  An event can
+  no longer be blocked by `*(0x10c3608)==0`, an unreadable pointer/state or
+  `+0xf0!=0`.
+- **Context handling / vm root**: any valid caller context may deliver the
+  raw buttons; non-root/worker calls are NOT ignored.  For snapshots, extents
+  and `vm_mutex` the hook uses
+  `root = ctx->process_ctx ? ctx->process_ctx : ctx`, requiring only
+  `ctx->mem_base` and `root->mem_base`.  All valid reads feed the one global
+  previous-buttons shadow, so repeated polls at the same held state cannot
+  create duplicate press edges.  (Multiple pollers can advance the after-read
+  counter faster; see residual risk.)
+- **Mandatory one-time armed log**: on the first VALID pad read with env
+  exact `"1"`, before any `g_finished`/context/root early return, the module
+  logs once (stderr `[ios-touch-diag]` prefix):
+  `STATE_DIFF armed ctx=0x... process_ctx=0x... root=0x... nonroot=... mem=...
+  root_mem=... usable=... buttons=0x... valid=1 reason=...`.
+  `reason=ok` when snapshots are usable; `null_ctx` / `no_mem_base` /
+  `root_no_mem_base` are still logged once with the same fields.  Invalid
+  reads (`valid=false`) do not count as the first valid read.  No direction
+  event is required, so an armed line proves the shim reached the hook even
+  when the bin is never opened.  `STATE_DIFF ready ...` remains the
+  first-event line from `diag_begin_event`; `g_ready_logged` is no longer the
+  only hook evidence.
+- **Unchanged**: exact env `"1"` default-off; both shims still perform the
+  real ScePad read before the hook; 8-after final snapshot, rapid new-press
+  splitting, 600-read hold abort, 64 MiB scan, 8 events, 4096 records, 1 MiB
+  cap, v2 binary layout (only `player` now documented always 0), read-only
+  guarantee and no change to default touch/probe.  Neutral pad reads now take
+  **zero** `vm_mutex` locks; only baseline (`begin_event`) and final diff
+  (`finish_event`) take the lock.
+- **Tests**: host now reports **PASS 1621 checks, 0 failures** (W3201 1594 +
+  27).  New `state-diff/input-manager-independence-and-armed`:
+  - with `*(0x10c3608)=0`, `+0xf0=1`, `+0xf4=3` and no direction, the first
+    neutral valid read logs exactly one `STATE_DIFF armed` with
+    `buttons=0x00000000 valid=1`, `mem=1 root_mem=1 usable=1`,
+    `nonroot=0 reason=ok`; file stays absent, peak alloc 0; a second neutral
+    read does not repeat `armed`;
+  - four raw-D-pad scenarios each open a v2 event and write the same-frame
+    changed word: pointer `0`; pointer `0xDEADBEEFDEADBEEF`; `+0xf0=1` with
+    slot 3; and a non-root `worker` context (`process_ctx=&g_ctx`,
+    `vm_extents=NULL`, zeroed own mutex) with pointer 0/disabled 1.  All have
+    header `player=0`, armed exactly once, and root lock balanced at
+    begin+finish=2; the worker case logs `nonroot=1`.
+  - `state-diff/player-field-not-parsed` replaces the old slot-1 stride
+    assertion: slot 3 with `+0xf0=1` and a raw down press still yields
+    `player=0`.  `state-diff/lock-domain-vm-mutex` now expects neutral=0
+    locks, press adds only begin=1, release/after 1..7=0, after 8 adds
+    finish=1 (total 2 balanced, max_depth 1, recursive 0); invalid read and
+    valid NULL-context read take zero locks (the latter still logs armed with
+    `reason=null_ctx`).  All earlier 1594 checks (format, before/after window,
+    consecutive events, zero-write, scan budget, truncation, shims) remain and
+    pass.
+- **SDK**: real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2` (same helper):
+  `ogmd_touch_state_diff.c.o` **21,424 B** sha256
+  `75B5869ED82F1E8314921D2E0C0B8A3BAFEB1F1258D897B4A7681FAD271E140E`;
+  `ogmd_ios_input.c.o` **24,424 B** unchanged sha256
+  `5A4C012665183186E07E876D614CB094A15054805A7E08FCB75D63D7F3C035DB`;
+  compiled=2 fails=0, 0 warnings.  No push/dispatch/game start/window/device
+  run.
+- **Residual risk**: no device run yet, so the armed log and event under the
+  real r014 build still need confirmation.  If the shims are never called,
+  env is not loaded, or the very first read is invalid, no armed line is
+  expected (valid reads only).  A non-root caller is accepted and resolved to
+  its `process_ctx`, but a malformed `process_ctx` pointer itself is not
+  validated.  If multiple threads poll the pad concurrently, their valid
+  reads all advance `g_frame` / the 8-after count (the shared shadow prevents
+  duplicate press edges but the window can complete sooner than 8 video
+  frames).  Direct/analog-stick-only input still does not open an event;
+  only direction bits `0xf0` do.  The v2 `player` field is now always 0;
+  consumers must not interpret it as a real controller slot.

@@ -24,9 +24,6 @@
 
 #include "recomp_context.h"
 
-#define DIAG_INPUT_MANAGER_PTR 0x10c3608ULL
-#define DIAG_INPUT_DISABLED_OFF 0xf0u
-#define DIAG_INPUT_PLAYER_OFF 0xf4u
 #define DIAG_DIRECTION_MASK 0xf0u
 
 #define DIAG_MAX_BLOCKS (OGMD_TOUCH_STATE_DIFF_MAX_SCAN_BYTES / OGMD_TOUCH_STATE_DIFF_BLOCK_SIZE)
@@ -83,7 +80,6 @@ static int g_state;
 static bool g_finished;
 static uint32_t g_events_written;
 static uint32_t g_prev_buttons;
-static uint32_t g_prev_player;
 static bool g_prev_valid;
 static uint32_t g_frame;
 static uint32_t g_press_frame;
@@ -95,6 +91,7 @@ static uint32_t g_after_reads;
 static bool g_buffers_ready;
 static bool g_file_failed;
 static bool g_ready_logged;
+static bool g_armed_logged;
 
 /* Output path and log sink configuration. */
 static char g_output_override[1024];
@@ -159,86 +156,6 @@ static const char *diag_resolve_path(void) {
 const char *ogmd_touch_state_diff_output_path(void) { return diag_resolve_path(); }
 
 size_t ogmd_touch_state_diff_peak_alloc_bytes(void) { return g_peak_alloc_bytes; }
-
-// ---------------------------------------------------------------------------
-// Read-only guest helpers
-// ---------------------------------------------------------------------------
-
-static bool diag_guest_bounds(const GuestContext *ctx, uint64_t addr, size_t len) {
-    if (ctx == NULL || ctx->mem_base == NULL || ctx->mem_size == 0) return false;
-    if (addr < OGMD_TOUCH_STATE_DIFF_MIN_GUEST_ADDR || addr > ctx->mem_size) return false;
-    if (len > ctx->mem_size - addr) return false;
-    return true;
-}
-
-// True only when [addr, addr+len) lies in a tracked, mapped, CPU-readable
-// (not free/reserved, prot includes CPU_READ) extent, or in the untracked
-// initial image below heap_ptr (the same initial-image rule as direct touch).
-// LOCKED: caller must hold ctx->vm_mutex.  The extent list can be split/coalesced
-// and its nodes freed by recomp_runtime.c while holding that mutex; walking or
-// dereferencing it without the lock can race and use freed nodes.
-static bool diag_range_readable(const GuestContext *ctx, uint64_t addr, size_t len) {
-    uint64_t end;
-    if (len == 0 || addr > UINT64_MAX - len) return false;
-    end = addr + len;
-    for (const GuestVMExtent *e = ctx->vm_extents; e != NULL; e = e->next) {
-        const uint64_t e_end = (e->size > UINT64_MAX - e->addr) ? UINT64_MAX : e->addr + e->size;
-        if (addr < e->addr || addr >= e_end) continue;
-        if (e->is_free || e->is_reserved) return false;
-        if ((e->prot & 3) != 3 || (e->prot & PROT_READ) == 0) return false;
-        if (end > e_end) return false; // do not cross into a gap or another extent
-        return true;
-    }
-    // Untracked initial image / TLS / args area below the initial heap_ptr.
-    return ctx->heap_ptr > OGMD_TOUCH_STATE_DIFF_MIN_GUEST_ADDR && end <= ctx->heap_ptr;
-}
-
-static bool diag_bytes_resident(const GuestContext *ctx, uint64_t addr, size_t len) {
-    const long ps_long = sysconf(_SC_PAGESIZE);
-    const uintptr_t ps = (ps_long > 0) ? (uintptr_t)ps_long : (uintptr_t)4096;
-    if (!diag_guest_bounds(ctx, addr, len) || ps < 256) return false;
-    const uintptr_t h = (uintptr_t)(ctx->mem_base + addr);
-    const uintptr_t p0 = h & ~(ps - 1);
-    const uintptr_t p1 = (h + len - 1) & ~(ps - 1);
-    for (uintptr_t p = p0;; p += ps) {
-        diag_mincore_vec_t vec[1];
-        memset(vec, 0, sizeof(vec));
-        if (mincore((void *)p, (size_t)ps, vec) != 0 || (vec[0] & 1u) == 0) return false;
-        if (p >= p1 || p1 - p < ps) break;
-    }
-    return true;
-}
-
-// Read-only copy from guest memory.  No fault-in: every touched host page
-// must already be resident per mincore, and the range must pass the extent
-// protection rules above.  Never used for writing.
-// LOCKED: caller must hold ctx->vm_mutex (diag_range_readable walks extents).
-static bool diag_read_bytes(const GuestContext *ctx, uint64_t addr, void *out, size_t len) {
-    if (out == NULL || !diag_guest_bounds(ctx, addr, len)) return false;
-    if (!diag_range_readable(ctx, addr, len)) return false;
-    if (!diag_bytes_resident(ctx, addr, len)) return false;
-    memcpy(out, ctx->mem_base + addr, len);
-    return true;
-}
-
-// LOCKED: caller must hold ctx->vm_mutex.
-static bool diag_read_u32(const GuestContext *ctx, uint64_t addr, uint32_t *out) {
-    uint8_t bytes[4];
-    if (!diag_read_bytes(ctx, addr, bytes, sizeof(bytes))) return false;
-    *out = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) |
-           ((uint32_t)bytes[3] << 24);
-    return true;
-}
-
-// LOCKED: caller must hold ctx->vm_mutex.
-static bool diag_read_u64(const GuestContext *ctx, uint64_t addr, uint64_t *out) {
-    uint8_t bytes[8];
-    if (!diag_read_bytes(ctx, addr, bytes, sizeof(bytes))) return false;
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; --i) v = (v << 8) | bytes[i];
-    *out = v;
-    return true;
-}
 
 // ---------------------------------------------------------------------------
 // CRC32 and block helpers
@@ -568,7 +485,7 @@ static void diag_abort_event(const char *reason, uint32_t buttons) {
     g_after_reads = 0;
 }
 
-static bool diag_begin_event(GuestContext *ctx, uint32_t player, uint32_t buttons, uint32_t dirs) {
+static bool diag_begin_event(GuestContext *ctx, uint32_t buttons, uint32_t dirs) {
     if (g_finished) return false;
     if (!diag_ensure_buffers()) {
         g_finished = true;
@@ -589,7 +506,7 @@ static bool diag_begin_event(GuestContext *ctx, uint32_t player, uint32_t button
         return false;
     }
     g_event_dirs = dirs;
-    g_event_player = player;
+    g_event_player = 0; // W3209: input-manager player/slot is not parsed
     g_buttons_before = buttons;
     g_buttons_after = 0;
     g_press_frame = g_frame;
@@ -758,85 +675,65 @@ static void diag_finish_event(GuestContext *ctx, uint32_t buttons_after) {
     g_after_reads = 0;
 }
 
+static void diag_log_armed_once(const GuestContext *ctx, uint32_t buttons, bool valid) {
+    if (!valid || g_armed_logged) return;
+    g_armed_logged = true;
+    const GuestContext *root = NULL;
+    uint64_t ctxp = 0, procp = 0, rootp = 0;
+    int nonroot = 0, mem = 0, root_mem = 0, usable = 0;
+    const char *reason = "ok";
+    if (ctx == NULL) {
+        reason = "null_ctx";
+    } else {
+        ctxp = (uint64_t)(uintptr_t)ctx;
+        procp = (uint64_t)(uintptr_t)ctx->process_ctx;
+        root = ctx->process_ctx ? ctx->process_ctx : ctx;
+        rootp = (uint64_t)(uintptr_t)root;
+        nonroot = (root != ctx);
+        mem = (ctx->mem_base != NULL);
+        root_mem = (root != NULL && root->mem_base != NULL);
+        if (!mem) {
+            reason = "no_mem_base";
+        } else if (!root_mem) {
+            reason = "root_no_mem_base";
+        } else {
+            usable = 1;
+        }
+    }
+    diag_log("STATE_DIFF armed ctx=0x%llx process_ctx=0x%llx root=0x%llx nonroot=%d mem=%d "
+             "root_mem=%d usable=%d buttons=0x%08x valid=1 reason=%s",
+             (unsigned long long)ctxp, (unsigned long long)procp, (unsigned long long)rootp,
+             nonroot, mem, root_mem, usable, (unsigned)buttons, reason);
+}
+
 void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx, uint32_t buttons, bool valid) {
     if (!ogmd_touch_state_diff_env_enabled()) return;
-    if (g_finished) return;
     if (!valid) return; // no delivered pad state: do not advance edges or frame count
+    // W3209: emit this before any context/root check or other early return, so
+    // even a setup that cannot gather events proves the shim reached the hook.
+    diag_log_armed_once(ctx, buttons, valid);
+    if (g_finished) return;
     if (ctx == NULL || ctx->mem_base == NULL) return;
-    // Same root-context rule as the direct-touch consume hook: worker pad
-    // polls must not take snapshots or touch the root state machine.
-    if (ctx->process_ctx != ctx) return;
-
-    // Resolve the player metadata from the input manager while holding
-    // ctx->vm_mutex.  The extent list is mutated (split/coalesced/freed) by
-    // recomp_runtime.c under this mutex, and the renderer can take the same
-    // mutex concurrently, so the extent walk inside diag_read_* is not safe
-    // without it.  Release the mutex immediately after these reads: the
-    // state-machine calls below (diag_begin_event / diag_finish_event) take
-    // the mutex themselves and must never be entered while it is held.
-    uint64_t input = 0;
-    uint32_t disabled = 0;
-    uint32_t slot = 0;
-    uint32_t player = 0;
-    int read_status = 0; // 0 ok, 1 input ptr, 2 input state, 3 disabled
-    const int lock_rc = pthread_mutex_lock(&ctx->vm_mutex);
-    if (lock_rc != 0) {
-        diag_abort_event("vm_mutex_lock_failed", 0);
-        g_prev_valid = false;
-        g_prev_buttons = 0;
-        return;
-    }
-    if (!diag_read_u64(ctx, DIAG_INPUT_MANAGER_PTR, &input) || input == 0) {
-        read_status = 1;
-    } else if (!diag_read_u32(ctx, input + DIAG_INPUT_DISABLED_OFF, &disabled) ||
-               !diag_read_u32(ctx, input + DIAG_INPUT_PLAYER_OFF, &slot)) {
-        read_status = 2;
-    } else if (disabled != 0) {
-        read_status = 3;
-    } else {
-        player = (slot < 4u) ? slot : 0u;
-    }
-    const int unlock_rc = pthread_mutex_unlock(&ctx->vm_mutex);
-    if (unlock_rc != 0) {
-        diag_abort_event("vm_mutex_unlock_failed", 0);
-        g_prev_valid = false;
-        g_prev_buttons = 0;
-        return;
-    }
-    if (read_status == 1) {
-        diag_abort_event("input_ptr_unreadable", 0);
-        g_prev_valid = false;
-        g_prev_buttons = 0;
-        return;
-    }
-    if (read_status == 2) {
-        diag_abort_event("input_state_unreadable", 0);
-        g_prev_valid = false;
-        g_prev_buttons = 0;
-        return;
-    }
-    if (read_status == 3) {
-        diag_abort_event("input_disabled", 0);
-        g_prev_valid = false;
-        g_prev_buttons = 0;
-        return;
-    }
+    // W3209: never ignore a non-root pad read.  A worker context carries the
+    // raw buttons and shares the guest arena; its process_ctx is the owning
+    // root that holds the vm extent list and mutex.  Follow that pointer for
+    // snapshots/extents, while accepting the buttons delivered to either ctx.
+    // All valid reads feed the module-owned prev-buttons shadow, so repeated
+    // polls at the same held state cannot open duplicate events.
+    GuestContext *root = ctx->process_ctx ? ctx->process_ctx : ctx;
+    if (root == NULL || root->mem_base == NULL) return;
 
     g_frame++;
     // `buttons` is the exact OrbisPadData.buttons just returned by the real
-    // ScePad read.  Edges come from our own shadow, never from the guest's
-    // previous-frame input+0x108 state.
+    // ScePad read.  Edges come only from our own full 32-bit shadow.
     const uint32_t dirs = buttons & DIAG_DIRECTION_MASK;
     const uint32_t prev_dirs = g_prev_buttons & DIAG_DIRECTION_MASK;
-    if (g_state == DIAG_WAIT_RELEASE && player != g_event_player) {
-        diag_abort_event("player_changed", buttons);
-    }
     if (g_state == DIAG_IDLE) {
-        if (g_prev_valid && dirs != 0 && prev_dirs == 0 && player == g_prev_player) {
+        if (g_prev_valid && dirs != 0 && prev_dirs == 0) {
             if (g_events_written >= OGMD_TOUCH_STATE_DIFF_MAX_EVENTS) {
                 g_finished = true;
                 diag_log("STATE_DIFF done events=%u", (unsigned)g_events_written);
-            } else if (diag_begin_event(ctx, player, buttons, dirs)) {
+            } else if (diag_begin_event(root, buttons, dirs)) {
                 // state entered DIAG_WAIT_RELEASE with the baseline captured
             }
         }
@@ -854,25 +751,24 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx, uint32_t buttons, bool
             // the old event from the last zero-direction observation, then
             // open the new one on this same read (its baseline is still taken
             // before the guest executes the new press).
-            diag_finish_event(ctx, g_buttons_after);
+            diag_finish_event(root, g_buttons_after);
             if (!g_finished) {
                 if (g_events_written >= OGMD_TOUCH_STATE_DIFF_MAX_EVENTS) {
                     g_finished = true;
                     diag_log("STATE_DIFF done events=%u", (unsigned)g_events_written);
                 } else {
-                    (void)diag_begin_event(ctx, player, buttons, dirs);
+                    (void)diag_begin_event(root, buttons, dirs);
                 }
             }
         } else {
             g_after_reads++;
             g_buttons_after = buttons;
             if (g_after_reads >= OGMD_TOUCH_STATE_DIFF_AFTER_READS) {
-                diag_finish_event(ctx, buttons);
+                diag_finish_event(root, buttons);
             }
         }
     }
     g_prev_buttons = buttons;
-    g_prev_player = player;
     g_prev_valid = true;
 }
 
@@ -895,7 +791,6 @@ void ogmd_touch_state_diff_reset(void) {
     g_state = DIAG_IDLE;
     g_finished = false;
     g_prev_buttons = 0;
-    g_prev_player = 0;
     g_prev_valid = false;
     g_frame = 0;
     g_press_frame = 0;
@@ -912,5 +807,6 @@ void ogmd_touch_state_diff_reset(void) {
     g_tail_skipped = false;
     g_skipped_blocks = 0;
     g_ready_logged = false;
+    g_armed_logged = false;
     g_resolved_path[0] = '\0';
 }

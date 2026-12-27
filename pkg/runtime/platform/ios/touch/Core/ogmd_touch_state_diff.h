@@ -14,12 +14,20 @@
 // own previous-buttons shadow for press/release edges.  It never uses the
 // guest's previously-written input+0x108 held word for an edge.
 //
+// W3209: triggering is completely independent of the guest input manager.
+// No input-manager pointer/state/slot is read, and no metadata failure or
+// disabled flag can block an event.  The event-header `player` field is
+// always 0 (not parsed).  Any valid pad-read context may supply the raw
+// buttons (a worker context's process_ctx is followed to the process root
+// for the vm extent list/mutex); a non-root context is not ignored.
+//
 // The diagnostic still only reads guest memory:
-//   * *(uint64_t*)0x10c3608  input-manager object pointer (initial image)
-//   * input+0xf0 (disabled), input+0xf4 (current slot)  [player metadata]
 //   * CPU-readable/CPU-writable "anon"/"heap" extents and the initial image
 // It never writes guest memory, never pulses buttons, never touches the
-// direct-touch queue, pad data or the normal touch path.
+// direct-touch queue, pad data or the normal touch path.  The first valid
+// pad read under the exact env "1" emits one mandatory `STATE_DIFF armed`
+// line (raw buttons + context/root state) even when no direction press ever
+// becomes an event.
 //
 // After the direction bits fall to zero, the event stays open for eight more
 // pad-read calls.  It takes one FINAL diff against the press baseline at the
@@ -46,7 +54,7 @@
 //                            bit2 file cap truncated, bit3 nonresident blocks skipped,
 //                            bit4 unaligned tails skipped
 //     8  u32    seq          0-based event number
-//     12 u32    player       resolved controller slot (0..3)
+//     12 u32    player       always 0 (W3209: input-manager slot is not parsed)
 //     16 u32    buttons_before  raw buttons returned by the pad read at the press edge
 //     20 u32    buttons_after   raw buttons at the final zero-direction after read
 //     24 u32    n_records    records stored in this event
@@ -116,8 +124,12 @@ bool ogmd_touch_state_diff_env_enabled(void);
 // before returning to the guest.  `buttons` is the exact raw OrbisPadData
 // .buttons value just returned; `valid` is false when the real read failed or
 // the guest data pointer was NULL (an invalid read advances neither the
-// previous-buttons shadow nor the frame counter).  Safe with NULL/partial
-// contexts; returns immediately when the environment switch is off.
+// previous-buttons shadow nor the frame counter).  A valid call uses
+// root = context->process_ctx ? context->process_ctx : context for guest
+// memory/extents/mutex and accepts raw buttons from either root or a worker
+// context.  Safe with NULL/partial contexts; returns immediately when the
+// environment switch is off.  The first valid call with env exact "1" logs
+// one `STATE_DIFF armed ...` line before any context/root early return.
 void ogmd_touch_state_diff_on_pad_read(struct GuestContext *context, uint32_t buttons, bool valid);
 
 // Session reset for host tests: closes the output, frees buffers, clears the
