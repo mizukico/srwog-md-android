@@ -364,7 +364,9 @@ static int project(OgmdTouchTarget *t, int tx, int ty, float scale) {
 // cursors left/below (e.g. (282,125,15), (287,119,16), (310,95,19)) stay.
 bool ogmd_touch_target_radar_shadow(int x, int center_y, int r) {
     if (x < 302 || x > 362 || r <= 0) return false;
-    const int top = center_y - 2 * jround(r * .55f);
+    // Same top-arrow anchor as the white-cursor extra in map_tap():
+    // middle row (center_y) minus round(0.55r), not twice that offset.
+    const int top = center_y - jround(r * .55f);
     return top >= 8 && top <= 72;
 }
 

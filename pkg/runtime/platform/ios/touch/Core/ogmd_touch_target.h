@@ -117,12 +117,15 @@ bool ogmd_touch_target_no_radar_probe_enabled(const char *env_value);
 // The runner-up only vetoes when it itself reaches 16 (then margin >= 5).
 bool ogmd_touch_target_probe_accept_score(int color, int best, int second);
 
-// W3169: radar-ring footgun guard for the NORMAL map path.  The radar's bright
-// rim/ticks plus the map behind it can form white/ally corner candidates just
-// below the ring (r010 log: centres (317,72,12),(328,73,13),(332,79,14),
-// (334,62,13),(335,62,13)).  A candidate is rejected when its top-arrow anchor
-// (x, center_y - 2*round(.55r)) lies in the radar footprint x[302..362],
-// y[8..72].  Real cursors left/below stay accepted.
+// W3169/W3171: radar-ring footgun guard for the NORMAL map path.  The radar's
+// bright rim/ticks plus the map behind it can form white/ally corner
+// candidates just below the ring (r010 log: centres (317,72,12),(328,73,13),
+// (332,79,14),(334,62,13),(335,62,13)).  A candidate is rejected when its
+// top-arrow anchor (x, center_y - round(.55r) -- the same k as the white
+// top-arrow scan in map_tap) lies in the radar footprint x[302..362],
+// y[8..72].  Real cursors left/below stay accepted.  W3171 corrects W3169's
+// accidental double offset (center_y - 2*round(.55r)) that wrongly swallowed
+// real cursors whose true top anchor was inside the footprint.
 bool ogmd_touch_target_radar_shadow(int x, int center_y, int r);
 
 // W3164/W3169: one probe attempt's diagnostic result.  goal_match is set on a

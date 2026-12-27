@@ -720,9 +720,12 @@ one-tile attack taps; probe default ON again):
     (233,115) vs goal (208,108)).
 - **Normal `map_tap()` radar-shadow guard** (fixes normal-map false radar
   cursor without touching probe): `ogmd_touch_target_radar_shadow(x, center_y,
-  r)` rejects a candidate when its top-arrow anchor
-  `(x, center_y - 2*round(.55r))` lies in the radar footprint x[302..362],
-  y[8..72].  All five r010 false (centre,radius) pairs return true; real
+  r)` rejects a candidate when its true top-arrow anchor
+  `(x, center_y - jround(r*.55f))` lies in the radar footprint x[302..362],
+  y[8..72] (W3171 corrected W3169's accidental double offset `2*k`; the
+  same single-k anchor is used by the white top-arrow scan in `map_tap`).
+  All five r010 false (centre,radius) pairs return true (top anchors
+  65/66/71/55/55); real
   candidates (282,125,15), (280,125,15), (287,119,16), (310,95,19),
   (300,80,19), (192,108,21) and all 16 old normal samples return false.  The
   old `x>=300 && y<68` check is kept.  Integration host test: a radar-zone
@@ -802,3 +805,39 @@ one-tile attack taps; probe default ON again):
   exact `=0` switch remains for A/B and rollback.  Dump/PNG evidence is from
   r010; a fresh r011 sample set after this commit is still needed for final
   device confirmation.
+
+W3171 (2026-12-27; fix the radar-shadow top-arrow anchor from the W3170
+independent review):
+
+- **Defect**: W3169 wrote `top = center_y - 2 * jround(r*.55f)` in
+  `ogmd_touch_target_radar_shadow()`.  `map_tap()`'s white four-arrow extra
+  uses `k = jround(r*.55f)` with the anchor `center_y - k` (its `top =
+  middle - (bottom - middle)` is in bottom-row coordinates, i.e. `center_y -
+  k` in centre coordinates).  The doubled offset rejected real cursors whose
+  true anchor was `center_y - k` inside the radar footprint, e.g. at
+  (310,92) r19/20 and (310,89) r20; in the W3170 fixture the old code picked
+  fragments at (309,93) r18 and (301,88) r11 instead.
+- **Fix**: one line in `ogmd_touch_target_radar_shadow()`:
+  `const int top = center_y - jround(r * .55f);`.  Footprint x[302..362],
+  y[8..72] unchanged.  Header comment and this README V3169 note updated.
+- **Still filters the five r010 false candidates**: their true anchors are
+  65 (317,72,12), 66 (328,73,13), 71 (332,79,14), 55 (334,62,13), 55
+  (335,62,13) — all in [8,72], so all return true.
+- **Fixed false positives in the helper**: `(310,95,19)`, `(310,95,21)`,
+  `(310,92,19)`, `(310,92,20)`, `(310,89,20)` now return false.  Same
+  r21/d12 rhombus fixture + radar corners through normal `tap` at its own
+  centre: `(310,95)` best 28 cand (310,95,19), `(310,92)` best 28 cand
+  (310,92,19), `(310,89)` best 28 cand (310,89,19), each CONFIRM at the
+  correct centre (W3170 baseline for 92/89 was (309,93,18)/(301,88,11)).
+  `(310,80)` stays in the guard's shadow and still differs; outside the
+  task's 95/92/89 cases.
+- **Regression**: host C **PASS 1319 checks, 0 failures** (W3169 1307 + 12
+  new helper/fixture assertions); old 16 normal samples `96 checks / 0
+  diffs`; r010 16 tap PNGs still **16/16 accepted**; W3162 three attack
+  frames unchanged (52972 start best 14 / center (212,141,14); 53778 best
+  28 / (222,136,15); 54262 best 21 / second 16 / margin 5 / (239,125,16)).
+  Real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2`: `ogmd_touch_target.c.o`
+  OK **84,760 B** sha256 `FDAC802E0E28D772F518A67FEC65A8F6D8A67C59EFBD46305A63C5D17A4551E0`;
+  `OGMDTouchOverlayView.m.o` OK **266,808 B** sha256
+  `8F91AE105C79365E388C3CA4F26E027467571CF8B218B50C1E2E13017F8FE74D`;
+  2/2 OK, 0 warnings.  `git diff --check` clean.
