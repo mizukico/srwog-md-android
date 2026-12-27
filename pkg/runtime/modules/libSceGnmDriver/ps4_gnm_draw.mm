@@ -6646,10 +6646,14 @@ void SyncStorageToStencil(uint64_t z_addr, id<MTLTexture> src) {
     pd.stencil = {dt, nil, 0, GnmLoad::Load, GnmStore::Store};
     pd.width = (uint32_t)std::min(dt.width, src.width);
     pd.height = (uint32_t)std::min(dt.height, src.height);
-    FullscreenPass(*S.be, pd, pso, dss, src);
+    const bool copied = FullscreenPass(*S.be, pd, pso, dss, src);
     S.pending = true;
     BumpDepthVersion(dt);
     LogWork("storage -> stencil copy");
+    // W3232 H2: the storage image is a Color entry newer than the depth target. The copy into
+    // the stencil is a real GPU write to the depth surface, so a successfully encoded pass must
+    // make the Depth entry the newest write again; a failed BeginRender must not.
+    if (copied) S.tex->NoteDepthTargetWritten(dt);
 }
 
 // R32F values written to depth surface memory at addr through a color texture: move them into the

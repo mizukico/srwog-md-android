@@ -3904,6 +3904,7 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
         };
         Entry* e = LastWrittenLocked(img.address, Entry::Color, holds);
         const Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        const Entry* any_newest_depth = LastWrittenLocked(img.address, Entry::Depth, [](const Entry*) { return true; });
         const auto newest_aliasable = [&](const Entry* c) {
             if (!c || is3d != (c->tex_type == MTLTextureType3D)) return false;
             if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
@@ -3919,10 +3920,17 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
                 c->surf.layers, c->surf.layers};
             return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
         };
-        if (ps4gnm_texalias::ColorAliasSuperseded(e != nullptr, e ? e->write_order : 0, true,
+        // W3232 H1: a newer Depth at the same address owns the bytes; a Color target may not be
+        // reused as a storage image through it.
+        const bool superseded =
+            ps4gnm_texalias::ColorAliasSuperseded(e != nullptr, e ? e->write_order : 0, true,
                                                   any_newest != nullptr,
                                                   any_newest ? any_newest->write_order : 0,
-                                                  newest_aliasable(any_newest)))
+                                                  newest_aliasable(any_newest)) ||
+            ps4gnm_texalias::NewerDepthSupersedesColorAlias(
+                e != nullptr, e ? e->write_order : 0, any_newest_depth != nullptr,
+                any_newest_depth ? any_newest_depth->write_order : 0);
+        if (superseded)
             e = nullptr;
         if (e) {
             MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
@@ -3951,6 +3959,8 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
         (uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
         sd.is_pow2, sd.is_block, sd.layers, img.num_layers};
     const Entry* any_newest = rt ? LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; }) : nullptr;
+    const Entry* any_newest_depth =
+        rt ? LastWrittenLocked(img.address, Entry::Depth, [](const Entry*) { return true; }) : nullptr;
     const auto any_color_aliasable = [&](const Entry* c) {
         if (!c || is3d != (c->tex_type == MTLTextureType3D)) return false;
         if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
@@ -3962,10 +3972,15 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
             c->surf.layers, c->surf.layers};
         return ps4gnm_texalias::Compatible(sampled_alias_layout, color_alias_layout);
     };
+    // W3232 H1: do not upgrade an older compatible Color target when a newer Depth owns the
+    // bytes at this address.
     if (ps4gnm_texalias::ColorAliasSuperseded(rt != nullptr, rt ? rt->write_order : 0, true,
                                               any_newest != nullptr,
                                               any_newest ? any_newest->write_order : 0,
-                                              any_color_aliasable(any_newest)))
+                                              any_color_aliasable(any_newest)) ||
+        ps4gnm_texalias::NewerDepthSupersedesColorAlias(
+            rt != nullptr, rt ? rt->write_order : 0, any_newest_depth != nullptr,
+            any_newest_depth ? any_newest_depth->write_order : 0))
         rt = nullptr;
     if (rt && rt->width == width && rt->height == height &&
         ViewNeedsPixelFormatUsage((MTLPixelFormat)rt->mtl_format, (MTLPixelFormat)img.pixel.mtl_format)) {
@@ -4242,6 +4257,9 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         // smaller prefix target, DREDGE 768x384 over 768x512) is still compatible here and keeps
         // the existing rt/newest/prefix semantics.
         Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        // W3232 H1: a Depth write newer than the selected Color candidate owns the guest bytes at
+        // this address. Depth can never be a sampled-Color alias owner; fall back to sampled.
+        Entry* any_newest_depth = LastWrittenLocked(img.address, Entry::Depth, [](const Entry*) { return true; });
         const auto any_color_aliasable = [&](const Entry* c) {
             if (!c) return false;
             if (is3d != (c->tex_type == MTLTextureType3D)) return false;
@@ -4259,8 +4277,13 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         // fallback must not bypass G5 just because the initial covering rt was null.
         Entry* selected = rt ? rt : newest;
         const bool superseded = ps4gnm_texalias::ColorAliasSuperseded(
-            selected != nullptr, selected ? selected->write_order : 0, true, any_newest != nullptr,
-            any_newest ? any_newest->write_order : 0, any_color_aliasable(any_newest));
+                                    selected != nullptr, selected ? selected->write_order : 0, true,
+                                    any_newest != nullptr, any_newest ? any_newest->write_order : 0,
+                                    any_color_aliasable(any_newest)) ||
+                                ps4gnm_texalias::NewerDepthSupersedesColorAlias(
+                                    selected != nullptr, selected ? selected->write_order : 0,
+                                    any_newest_depth != nullptr,
+                                    any_newest_depth ? any_newest_depth->write_order : 0);
         if (!rt) {
             rt = superseded ? nullptr : newest;
         } else if (!superseded && newest && newest->write_order > rt->write_order &&
@@ -4783,6 +4806,22 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
     return TouchLocked(e), e->tex;
 }
 
+// W3232: SyncStorageToStencil actually copied a storage image into the depth/stencil texture
+// `tex`. Stamp the Depth Entry that owns it so the copy is the newest write at that address;
+// without this the newer storage-image Color entry would leave the just-synced stencil stale
+// under the H2 any-Color freshness rule. A nil or non-cached texture is ignored.
+void TextureCache::NoteDepthTargetWritten(id<MTLTexture> tex) {
+    if (!tex) return;
+    TimedLock lk(mutex_);
+    for (auto& kv : entries_) {
+        Entry* e = kv.second;
+        if (e->kind == Entry::Depth && e->tex == tex) {
+            StampWriteLocked(e);
+            return;
+        }
+    }
+}
+
 void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rts, uint64_t write_epoch) {
     // Whole-memory submission polling (OnSubmit): advance the submission epoch in O(1) without
     // locking or walking every entry. Bound sampled textures lazily check their guest-memory
@@ -4916,10 +4955,14 @@ id<MTLTexture> TextureCache::FindColorTargetForImage(uint64_t address, uint32_t 
     // W3148 G5: a newer Color entry of another layout/format/sample layout, or of another size
     // (a mip lookup cannot prefix-merge), invalidates the older exact-size compatible match.
     const Entry* any_newest = LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
+    const Entry* any_newest_depth = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
     const bool newest_aliasable = any_newest && any_newest->tex.width == width &&
                                   any_newest->tex.height == height && aliasable(any_newest);
     if (ps4gnm_texalias::ColorAliasSuperseded(true, e->write_order, true, any_newest != nullptr,
-                                              any_newest ? any_newest->write_order : 0, newest_aliasable))
+                                              any_newest ? any_newest->write_order : 0, newest_aliasable) ||
+        ps4gnm_texalias::NewerDepthSupersedesColorAlias(
+            true, e->write_order, any_newest_depth != nullptr,
+            any_newest_depth ? any_newest_depth->write_order : 0))
         return nil;
     return TouchLocked(e), e->tex;
 }
@@ -5082,10 +5125,11 @@ TextureCache::DepthAuthority TextureCache::SelectDepthAuthorityLocked(
         // AdaptTexture does not convert 2D <-> 2DMultisample. A sample mismatch is rejected for
         // both the bool and the finder rather than falling back to an older exact-sample entry.
         a.samples_ok = d->tex.sampleCount == std::max(1u, img.num_samples);
-        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
-            return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
-        });
-        a.color_allows = !c || c->write_order <= d->write_order;
+        // W3232 H2: any newer Color at the address supersedes the depth authority for this read;
+        // do not filter by bpp or extent (a smaller/other-format Color still owns bytes).
+        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        a.color_allows = ps4gnm_texalias::DepthColorAllows(d->write_order, c != nullptr,
+                                                            c ? c->write_order : 0);
         a.approved = ps4gnm_texalias::DepthAuthorityAllowed(true, a.layout_ok, a.bytes_ok, a.extent_ok,
                                                              a.samples_ok, a.color_allows);
     } else if (purpose == DepthAuthorityPurpose::StencilRead) {
@@ -5093,12 +5137,13 @@ TextureCache::DepthAuthority TextureCache::SelectDepthAuthorityLocked(
         // extent/layout. The caller still requires the Depth32Float_Stencil8 pixel format.
         a.bytes_ok = true;
         a.samples_ok = true;
-        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
-            // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
-            if (e->mtl_format == MTLPixelFormatR8Uint && e->width == d->width && e->height == d->height) return false;
-            return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == 1 && extent(e);
-        });
-        a.color_allows = !c || c->write_order <= d->write_order;
+        // W3232 H2: a stencil read has the same freshness rule as a color or true-depth read:
+        // any newer Color at the stencil address supersedes the depth/stencil authority. The one
+        // legitimate R8Uint storage -> stencil copy keeps the authority fresh by stamping the
+        // Depth entry after the copy succeeds (SyncStorageToStencil).
+        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        a.color_allows = ps4gnm_texalias::DepthColorAllows(d->write_order, c != nullptr,
+                                                            c ? c->write_order : 0);
         a.approved = ps4gnm_texalias::DepthAuthorityAllowed(true, a.layout_ok, true, a.extent_ok, true,
                                                              a.color_allows);
     } else {
@@ -5111,9 +5156,12 @@ TextureCache::DepthAuthority TextureCache::SelectDepthAuthorityLocked(
                             d->mtl_format == (uint32_t)MTLPixelFormatDepth32Float_Stencil8; break;
         default: break;
         }
-        a.color_allows = true;
+        // W3232 H2: a true-depth T# must not skip the Color freshness check either.
+        const Entry* c = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        a.color_allows = ps4gnm_texalias::DepthColorAllows(d->write_order, c != nullptr,
+                                                            c ? c->write_order : 0);
         a.approved = ps4gnm_texalias::DepthAuthorityAllowed(true, a.layout_ok, a.bytes_ok, a.extent_ok,
-                                                             a.samples_ok, format_ok);
+                                                             a.samples_ok, format_ok && a.color_allows);
     }
     return a;
 }
@@ -5774,6 +5822,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
     };
     if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
         const Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        const Entry* any_newest_depth = LastWrittenLocked(img.address, Entry::Depth, [](const Entry*) { return true; });
         const auto newest_aliasable = [&](const Entry* c) {
             if (!c || is3d != (c->tex_type == MTLTextureType3D)) return false;
             if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
@@ -5789,9 +5838,15 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
                 c->surf.layers, c->surf.layers};
             return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
         };
-        if (!ps4gnm_texalias::ColorAliasSuperseded(e != nullptr, e->write_order, true, any_newest != nullptr,
-                                                   any_newest ? any_newest->write_order : 0,
-                                                   newest_aliasable(any_newest))) {
+        // W3232 H1: a newer Depth supersedes the old Color candidate for storage reuse too.
+        const bool superseded =
+            ps4gnm_texalias::ColorAliasSuperseded(e != nullptr, e->write_order, true, any_newest != nullptr,
+                                                  any_newest ? any_newest->write_order : 0,
+                                                  newest_aliasable(any_newest)) ||
+            ps4gnm_texalias::NewerDepthSupersedesColorAlias(
+                e != nullptr, e->write_order, any_newest_depth != nullptr,
+                any_newest_depth ? any_newest_depth->write_order : 0);
+        if (!superseded) {
         MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
         if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format))
             needed |= MTLTextureUsagePixelFormatView;

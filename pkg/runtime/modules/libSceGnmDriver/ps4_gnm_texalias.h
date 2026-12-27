@@ -112,6 +112,24 @@ static inline bool ColorAliasSuperseded(bool has_selected, uint64_t selected_ord
     return !newest_compatible;
 }
 
+// W3232 H1: a Depth write newer than the selected Color candidate owns the bytes at the same
+// guest address. A Depth entry can never be the owner of a sampled Color image, so the Color
+// candidate (and any prefix merge built on it) is dropped conservatively. There is no
+// layout/format filter: an incompatible newer Depth may still have covered the memory, and the
+// safe result is a sampled upload rather than the stale Color target.
+static inline bool NewerDepthSupersedesColorAlias(bool has_selected, uint64_t selected_order,
+                                                   bool has_any_depth, uint64_t any_depth_order) {
+    return has_selected && has_any_depth && any_depth_order > selected_order;
+}
+
+// W3232 H2: any Color write newer than the Depth authority makes a depth-as-color, stencil-plane
+// or true-depth alias stale. The caller passes the globally newest Color entry at the address
+// with no bpp/extent/sample filter: a newer Color of another texel size or a smaller extent still
+// owns bytes of the image and must not be filtered out. Equal orders keep the Depth valid.
+static inline bool DepthColorAllows(uint64_t depth_order, bool has_any_color, uint64_t any_color_order) {
+    return !has_any_color || any_color_order <= depth_order;
+}
+
 } // namespace ps4gnm_texalias
 
 #endif // PS4_GNM_TEXALIAS_H

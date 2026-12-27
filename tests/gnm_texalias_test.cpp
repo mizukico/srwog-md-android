@@ -8,9 +8,11 @@
 
 using ps4gnm_texalias::Compatible;
 using ps4gnm_texalias::ColorAliasSuperseded;
+using ps4gnm_texalias::DepthColorAllows;
 using ps4gnm_texalias::DepthCompatible;
 using ps4gnm_texalias::DepthAuthorityAllowed;
 using ps4gnm_texalias::Layout;
+using ps4gnm_texalias::NewerDepthSupersedesColorAlias;
 using ps4gnm_texalias::Pow2PadIsNoOp;
 
 static int failures = 0;
@@ -152,6 +154,36 @@ int main() {
     CHECK(!ColorAliasSuperseded(true, 10, true, true, 12, /*newest_compatible=*/true)); // prefix/newer smaller
     CHECK(ColorAliasSuperseded(true, 10, true, true, 12, /*newest_compatible=*/false)); // layout/format mismatch
     CHECK(!ColorAliasSuperseded(true, 10, true, true, 0, false));
+
+    // ---- W3232 H1: a newer Depth write at the sampled T#'s address supersedes an older Color
+    // alias candidate. Depth can never own a sampled Color image; no layout filter is applied. ----
+    CHECK(!NewerDepthSupersedesColorAlias(/*has_selected=*/false, 10, true, 12));
+    CHECK(!NewerDepthSupersedesColorAlias(true, 10, /*has_any_depth=*/false, 0));
+    CHECK(NewerDepthSupersedesColorAlias(true, 10, true, /*any_depth_order=*/12));
+    CHECK(!NewerDepthSupersedesColorAlias(true, 10, true, /*any_depth_order=*/10)); // same write: still the Color
+    CHECK(!NewerDepthSupersedesColorAlias(true, 10, true, 9));                     // older Depth
+    CHECK(NewerDepthSupersedesColorAlias(true, /*selected_order=*/0, true, 1));    // a never-written Color
+    // The GetTextureImpl decision is the existing Color rule OR the new Depth rule.
+    CHECK(ColorAliasSuperseded(true, 10, true, /*has_any_newest=*/false, 0, false) ||
+          NewerDepthSupersedesColorAlias(true, 10, true, 12)); // newer Depth only -> rejected
+    CHECK(!(ColorAliasSuperseded(true, 10, true, true, 12, true) ||
+            NewerDepthSupersedesColorAlias(true, 10, true, 9))); // newer compatible Color, older Depth -> kept
+
+    // ---- W3232 H2: any newer Color invalidates a Depth authority for ColorRead, StencilRead and
+    // TrueDepth. No bpp/extent/sample filter: a smaller or other-format Color still blocks. ----
+    CHECK(DepthColorAllows(/*depth_order=*/10, /*has_any_color=*/false, 0));
+    CHECK(DepthColorAllows(10, true, /*any_color_order=*/9));
+    CHECK(DepthColorAllows(10, true, /*any_color_order=*/10)); // equal: the Depth still owns
+    CHECK(!DepthColorAllows(10, true, /*any_color_order=*/11));
+    CHECK(!DepthColorAllows(/*depth_order=*/0, true, 1));       // even a tiny/other-format Color is newer
+    // StencilRead uses the same helper with the newest any-Color: a smaller extent or another
+    // texel size is still an owner and must not be filtered out.
+    CHECK(!DepthColorAllows(/*depth_order=*/20, true, /*newer other-bpp/smaller Color=*/21));
+    CHECK(DepthColorAllows(20, true, /*older Color=*/19));
+    // The authority approval is conjunctive: a newer Color's false color_allows rejects the read.
+    CHECK(!DepthAuthorityAllowed(true, true, true, true, true, DepthColorAllows(10, true, 11)));
+    CHECK(DepthAuthorityAllowed(true, true, true, true, true, DepthColorAllows(10, true, 9)));
+    CHECK(!DepthAuthorityAllowed(true, true, true, true, true, DepthColorAllows(10, true, 11)));
 
     if (failures) {
         std::printf("gnm_texalias_test: %d FAILED\n", failures);

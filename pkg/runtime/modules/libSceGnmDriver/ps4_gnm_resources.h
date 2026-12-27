@@ -853,6 +853,11 @@ public:
     // The replaced texture is also queued for TakeRetired.
     // written: the pass writes depth or stencil (false: a depth/stencil test only).
     id<MTLTexture> GetDepthTarget(const DepthTarget& db, id<MTLTexture>* grown_from = nullptr, bool written = true);
+    // W3232: after SyncStorageToStencil actually encoded its storage -> stencil copy into the
+    // depth/stencil texture `tex`, stamp the Depth Entry that owns it (the copy is a GPU write to
+    // that depth surface and must count as its newest write). Only successful copies call this;
+    // nil or a texture that is not a cached Depth Entry does nothing.
+    void NoteDepthTargetWritten(id<MTLTexture> tex);
     // The GPU-owned surface `tex` at `address` gets every byte of guest [lo, hi) written by the open
     // command buffer (a clear of that range). Only such exactly known writes let a surface supersede
     // older ones (EvictSuperseded); a draw's pixels, or a storage image's stores, are not known.
@@ -970,13 +975,15 @@ public:
     // There is no older exact-sample/compatible fallback; nil falls back to DepthFromMemory.
     id<MTLTexture> FindDepthTargetForDepthImage(uint64_t address, const ImageDesc& img) const;
     // Whether the globally newest Depth entry at the image's address is what a color read of it
-    // finds: that authority must fit texel size/extent/sample/layout and no Color surface there
-    // that fits was written later. No older depth is consulted when the authority fails.
-    // Otherwise the memory was a depth surface once and holds something else now.
+    // finds: that authority must fit texel size/extent/sample/layout and no Color surface at the
+    // address was written later (any newer Color supersedes it; W3232 H2). No older depth is
+    // consulted when the authority fails. Otherwise the memory was a depth surface once and
+    // holds something else now.
     bool DepthHoldsImage(const ImageDesc& img) const;
     // The same authority rule for an 8-bit image at the stencil address of the depth target at
-    // z_address: extent/layout fit, color freshness, then the caller's stencil format check.
-    // The address alone says nothing: the game reuses that memory.
+    // z_address: extent/layout fit, the same any-newer-Color freshness as color/true-depth reads,
+    // then the caller's stencil format check. The address alone says nothing: the game reuses
+    // that memory.
     bool StencilHoldsImage(const ImageDesc& img, uint64_t z_address) const;
     // Another depth surface of the same memory, format and size but a different sample count
     // (PS4 Pro checkerboard rendering uses one buffer as 2x and as 1x depth); nil if none.

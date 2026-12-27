@@ -349,9 +349,23 @@ int main() {
         other.dfmt = DataFormat::Format32_32_32_32;
         other.pixel = GetPixelFormat(other.dfmt, other.nfmt);
         Check(!cache.StencilHoldsImage(other, 262144), "a 128-bit image is no stencil plane");
-        Check(cache.GetStorageTexture(other) != nil && cache.StencilHoldsImage(plane, 262144),
-              "a surface of another texel size leaves the plane");
-        Check(cache.GetStorageTexture(plane) != nil && cache.StencilHoldsImage(plane, 262144),
+        // W3232 H2: any newer Color supersedes a Depth authority for stencil reads too; the old
+        // bpp/extent filter was the stale hole. A 128-bit storage image is a real newer writer.
+        Check(cache.GetStorageTexture(other) != nil && !cache.StencilHoldsImage(plane, 262144),
+              "a newer 128-bit Color surface supersedes the old stencil plane");
+        // The whole-plane R8Uint storage image is what SyncStorageToStencil copies into the
+        // stencil. Binding it is a newer Color, so until the copy is encoded the old stencil
+        // authority is stale; the successful copy's depth write-order stamp (W3232
+        // NoteDepthTargetWritten) is what makes the stencil valid again.
+        id<MTLTexture> plane_storage = cache.GetStorageTexture(plane);
+        Check(plane_storage != nil && !cache.StencilHoldsImage(plane, 262144),
+              "a newer R8Uint storage surface supersedes the old stencil plane until the copy");
+        if (id<MTLTexture> synced = cache.FindDepthTarget(262144, 1)) {
+            cache.NoteDepthTargetWritten(synced); // what SyncStorageToStencil does after a successful copy
+        } else {
+            Check(false, "the depth target to stamp after the storage -> stencil copy is missing");
+        }
+        Check(plane_storage != nil && cache.StencilHoldsImage(plane, 262144),
               "a storage image over the whole plane is copied into the stencil");
         other = plane;
         other.width = other.height = 32; // smaller view keeps the plane's 64-texel row pitch
