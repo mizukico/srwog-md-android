@@ -420,21 +420,25 @@ static void observe_scene_periodic(GuestContext *ctx) {
 }
 
 void shim_scePadReadState(GuestContext *ctx) {
-    // W3189: opt-in, read-only state-diff diagnostic (default off; env exact "1").
-    // Runs before the direct-touch queue/observe hooks and never writes guest memory.
-    ogmd_touch_state_diff_on_pad_read(ctx);
     ogmd_direct_touch_consume(ctx, pad_now_us());
     observe_scene_periodic(ctx);
     OrbisPadData *data = ctx->rsi ? (OrbisPadData *)(ctx->mem_base + ctx->rsi) : NULL;
-    SHIM_RET_CODE(scePadReadState((int32_t)ctx->rdi, data));
+    const int32_t rc = scePadReadState((int32_t)ctx->rdi, data);
+    // W3201: observe the button mask actually returned to the guest.  This
+    // runs after the real read and before SHIM_RETURN, so a new-press baseline
+    // is captured in the same guest frame before the guest consumes it.
+    const bool diag_ok = (rc == 0 && data != NULL);
+    ogmd_touch_state_diff_on_pad_read(ctx, diag_ok ? data->buttons : 0u, diag_ok);
+    SHIM_RET_CODE(rc);
 }
 void shim_scePadRead(GuestContext *ctx) {
-    // W3189: opt-in, read-only state-diff diagnostic (default off; env exact "1").
-    ogmd_touch_state_diff_on_pad_read(ctx);
     ogmd_direct_touch_consume(ctx, pad_now_us());
     observe_scene_periodic(ctx);
     OrbisPadData *data = ctx->rsi ? (OrbisPadData *)(ctx->mem_base + ctx->rsi) : NULL;
-    SHIM_RET_CODE(scePadRead((int32_t)ctx->rdi, data, (int32_t)ctx->rdx));
+    const int32_t rc = scePadRead((int32_t)ctx->rdi, data, (int32_t)ctx->rdx);
+    const bool diag_ok = (rc > 0 && data != NULL);
+    ogmd_touch_state_diff_on_pad_read(ctx, diag_ok ? data->buttons : 0u, diag_ok);
+    SHIM_RET_CODE(rc);
 }
 void shim_scePadGetHandle(GuestContext *ctx) {
     SHIM_RET_CODE(scePadGetHandle((int32_t)ctx->rdi, (int32_t)ctx->rsi, (int32_t)ctx->rdx));

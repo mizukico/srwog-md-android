@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// W3189: opt-in read-only state-diff diagnostic.  See ogmd_touch_state_diff.h
-// for the binary format and the hard limits.  This file never writes guest
-// memory and never calls any input/button injection helper.
+// W3189/W3201: opt-in read-only state-diff diagnostic.  See
+// ogmd_touch_state_diff.h for the binary format and the hard limits.  This file
+// never writes guest memory and never calls any input/button injection helper.
 #if defined(_MSC_VER)
 #define _CRT_SECURE_NO_WARNINGS 1
 #endif
@@ -27,8 +27,6 @@
 #define DIAG_INPUT_MANAGER_PTR 0x10c3608ULL
 #define DIAG_INPUT_DISABLED_OFF 0xf0u
 #define DIAG_INPUT_PLAYER_OFF 0xf4u
-#define DIAG_INPUT_HELD_OFF 0x108u
-#define DIAG_INPUT_STRIDE 0xbcu
 #define DIAG_DIRECTION_MASK 0xf0u
 
 #define DIAG_MAX_BLOCKS (OGMD_TOUCH_STATE_DIFF_MAX_SCAN_BYTES / OGMD_TOUCH_STATE_DIFF_BLOCK_SIZE)
@@ -84,14 +82,15 @@ enum { DIAG_IDLE = 0, DIAG_WAIT_RELEASE = 1, DIAG_AFTER_WAIT = 2 };
 static int g_state;
 static bool g_finished;
 static uint32_t g_events_written;
-static uint32_t g_prev_dirs;
+static uint32_t g_prev_buttons;
 static uint32_t g_prev_player;
 static bool g_prev_valid;
 static uint32_t g_frame;
 static uint32_t g_press_frame;
 static uint32_t g_event_dirs;
 static uint32_t g_event_player;
-static uint32_t g_held_before;
+static uint32_t g_buttons_before;
+static uint32_t g_buttons_after;
 static uint32_t g_after_reads;
 static bool g_buffers_ready;
 static bool g_file_failed;
@@ -561,15 +560,15 @@ static bool diag_open_output(void) {
 // Event state machine
 // ---------------------------------------------------------------------------
 
-static void diag_abort_event(const char *reason, uint32_t held) {
+static void diag_abort_event(const char *reason, uint32_t buttons) {
     if (g_state == DIAG_IDLE) return;
-    diag_log("STATE_DIFF abort reason=%s seq=%u dirs=0x%02x held=0x%08x", reason,
-             (unsigned)g_events_written, (unsigned)g_event_dirs, (unsigned)held);
+    diag_log("STATE_DIFF abort reason=%s seq=%u dirs=0x%02x buttons=0x%08x", reason,
+             (unsigned)g_events_written, (unsigned)g_event_dirs, (unsigned)buttons);
     g_state = DIAG_IDLE;
     g_after_reads = 0;
 }
 
-static bool diag_begin_event(GuestContext *ctx, uint32_t player, uint32_t held, uint32_t dirs) {
+static bool diag_begin_event(GuestContext *ctx, uint32_t player, uint32_t buttons, uint32_t dirs) {
     if (g_finished) return false;
     if (!diag_ensure_buffers()) {
         g_finished = true;
@@ -591,7 +590,8 @@ static bool diag_begin_event(GuestContext *ctx, uint32_t player, uint32_t held, 
     }
     g_event_dirs = dirs;
     g_event_player = player;
-    g_held_before = held;
+    g_buttons_before = buttons;
+    g_buttons_after = 0;
     g_press_frame = g_frame;
     g_after_reads = 0;
     g_state = DIAG_WAIT_RELEASE;
@@ -657,7 +657,7 @@ static void diag_diff(GuestContext *ctx, uint32_t *out_records, uint32_t *out_ch
     *out_skipped = skipped;
 }
 
-static void diag_finish_event(GuestContext *ctx, uint32_t player, uint32_t held) {
+static void diag_finish_event(GuestContext *ctx, uint32_t buttons_after) {
     if (g_state != DIAG_AFTER_WAIT) return;
     uint32_t n_records = 0, n_changed = 0, n_blocks = 0, skipped = 0;
     pthread_mutex_lock(&ctx->vm_mutex);
@@ -698,12 +698,12 @@ static void diag_finish_event(GuestContext *ctx, uint32_t player, uint32_t held)
         write_ok = diag_put_u32(g_file, OGMD_TOUCH_STATE_DIFF_EVENT_MAGIC) &&
                    diag_put_u16(g_file, (uint16_t)g_event_dirs) && diag_put_u16(g_file, flags) &&
                    diag_put_u32(g_file, seq) && diag_put_u32(g_file, g_event_player) &&
-                   diag_put_u32(g_file, g_held_before) && diag_put_u32(g_file, held) &&
+                   diag_put_u32(g_file, g_buttons_before) && diag_put_u32(g_file, buttons_after) &&
                    diag_put_u32(g_file, n_records) && diag_put_u32(g_file, n_changed) &&
                    diag_put_u32(g_file, n_blocks) && diag_put_u32(g_file, skipped) &&
                    diag_put_u64(g_file, (uint64_t)g_scanned_bytes) &&
                    diag_put_u64(g_file, g_eligible_bytes) && diag_put_u32(g_file, frames) &&
-                   diag_put_u32(g_file, 0u);
+                   diag_put_u32(g_file, g_after_reads);
         for (uint32_t i = 0; write_ok && i < n_records; ++i) {
             write_ok = diag_put_u64(g_file, g_records[i].addr) &&
                        diag_put_u32(g_file, g_records[i].before) &&
@@ -730,12 +730,13 @@ static void diag_finish_event(GuestContext *ctx, uint32_t player, uint32_t held)
         const char *trunc_rec = (flags & OGMD_TOUCH_STATE_DIFF_FLAG_RECORDS_TRUNCATED) ? " TRUNCATED_RECORDS" : "";
         const char *trunc_scan = (flags & OGMD_TOUCH_STATE_DIFF_FLAG_SCAN_TRUNCATED) ? " TRUNCATED_SCAN" : "";
         const char *trunc_file = (flags & OGMD_TOUCH_STATE_DIFF_FLAG_FILE_TRUNCATED) ? " TRUNCATED_FILE" : "";
-        diag_log("STATE_DIFF event seq=%u dir=0x%02x player=%u heldBefore=0x%08x heldAfter=0x%08x "
-                 "frames=%u records=%u changed=%u blocks=%u skipped=%u scanned=%llu eligible=%llu "
-                 "flags=0x%x fileBytes=%llu path=%s%s%s%s",
+        diag_log("STATE_DIFF event seq=%u dir=0x%02x player=%u buttonsBefore=0x%08x "
+                 "buttonsAfter=0x%08x frames=%u afterReads=%u records=%u changed=%u blocks=%u "
+                 "skipped=%u scanned=%llu eligible=%llu flags=0x%x fileBytes=%llu path=%s%s%s%s",
                  (unsigned)seq, (unsigned)g_event_dirs, (unsigned)g_event_player,
-                 (unsigned)g_held_before, (unsigned)held, (unsigned)frames, (unsigned)n_records,
-                 (unsigned)n_changed, (unsigned)n_blocks, (unsigned)skipped,
+                 (unsigned)g_buttons_before, (unsigned)buttons_after, (unsigned)frames,
+                 (unsigned)g_after_reads, (unsigned)n_records, (unsigned)n_changed,
+                 (unsigned)n_blocks, (unsigned)skipped,
                  (unsigned long long)g_scanned_bytes, (unsigned long long)g_eligible_bytes,
                  (unsigned)flags, (unsigned long long)g_file_bytes, diag_resolve_path(), trunc_rec,
                  trunc_scan, trunc_file);
@@ -757,15 +758,16 @@ static void diag_finish_event(GuestContext *ctx, uint32_t player, uint32_t held)
     g_after_reads = 0;
 }
 
-void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx) {
+void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx, uint32_t buttons, bool valid) {
     if (!ogmd_touch_state_diff_env_enabled()) return;
     if (g_finished) return;
+    if (!valid) return; // no delivered pad state: do not advance edges or frame count
     if (ctx == NULL || ctx->mem_base == NULL) return;
     // Same root-context rule as the direct-touch consume hook: worker pad
     // polls must not take snapshots or touch the root state machine.
     if (ctx->process_ctx != ctx) return;
 
-    // Resolve the input manager and read the small input fields while holding
+    // Resolve the player metadata from the input manager while holding
     // ctx->vm_mutex.  The extent list is mutated (split/coalesced/freed) by
     // recomp_runtime.c under this mutex, and the renderer can take the same
     // mutex concurrently, so the extent walk inside diag_read_* is not safe
@@ -775,13 +777,13 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx) {
     uint64_t input = 0;
     uint32_t disabled = 0;
     uint32_t slot = 0;
-    uint32_t held = 0;
     uint32_t player = 0;
-    int read_status = 0; // 0 ok, 1 input ptr, 2 input state, 3 disabled, 4 held
+    int read_status = 0; // 0 ok, 1 input ptr, 2 input state, 3 disabled
     const int lock_rc = pthread_mutex_lock(&ctx->vm_mutex);
     if (lock_rc != 0) {
         diag_abort_event("vm_mutex_lock_failed", 0);
         g_prev_valid = false;
+        g_prev_buttons = 0;
         return;
     }
     if (!diag_read_u64(ctx, DIAG_INPUT_MANAGER_PTR, &input) || input == 0) {
@@ -793,49 +795,48 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx) {
         read_status = 3;
     } else {
         player = (slot < 4u) ? slot : 0u;
-        if (!diag_read_u32(ctx, input + DIAG_INPUT_HELD_OFF + (uint64_t)player * DIAG_INPUT_STRIDE,
-                           &held)) {
-            read_status = 4;
-        }
     }
     const int unlock_rc = pthread_mutex_unlock(&ctx->vm_mutex);
     if (unlock_rc != 0) {
         diag_abort_event("vm_mutex_unlock_failed", 0);
         g_prev_valid = false;
+        g_prev_buttons = 0;
         return;
     }
     if (read_status == 1) {
         diag_abort_event("input_ptr_unreadable", 0);
         g_prev_valid = false;
+        g_prev_buttons = 0;
         return;
     }
     if (read_status == 2) {
         diag_abort_event("input_state_unreadable", 0);
         g_prev_valid = false;
+        g_prev_buttons = 0;
         return;
     }
     if (read_status == 3) {
         diag_abort_event("input_disabled", 0);
         g_prev_valid = false;
-        return;
-    }
-    if (read_status == 4) {
-        diag_abort_event("input_held_unreadable", 0);
-        g_prev_valid = false;
+        g_prev_buttons = 0;
         return;
     }
 
     g_frame++;
-    const uint32_t dirs = held & DIAG_DIRECTION_MASK;
+    // `buttons` is the exact OrbisPadData.buttons just returned by the real
+    // ScePad read.  Edges come from our own shadow, never from the guest's
+    // previous-frame input+0x108 state.
+    const uint32_t dirs = buttons & DIAG_DIRECTION_MASK;
+    const uint32_t prev_dirs = g_prev_buttons & DIAG_DIRECTION_MASK;
     if (g_state == DIAG_WAIT_RELEASE && player != g_event_player) {
-        diag_abort_event("player_changed", held);
+        diag_abort_event("player_changed", buttons);
     }
     if (g_state == DIAG_IDLE) {
-        if (g_prev_valid && dirs != 0 && g_prev_dirs == 0 && player == g_prev_player) {
+        if (g_prev_valid && dirs != 0 && prev_dirs == 0 && player == g_prev_player) {
             if (g_events_written >= OGMD_TOUCH_STATE_DIFF_MAX_EVENTS) {
                 g_finished = true;
                 diag_log("STATE_DIFF done events=%u", (unsigned)g_events_written);
-            } else if (diag_begin_event(ctx, player, held, dirs)) {
+            } else if (diag_begin_event(ctx, player, buttons, dirs)) {
                 // state entered DIAG_WAIT_RELEASE with the baseline captured
             }
         }
@@ -843,16 +844,34 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx) {
         if (dirs == 0) {
             g_state = DIAG_AFTER_WAIT;
             g_after_reads = 0;
+            g_buttons_after = buttons;
         } else if (g_frame - g_press_frame > OGMD_TOUCH_STATE_DIFF_MAX_HELD_READS) {
-            diag_abort_event("held_timeout", held);
+            diag_abort_event("held_timeout", buttons);
         }
     } else if (g_state == DIAG_AFTER_WAIT) {
-        g_after_reads++;
-        if (g_after_reads >= OGMD_TOUCH_STATE_DIFF_AFTER_READS) {
-            diag_finish_event(ctx, player, held);
+        if (dirs != 0) {
+            // A new press arrived before the settle window finished.  Close
+            // the old event from the last zero-direction observation, then
+            // open the new one on this same read (its baseline is still taken
+            // before the guest executes the new press).
+            diag_finish_event(ctx, g_buttons_after);
+            if (!g_finished) {
+                if (g_events_written >= OGMD_TOUCH_STATE_DIFF_MAX_EVENTS) {
+                    g_finished = true;
+                    diag_log("STATE_DIFF done events=%u", (unsigned)g_events_written);
+                } else {
+                    (void)diag_begin_event(ctx, player, buttons, dirs);
+                }
+            }
+        } else {
+            g_after_reads++;
+            g_buttons_after = buttons;
+            if (g_after_reads >= OGMD_TOUCH_STATE_DIFF_AFTER_READS) {
+                diag_finish_event(ctx, buttons);
+            }
         }
     }
-    g_prev_dirs = dirs;
+    g_prev_buttons = buttons;
     g_prev_player = player;
     g_prev_valid = true;
 }
@@ -875,14 +894,15 @@ void ogmd_touch_state_diff_reset(void) {
     g_events_written = 0;
     g_state = DIAG_IDLE;
     g_finished = false;
-    g_prev_dirs = 0;
+    g_prev_buttons = 0;
     g_prev_player = 0;
     g_prev_valid = false;
     g_frame = 0;
     g_press_frame = 0;
     g_event_dirs = 0;
     g_event_player = 0;
-    g_held_before = 0;
+    g_buttons_before = 0;
+    g_buttons_after = 0;
     g_after_reads = 0;
     g_region_count = 0;
     g_blocks = 0;
