@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "ogmd_map_grid.h"
 #include "ogmd_viewport.h"
 
 #ifdef __cplusplus
@@ -99,6 +100,54 @@ int ogmd_direct_touch_pending_count(void);
 // ogmd_direct_touch_observe_scene(); the UI polls this accessor.
 int ogmd_direct_touch_scene_hint(void);
 void ogmd_direct_touch_observe_scene(struct GuestContext *context);
+
+// ---------------------------------------------------------------------------
+// W3227: engine-state "normalized" map direct touch (default OFF)
+// ---------------------------------------------------------------------------
+//
+// PS4 01.01 has no Android pointer(0) table.  The reusable pieces found by the
+// static analysis are the map geometry object H and the cursor facade R:
+//
+//   H+0xE8 / +0xEC           width / height (PS3 .mtd tables: 24x24 .. 41x50)
+//   H+0x310..+0x31C          visible-cell rectangle (inclusive x/y min/max)
+//   H+0x320 / +0x324         cell-origin x/z (float)
+//   R+0x60 -> _fn_0x314a60   world -> clamped grid  (_fn_0x35c430)
+//   R+0x68 -> _fn_0x314ab0   grid  -> world         (_fn_0x35c500)
+//   _fn_0x19de20             SetCursor(MapLogicRoot, MapPoint*, flag)
+//   OGMD_ADDR_VIEW_PROJ      column-major view-projection at 0x01047090
+//
+// The feature gate is the exact environment value "1"
+// (PS4_GNM_TOUCH_MAP_DIRECT=1); any other value keeps the old pixel/D-pad
+// behaviour.  Everything below is read-only except the feature-gated
+// SetCursor call made by ogmd_direct_touch_consume after it releases the VM
+// mutex.
+
+// Pure predicate so the gate itself is covered by host tests.
+bool ogmd_map_direct_enabled(const char *env_value);
+
+// Read-only PS4 map-state snapshot.  The caller MUST hold context->vm_mutex.
+// `error` always points at a static string ("ok" on success, otherwise the
+// first failed check).  On failure the remaining fields are zero.
+typedef struct OgmdMapDirectState {
+    bool valid;
+    const char *error;
+    uint64_t p, b, w, q, mlr, r;
+    uint32_t r_vtable;
+    uint64_t visual;       // *(u64*)(B+0x8b50)
+    uint64_t geometry_obj; // H = *(u64*)(visual+0x1e0)
+    OgmdMapGeometry geometry;
+    float view_proj[16];   // OGMD_ADDR_VIEW_PROJ
+    float plane_y;         // B+0x385c4 (current cursor world elevation)
+    float cursor_x;        // B+0x385c0 (diagnostic only)
+    float cursor_z;        // B+0x385c8 (diagnostic only)
+} OgmdMapDirectState;
+
+bool ogmd_map_direct_read_state(struct GuestContext *context, OgmdMapDirectState *out);
+
+// Pure plan step: ray cast the content-normalised tap (gx, gy) onto plane_y,
+// convert world x/z through _fn_0x35c430's formula, and require the resulting
+// cell to be inside H's grid and visible rectangle.  No clamping to the edge.
+bool ogmd_map_direct_plan(const OgmdMapDirectState *state, float gx, float gy, OgmdMapCell *cell);
 
 #ifdef __cplusplus
 }

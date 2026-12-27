@@ -1421,3 +1421,121 @@ W3211 (2026-12-27; W3210 review fix: restore root-only state machine):
   log once per run; root's armed log requires a valid read.  If shims are
   never called or env is not loaded, neither line appears.  W3201's 8-after
   window/new-press cutoff and `player=0` v2 caveats remain.
+
+## W3227 - engine-state map direct touch (normalized, default OFF)
+
+The old single-finger map PASS path is still the pixel classifier + D-pad
+steps (`ogmd_touch_target.c`) or the Android `aot_direct_touch.cpp` ray cast
+into the GPU-only cursor at `0x1037b320` (which can never be read on iOS:
+`prot=0x2`).  W3227 adds a third, PS4-engine-state path that does not depend
+on cursor colours or fixed `STEP_X/STEP_Y/DEPTH`.
+
+New file `Core/ogmd_map_grid.c/.h` is pure C11 and host-tested:
+
+- `ogmd_map_geometry_valid` / `cell_in_grid` / `cell_in_view` validate H
+  (`width=H+0xE8`, `height=H+0xEC`, visible rectangle `+0x310..+0x31C`,
+  origin `+0x320/+0x324`).  The PS3 `.mtd` tables span 24x24 .. 41x50 cells;
+  the guard allows 1..256.
+- `ogmd_map_cell_centre_xz` mirrors `_fn_0x35c500` (R+0x68 via
+  `_fn_0x314ab0`): `wx = origin_x + x + 0.5`,
+  `wz = origin_z + y - height + 0.5`.
+- `ogmd_map_raw_cell_from_world` / `_view_cell_from_world` mirror
+  `_fn_0x35c430` (R+0x60 via `_fn_0x314a60`): `gx = trunc(wx-origin_x)`,
+  `gy = trunc(wz-origin_z+height)`, then clamp to the visible rectangle.
+  The direct-touch plan uses the raw value and rejects a cell outside
+  H's grid or the visible rectangle instead of clamping an outside tap.
+- `ogmd_map_raycast_content` is the existing ground-plane ray cast extracted
+  into the pure module (content-normalised gx/gy, `plane_y` world elevation,
+  column-major VP).  `ogmd_map_view_proj_plausible` rejects zero/NaN and a
+  singular x/z block.
+
+`ogmd_direct_touch.c` now has a read-only PS4 state snapshot:
+
+```
+P = *(u64*)0xFA4130; B = *(u64*)(P+0x8038); W = *(u64*)(B+0x678)
+Q = *(u64*)(W+0x10);  MLR = Q+0x1700; R = *(u64*)MLR
+requires R == B+0x5e0, *(u32*)R == 0xE5D690, *(u64*)(R+8) == B
+V = *(u64*)(B+0x8b50); H = *(u64*)(V+0x1e0)
+view-projection = float[16] at 0x01047090; plane_y = *(float*)(B+0x385c4)
+```
+
+Every dereference goes through the existing `guest_range` no-fault-in rule;
+any failed check returns a short static `error` string (`p`, `b`, `w`, `q`,
+`r`, `r_mismatch`, `r_vtable`, `r_backlink`, `visual`, `h`, `geometry_read`,
+`geometry_invalid`, `plane_read`, `plane_invalid`, `vp_read`, `vp_nonfinite`,
+`vp_implausible`) and the path fails closed.
+
+Enable with the exact environment value `PS4_GNM_TOUCH_MAP_DIRECT=1`
+(default absent/any other value: the old code path, bit-for-bit).  When
+enabled, the neutral-map branch of `resolve_tap`:
+
+1. takes the snapshot (caller holds `vm_mutex`, read-only),
+2. ray casts the content-normalised tap onto the current cursor elevation
+   `plane_y`, converts the world x/z with `_fn_0x35c430`'s formula,
+3. requires the cell to be in `[0,width)x[0,height)` and in the visible
+   rectangle; otherwise logs `MAP_DIRECT miss ... reason=...` and falls
+   through to the legacy path (which still fails closed on retail),
+4. stores `(gx,gy)` + MLR and returns `TAP_RESOLVE_MAP_DIRECT`.
+
+`ogmd_direct_touch_consume` unlocks `vm_mutex` before the commit because the
+commit runs game code.  On the root guest thread it calls, via the existing
+`recomp_shim_call_guest` (the same contract ps4_font/ime/json use):
+
+```
+_fun_0x19f970(MapPoint*)                      ; default-constructs type 3
+[MapPoint+0x1c] = gx; [MapPoint+0x20] = gy    ; grid pair read by _fn_0x19fa70
+_fun_0x19de20(MLR, MapPoint*, 0)              ; SetCursor: grid->world, R+0x98, clear state
+```
+
+The 0x30-byte MapPoint lives in the free guest-stack gap below the shim's
+`ctx->rsp` (call rsp = `(rsp-0x400)&~15`, scratch = call rsp + 0x10).  The
+call is made only when the state snapshot validated the R/MLR chain.  Host
+builds compile the commit as a false stub (host tests cannot execute lifted
+guest code); integration tests still cover the plan/miss/env/default-off/
+read-only-diagnostic branches.
+
+Default-on read-only diagnostic (independent of the feature gate):
+`ogmd_direct_touch_observe_scene` logs one `MAP_STATE ok=...` line whenever
+the validity of the chain/geometry/vp changes (usually once per map), with
+P/B/W/Q/MLR/R/vtable/V/H, `size=WxH`, `view=[minx..maxx,miny..maxy]`,
+`origin=(x,z)`, `plane_y`, `cursor=(x,z)` and `vp0=(4 values)`.  It never
+writes guest memory.  This is how the next normal run self-collects the
+real H dimensions/origin/view-projection without asking the user for a test
+session.  Logs are emitted through the existing `host.diag` callback.
+
+Host coverage added in `test_touch_core.c` (Windows host, `run_host_tests.ps1`):
+`sections map-grid/geometry-valid`, `map-grid/formulas`, `map-grid/raycast`,
+`map-grid/plan-and-gate`, `map-direct/state-snapshot`,
+`map-direct/state-fail-closed`, `map-direct/resolve-integration`,
+`map-direct/state-observation`.  The pure suite enumerates all 18 distinct
+PS3 `.mtd` `(width,height)` pairs (24x24 .. 50x41), round-trips cell centres
+through the `_fn_0x35c500`/`_fn_0x35c430` formulas, pins truncation-toward-
+zero, the visible clamp, out-of-grid/out-of-view rejection and NaN/singular
+failures; the state suite builds a fake P/B/W/Q/R/V/H chain in the guest
+arena and certifies every error string, the snapshot fields, a hit
+`cell=(1,2)`, the env gate default-off control, and the MAP_STATE log latch.
+
+Verification (local, no game start/window/push/dispatch): host
+`PASS: 2442 checks, 0 failures` (W3211 1677 + 765 new); real iPhoneOS 27.1
+SDK / clang 23.1.4 `-c -O2` for `ogmd_direct_touch.c`, `ogmd_map_grid.c`,
+`ogmd_ios_input.c`: compiled=3 fails=0 warnings=0.
+`ogmd_direct_touch.c.o` 28,984 B sha256
+`EF76FC7A36177109495325B6B09CC18DE26C33903A761A4EF4D502906C52EBDA`;
+`ogmd_map_grid.c.o` 3,464 B sha256
+`433C1B3BAAB22BF16D497F0003B3C51F1AFB7BF9EF9D86FA957DC44B8086811D`;
+`ogmd_ios_input.c.o` 24,424 B unchanged sha256
+`5A4C012665183186E07E876D614CB094A15054805A7E08FCB75D63D7F3C035DB`.
+
+Residual risks (all require a real device run before the flag may be
+turned on): (a) `0x01047090` being the real view-projection is inferred
+from R4's state-diff float block sitting at `0x10470c4..cc` inside the
+object reachable from `*(0xea3a20)=0x1046d18` (`0x1046d18+0x378=0x1047090`);
+it is not yet proven by a live read.  (b) `plane_y=B+0x385c4` is the last
+cursor world elevation written by R+0x98/+0xa8; it may be stale/zero
+before the first SetCursor.  (c) Calling the game's `_fn_0x19de20` from a
+pad shim is untested on device and must start with one tap at a time with
+the flag off by default.  (d) A cell may be inside the map rectangle but
+not walkable; walkability/obstacle legality is not modelled by this
+geometry layer.  (e) The legacy path, colour thresholds and fixed steps are
+untouched; `-Wpointer-sign` on mincore was fixed with an `__APPLE__` cast
+only.

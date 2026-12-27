@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // iOS port of android/native/aot_direct_touch.cpp (CUSA04712, app 01.01).
+#if defined(_MSC_VER)
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
 #include "ogmd_direct_touch.h"
 
 #include <math.h>
@@ -43,6 +46,14 @@ static size_t g_tap_count = 0;
 
 static OgmdTouchHost g_host;
 static bool g_host_installed = false;
+
+// W3227: pending engine-state map direct-touch target.  resolve_tap() runs on
+// the root guest thread under vm_mutex and stashes the planned cell here;
+// ogmd_direct_touch_consume() commits it (guest SetCursor call) after
+// releasing vm_mutex.  No other thread reads these fields.
+static OgmdMapCell g_map_direct_cell;
+static uint64_t g_map_direct_mlr = 0;
+static bool g_map_direct_pending = false;
 
 static uint64_t host_now_us(void) {
     if (g_host_installed && g_host.now_us) return g_host.now_us(g_host.user);
@@ -88,6 +99,8 @@ void ogmd_direct_touch_configure(const OgmdTouchHost *host) {
     }
     g_tap_first = 0;
     g_tap_count = 0;
+    g_map_direct_pending = false;
+    g_map_direct_mlr = 0;
     atomic_store_explicit(&g_has_tap, false, memory_order_release);
     atomic_store_explicit(&g_suppressed, false, memory_order_release);
     atomic_store_explicit(&g_scene_hint, 0, memory_order_relaxed);
@@ -217,7 +230,11 @@ static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, 
         return NULL;
     }
     errno = 0;
+#if defined(__APPLE__)
+    const int mc = mincore((void *)page_start, pages * (size_t)page_size, (char *)residence);
+#else
     const int mc = mincore((void *)page_start, pages * (size_t)page_size, residence);
+#endif
     if (mc != 0) {
         snprintf(g_gr_detail, sizeof(g_gr_detail),
                  "mincore_fail ret=%d errno=%d pages=%zu page_size=%ld addr=0x%llx page_start=0x%llx", mc,
@@ -246,6 +263,207 @@ static bool guest_write(const GuestAccess *guest, uint64_t addr, const void *val
     if (!dst) return false;
     memcpy(dst, value, len);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// W3227: engine-state map direct touch (default off).
+// ---------------------------------------------------------------------------
+
+bool ogmd_map_direct_enabled(const char *env_value) {
+    return env_value != NULL && strcmp(env_value, "1") == 0;
+}
+
+static bool map_direct_feature_on(void) {
+    return ogmd_map_direct_enabled(getenv("PS4_GNM_TOUCH_MAP_DIRECT"));
+}
+
+// PS4 01.01 map-state addresses/values established by the read-only R3/R4
+// analyses (W3197/W3202/W3223).  They are validated at read time; a mismatch
+// fails the plan closed instead of dereferencing a guessed object.
+enum {
+    OGMD_ADDR_MAP_ROOT_HOLDER = 0x00fa4130, // P = *(u64*)P, then B = *(u64*)(P+0x8038)
+    OGMD_MAP_R_VTABLE = 0x00e5d690,
+    OGMD_ADDR_MAP_CURSOR_FIELDS = 0x01037b320, // legacy Android cursor (kept, unused below)
+};
+
+bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) {
+    if (out == NULL) return false;
+    memset(out, 0, sizeof(*out));
+    out->error = "null_context";
+    if (context == NULL || context->mem_base == NULL) return false;
+    const GuestAccess guest = {context};
+    uint64_t p = 0, b = 0, w = 0, q = 0, mlr = 0, r = 0;
+    if (!guest_read(&guest, OGMD_ADDR_MAP_ROOT_HOLDER, &p, sizeof(p))) {
+        out->error = "p";
+        return false;
+    }
+    out->p = p;
+    if (!guest_read(&guest, p + 0x8038ULL, &b, sizeof(b)) || b == 0) {
+        out->error = "b";
+        return false;
+    }
+    out->b = b;
+    if (!guest_read(&guest, b + 0x678ULL, &w, sizeof(w)) || w == 0) {
+        out->error = "w";
+        return false;
+    }
+    out->w = w;
+    if (!guest_read(&guest, w + 0x10ULL, &q, sizeof(q)) || q == 0) {
+        out->error = "q";
+        return false;
+    }
+    out->q = q;
+    mlr = q + 0x1700ULL;
+    out->mlr = mlr;
+    if (!guest_read(&guest, mlr, &r, sizeof(r)) || r == 0) {
+        out->error = "r";
+        return false;
+    }
+    out->r = r;
+    if (r != b + 0x5e0ULL) {
+        out->error = "r_mismatch";
+        return false;
+    }
+    uint32_t vtable = 0;
+    if (!guest_read(&guest, r, &vtable, sizeof(vtable))) {
+        out->error = "r_vtable_read";
+        return false;
+    }
+    out->r_vtable = vtable;
+    if (vtable != (uint32_t)OGMD_MAP_R_VTABLE) {
+        out->error = "r_vtable";
+        return false;
+    }
+    uint64_t backlink = 0;
+    if (!guest_read(&guest, r + 8ULL, &backlink, sizeof(backlink)) || backlink != b) {
+        out->error = "r_backlink";
+        return false;
+    }
+    uint64_t visual = 0, h = 0;
+    if (!guest_read(&guest, b + 0x8b50ULL, &visual, sizeof(visual)) || visual == 0) {
+        out->error = "visual";
+        return false;
+    }
+    out->visual = visual;
+    if (!guest_read(&guest, visual + 0x1e0ULL, &h, sizeof(h)) || h == 0) {
+        out->error = "h";
+        return false;
+    }
+    out->geometry_obj = h;
+
+    OgmdMapGeometry g;
+    memset(&g, 0, sizeof(g));
+    if (!guest_read(&guest, h + 0xe8ULL, &g.width, sizeof(g.width)) ||
+        !guest_read(&guest, h + 0xecULL, &g.height, sizeof(g.height)) ||
+        !guest_read(&guest, h + 0x310ULL, &g.min_x, sizeof(g.min_x)) ||
+        !guest_read(&guest, h + 0x314ULL, &g.min_y, sizeof(g.min_y)) ||
+        !guest_read(&guest, h + 0x318ULL, &g.max_x, sizeof(g.max_x)) ||
+        !guest_read(&guest, h + 0x31cULL, &g.max_y, sizeof(g.max_y)) ||
+        !guest_read(&guest, h + 0x320ULL, &g.origin_x, sizeof(g.origin_x)) ||
+        !guest_read(&guest, h + 0x324ULL, &g.origin_z, sizeof(g.origin_z))) {
+        out->error = "geometry_read";
+        return false;
+    }
+    out->geometry = g;
+    if (!ogmd_map_geometry_valid(&g)) {
+        out->error = "geometry_invalid";
+        return false;
+    }
+
+    float plane_y = 0.0f, cursor_x = 0.0f, cursor_z = 0.0f;
+    if (!guest_read(&guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
+        out->error = "plane_read";
+        return false;
+    }
+    out->plane_y = plane_y;
+    if (!isfinite(plane_y) || fabsf(plane_y) > 128.0f) {
+        out->error = "plane_invalid";
+        return false;
+    }
+    (void)guest_read(&guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
+    (void)guest_read(&guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
+
+    float vp[16];
+    if (!guest_read(&guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
+        out->error = "vp_read";
+        return false;
+    }
+    if (!ogmd_map_floats_finite(vp, 16)) {
+        out->error = "vp_nonfinite";
+        return false;
+    }
+    if (!ogmd_map_view_proj_plausible(vp)) {
+        out->error = "vp_implausible";
+        return false;
+    }
+
+    out->valid = true;
+    out->error = "ok";
+    out->p = p;
+    out->b = b;
+    out->w = w;
+    out->q = q;
+    out->mlr = mlr;
+    out->r = r;
+    out->r_vtable = vtable;
+    out->visual = visual;
+    out->geometry_obj = h;
+    out->geometry = g;
+    memcpy(out->view_proj, vp, sizeof(vp));
+    out->plane_y = plane_y;
+    out->cursor_x = cursor_x;
+    out->cursor_z = cursor_z;
+    return true;
+}
+
+bool ogmd_map_direct_plan(const OgmdMapDirectState *state, float gx, float gy, OgmdMapCell *cell) {
+    if (state == NULL || cell == NULL || !state->valid) return false;
+    if (!isfinite(gx) || !isfinite(gy) || gx < 0.0f || gx > 1.0f || gy < 0.0f || gy > 1.0f)
+        return false;
+    float wx = 0.0f, wz = 0.0f;
+    if (!ogmd_map_raycast_content(state->view_proj, gx, gy, state->plane_y, &wx, &wz)) return false;
+    OgmdMapCell raw;
+    if (!ogmd_map_raw_cell_from_world(&state->geometry, wx, wz, &raw)) return false;
+    // Never clamp an outside tap onto an edge cell: reject it instead.
+    if (!ogmd_map_cell_in_grid(&state->geometry, raw.x, raw.y)) return false;
+    if (!ogmd_map_cell_in_view(&state->geometry, raw.x, raw.y)) return false;
+    cell->x = raw.x;
+    cell->y = raw.y;
+    return true;
+}
+
+// W3227: commit through the game's own SetCursor path.  Must run on the root
+// guest thread inside a pad shim, from the same context, with vm_mutex NOT
+// held.  _fn_0x19f970 constructs the MapPoint (type 3 at +0x10, grid pair at
+// +0x1c/+0x20); _fn_0x19de20(MapLogicRoot, point, 0) performs the grid -> world
+// conversion, calls R+0x98, and clears MapLogicRoot's transition state.
+// Scratch memory lives in the free gap below the current guest rsp, above the
+// nested call's rsp, so the guest setter never sees it.
+#ifndef OGMD_TOUCH_HOST_TEST
+static bool map_direct_commit_guest(GuestContext *ctx, uint64_t mlr, const OgmdMapCell *cell) {
+    if (ctx == NULL || ctx->mem_base == NULL || ctx->mem_size < 0x20000000ULL || mlr == 0) return false;
+    const uint64_t call_rsp = (ctx->rsp - 0x400ULL) & ~(uint64_t)15;
+    if (call_rsp < 0x10000ULL || call_rsp + 0x80ULL >= ctx->mem_size) return false;
+    const uint64_t scratch = call_rsp + 0x10ULL;
+    memset(ctx->mem_base + scratch, 0, 0x30);
+    (void)recomp_shim_call_guest(ctx, 0x19f970ULL, call_rsp, scratch, 0, 0, 0);
+    memcpy(ctx->mem_base + scratch + 0x1cULL, &cell->x, sizeof(cell->x));
+    memcpy(ctx->mem_base + scratch + 0x20ULL, &cell->y, sizeof(cell->y));
+    (void)recomp_shim_call_guest(ctx, 0x19de20ULL, call_rsp, mlr, scratch, 0, 0);
+    return true;
+}
+#else
+static bool map_direct_commit_guest(GuestContext *ctx, uint64_t mlr, const OgmdMapCell *cell) {
+    (void)ctx;
+    (void)mlr;
+    (void)cell;
+    return false; // host tests cannot execute lifted guest code
+}
+#endif
+
+static bool ogmd_map_direct_commit(GuestContext *ctx, const OgmdMapCell *cell) {
+    if (!g_map_direct_pending) return false;
+    return map_direct_commit_guest(ctx, g_map_direct_mlr, cell);
 }
 
 // The supported ARM64 host can CAS the aligned cursor record as one unit.  The
@@ -329,7 +547,8 @@ static bool is_half_tile(float v) {
 typedef enum {
     TAP_RESOLVE_HANDLED = 0, // consumed here: teleport / jump / step
     TAP_RESOLVE_PASS_CIRCLE, // the normal Circle confirm is intended
-    TAP_RESOLVE_REJECT       // drop the tap without any Circle
+    TAP_RESOLVE_REJECT,      // drop the tap without any Circle
+    TAP_RESOLVE_MAP_DIRECT   // W3227: commit the planned grid via SetCursor after unlock
 } TapResolution;
 
 static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, uint64_t t0) {
@@ -452,6 +671,34 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         return TAP_RESOLVE_PASS_CIRCLE;
     }
 
+    // W3227: engine-state normalized map direct touch (default OFF).  The
+    // legacy path below reads the GPU-only 0x1037b320 cursor (prot=0x2) and can
+    // never commit on retail; when PS4_GNM_TOUCH_MAP_DIRECT=1 we instead
+    // resolve the tap through the PS4 map geometry / view-projection and stage
+    // an absolute grid cell.  The guest SetCursor call happens in consume()
+    // after vm_mutex is released.
+    g_map_direct_pending = false;
+    if (map_direct_feature_on()) {
+        OgmdMapDirectState state;
+        OgmdMapCell cell;
+        const bool state_ok = ogmd_map_direct_read_state(guest->context, &state);
+        if (state_ok && ogmd_map_direct_plan(&state, gx, gy, &cell)) {
+            g_map_direct_cell = cell;
+            g_map_direct_mlr = state.mlr;
+            g_map_direct_pending = true;
+            touch_diag("MAP_DIRECT plan gx=%.4f gy=%.4f cell=(%d,%d) size=%dx%d view=[%d..%d,%d..%d] "
+                       "origin=(%.4f,%.4f) plane_y=%.4f P=0x%llx B=0x%llx R=0x%llx H=0x%llx",
+                       gx, gy, cell.x, cell.y, state.geometry.width, state.geometry.height,
+                       state.geometry.min_x, state.geometry.max_x, state.geometry.min_y,
+                       state.geometry.max_y, state.geometry.origin_x, state.geometry.origin_z,
+                       state.plane_y, (unsigned long long)state.p, (unsigned long long)state.b,
+                       (unsigned long long)state.r, (unsigned long long)state.geometry_obj);
+            return TAP_RESOLVE_MAP_DIRECT;
+        }
+        touch_diag("MAP_DIRECT miss gx=%.4f gy=%.4f reason=%s", gx, gy,
+                   state_ok ? "raycast_or_cell" : state.error);
+    }
+
     CursorPoint cursor;
     memset(&cursor, 0, sizeof(cursor));
     _Static_assert(OGMD_ADDR_MAP_CURSOR_Y == OGMD_ADDR_MAP_CURSOR_X + sizeof(float), "cursor Y");
@@ -559,6 +806,32 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
     if (pthread_mutex_lock(&context->vm_mutex) != 0) return;
     const GuestAccess guest = {context};
     int hint = 0;
+
+    // W3227: default-on, read-only map-state observation.  It runs from the
+    // root pad-read path (about 15 Hz) and logs only when the validity of the
+    // PS4 map geometry/pointer chain changes, so a normal play session brings
+    // back the real H dimensions/origin/view-projection without any special
+    // test procedure.  It never writes guest memory.
+    {
+        static int s_map_state_last = -1;
+        OgmdMapDirectState st;
+        const int ok = ogmd_map_direct_read_state(context, &st) ? 1 : 0;
+        if (ok != s_map_state_last) {
+            s_map_state_last = ok;
+            touch_diag("MAP_STATE ok=%d reason=%s P=0x%llx B=0x%llx W=0x%llx Q=0x%llx MLR=0x%llx "
+                       "R=0x%llx vtable=0x%x V=0x%llx H=0x%llx size=%dx%d view=[%d..%d,%d..%d] "
+                       "origin=(%.4f,%.4f) plane_y=%.4f cursor=(%.4f,%.4f) vp0=(%.6g,%.6g,%.6g,%.6g)",
+                       ok, st.error ? st.error : "?", (unsigned long long)st.p,
+                       (unsigned long long)st.b, (unsigned long long)st.w,
+                       (unsigned long long)st.q, (unsigned long long)st.mlr,
+                       (unsigned long long)st.r, (unsigned)st.r_vtable,
+                       (unsigned long long)st.visual, (unsigned long long)st.geometry_obj,
+                       st.geometry.width, st.geometry.height, st.geometry.min_x, st.geometry.max_x,
+                       st.geometry.min_y, st.geometry.max_y, st.geometry.origin_x,
+                       st.geometry.origin_z, st.plane_y, st.cursor_x, st.cursor_z, st.view_proj[0],
+                       st.view_proj[1], st.view_proj[2], st.view_proj[3]);
+        }
+    }
 
     uint64_t interm_vt = 0;
     uint32_t interm_sub = 0;
@@ -692,7 +965,18 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
     if (resolution == TAP_RESOLVE_PASS_CIRCLE)
         ogmd_ios_input_pulse_buttons(OGMD_PAD_CIRCLE, 110);
     pthread_mutex_unlock(&context->vm_mutex);
-    const char *outcome = resolution == TAP_RESOLVE_HANDLED ? "handled"
+    if (resolution == TAP_RESOLVE_MAP_DIRECT) {
+        // W3227: the game's SetCursor path is guest code; it must not run under
+        // the host VM-extent mutex.  consume() is called from the root pad shim
+        // with the live guest context, which is exactly what recomp_shim_call_guest
+        // needs (same contract as the runtime's font/IME callbacks).
+        const bool committed = ogmd_map_direct_commit(context, &g_map_direct_cell);
+        touch_diag("MAP_DIRECT commit cell=(%d,%d) ok=%d", g_map_direct_cell.x, g_map_direct_cell.y,
+                   committed ? 1 : 0);
+        g_map_direct_pending = false;
+    }
+    const char *outcome = (resolution == TAP_RESOLVE_HANDLED || resolution == TAP_RESOLVE_MAP_DIRECT)
+                              ? "handled"
                           : resolution == TAP_RESOLVE_PASS_CIRCLE ? "fallback CIRCLE(110ms)"
                                                                   : "reject(no Circle)";
     touch_diag("consume %s gx=%.4f gy=%.4f age=%.2fms", outcome, tap.gx, tap.gy, age_ms);
