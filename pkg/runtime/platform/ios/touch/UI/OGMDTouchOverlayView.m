@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ogmd_back_tab.h"
 #include "ogmd_direct_touch.h"
 #include "ogmd_gesture.h"
 #include "ogmd_ios_input.h"
@@ -3090,10 +3091,10 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
         if (p > 0.01) {
             const CGFloat textW = OGMDTextWidth(_backLabel, 14.0, YES);
             const CGFloat tabW = MAX(72.0, textW + 26.0), tabH = 34.0;
-            // W3088: the left-edge tab sits in the upper third, clear of the
-            // Dynamic Island when it is on the left side in landscape (it is at
-            // the vertical centre of the side; the safe-area insets are 62 pt).
-            const CGFloat cy = self.bounds.size.height * 0.30;
+            // W3159: sit just below the top-left corner curve instead of at
+            // 0.30 H.  Core helper: 0.17 H (= 68.34 pt at 402 H), clamped on
+            // short older screens to keep 3 pt clear of the ~210 pt side notch.
+            const CGFloat cy = (CGFloat)ogmd_back_tab_center_y((double)self.bounds.size.height);
             const CGFloat tx = -tabW * (1.0 - p), top = cy - tabH * 0.5, bot = cy + tabH * 0.5;
             const CGFloat notch = 9.0;
             CGMutablePathRef path = CGPathCreateMutable();

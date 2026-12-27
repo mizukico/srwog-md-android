@@ -40,8 +40,9 @@ Married to the iOS host:
   W3088: the iOS-only "second left-edge back within 2 s requests background"
   branch was removed (the Home indicator already backgrounds the app), so every
   left-edge right swipe just sends CROSS 120 ms and the 460 ms "◄ 返回" tab.
-  The tab's vertical centre is `bounds.height * 0.30` (W3088) to clear the
-  Dynamic Island on either landscape side; the 28 pt edge hot zone is unchanged.
+  W3159: the tab's vertical centre is `ogmd_back_tab_center_y(bounds.height)`
+  (nominal 0.17 H; 68.34 pt on 874x402, clamped on old 210 pt notched sides;
+  see the W3159 section below).  The 28 pt edge hot zone is unchanged.
   The old guest-memory hint poller only runs until the first flip
   announces the real classifier (or an external `set_scene_state` call).
 - `modules/libSceVideoOut/ps4_metal_screen.m` inserts its Metal view below the
@@ -474,3 +475,52 @@ the W3149 read-only report):
   `tap sample saved=.../tap_<ms>.png`.  If it logs `radar=0 ... action=PASS
   probe=0 probeBest=<16`, the radar-less cursor still is not recognised and
   the saved PNG gives the red/blue pixel distribution for the next fix.
+
+W3159 (2026-12-27; move the left-edge "◄ 返回" pull-tab higher; only its y
+centre changes):
+
+- **Problem**: the W3088 centre at `bounds.height * 0.30` (120.6 pt on 402 H)
+  sat inside / right beside the long (~210 pt) side camera-indent area of
+  older notched iPhones in landscape.  The user asked for the tab just below
+  the top-left corner curve ("贴着圆角下边缘").
+- **Core helper**: `Core/ogmd_back_tab.c/.h` exports
+  `double ogmd_back_tab_center_y(double view_height)`.  Nominal centre is
+  `0.17 H` (874x402 -> 68.34 pt, top 51.34, bottom 85.34).  To keep the old
+  812x375 phone clear, centre is clamped to
+  `H/2 - tabH/2 - 105 - 3` (old notch estimated 210 pt tall, centred, with a
+  3 pt gap); 375 therefore uses 62.50 instead of 63.75.  For valid heights the
+  tab stays in the view (`top >= 0`, `bottom <= H`); below 34 pt (cannot fit)
+  it is centred.  The overlay calls this helper for `cy` and nothing else.
+- **Numbers** (tab height unchanged 34 pt; `old notch top = H/2 - 105`):
+
+  | view height | centre | top | bottom | old-notch top | gap |
+  |---|---|---|---|---|---|
+  | 375 (812 wide) | 62.50 | 45.50 | 79.50 | 82.50 | 3.00 |
+  | 390 (844 wide) | 66.30 | 49.30 | 83.30 | 90.00 | 6.70 |
+  | 393 (852 wide) | 66.81 | 49.81 | 83.81 | 91.50 | 7.69 |
+  | 402 (874 wide) | 68.34 | 51.34 | 85.34 | 96.00 | 10.66 |
+  | 414 (896 wide) | 70.38 | 53.38 | 87.38 | 102.00 | 14.62 |
+  | 430 (932 wide) | 73.10 | 56.10 | 90.10 | 110.00 | 19.90 |
+
+  On 874x402 the top edge (51.34) sits at the end of the top-left corner
+  curve; if the real corner radius is a few points larger, the system screen
+  corner mask naturally trims that tiny top-left sliver while the text (14 pt
+  centred at 68.34, around 60..77 pt) stays fully clear.  For 375 H the
+  bottom is 79.50, 3 pt above the estimated old 210 pt notch top 82.50.  This
+  is the deliberate "tucked under the corner" look, not a calculation
+  overflow; no other geometry is changed.
+- **Unchanged**: left-edge right-swipe gesture, CROSS 120 ms, 460 ms
+  ease/fade, `◄ 返回` label, W3088 (no double-back-to-background),
+  `tabW = max(72, textW + 26)`, `tabH = 34`, chamfer 9, font size/colour,
+  safe-area-inset / 28 pt hot zone / touch routing.  Only the tab's vertical
+  centre expression changed (plus its pure helper/tests/docs).
+- **Tests**: host C **1134 checks, 0 failures** (W3153 1064 + 70 W3159
+  checks).  `back-tab/center-y` asserts centre/top/bottom for heights
+  375/390/393/402/414/430, `top>=0`, `bottom<=H`, old-notch 3 pt clearance,
+  and `cy < 0.30 H`; `back-tab/small-height` covers 34/50/100/200 pt, a
+  20 pt view centred, zero/negative/NaN/Infinity -> 0 and a tall 2000 pt
+  view.  The helper source is in `run_host_tests.ps1`; independent
+  `iOS-touch/TouchLayer/Core` is synced.
+- **Build**: `OGMDTouchOverlayView.m` and `ogmd_back_tab.c` compile with the
+  real iPhoneOS 27.1 SDK / clang 23.1.4, `-target arm64-apple-ios27.0 -c -O2`
+  with **no warnings** (2/2 OK).  Not verified on a device in this task.
