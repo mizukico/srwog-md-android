@@ -99,6 +99,19 @@ static inline bool DepthAuthorityAllowed(bool has_authority, bool layout_ok, boo
     return has_authority && layout_ok && bytes_ok && extent_ok && samples_ok && purpose_ok;
 }
 
+// W3148 G5: an older compatible Color candidate is superseded by the globally newest Color
+// entry at the same address only when that newest entry is newer AND not compatible with the
+// sampled image (layout via Compatible, plus format/bytes/sample checked by the caller). A
+// newer-smaller entry with the same layout (DREDGE prefix) is compatible and does not trigger
+// this rule; size differences alone are never passed as newest_compatible=false here.
+static inline bool ColorAliasSuperseded(bool has_selected, uint64_t selected_order,
+                                         bool selected_compatible, bool has_any_newest,
+                                         uint64_t any_newest_order, bool newest_compatible) {
+    if (!has_selected || !selected_compatible) return false;
+    if (!has_any_newest || any_newest_order <= selected_order) return false;
+    return !newest_compatible;
+}
+
 } // namespace ps4gnm_texalias
 
 #endif // PS4_GNM_TEXALIAS_H

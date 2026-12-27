@@ -7,6 +7,7 @@
 #include <cstdio>
 
 using ps4gnm_texalias::Compatible;
+using ps4gnm_texalias::ColorAliasSuperseded;
 using ps4gnm_texalias::DepthCompatible;
 using ps4gnm_texalias::DepthAuthorityAllowed;
 using ps4gnm_texalias::Layout;
@@ -140,6 +141,17 @@ int main() {
     CHECK(!DepthAuthorityAllowed(true, true, true, /*extent_ok=*/false, true, true));
     CHECK(!DepthAuthorityAllowed(true, true, true, true, /*samples_ok=*/false, true));
     CHECK(!DepthAuthorityAllowed(true, true, true, true, true, /*purpose_ok=*/false));
+
+    // ---- W3148 G5: a newer any-Color supersedes an older compatible candidate only when it is
+    // not aliasable (layout/format/bytes/sample). Newer-smaller prefix target = compatible. ----
+    CHECK(!ColorAliasSuperseded(/*has_selected=*/false, 10, true, true, 12, true));
+    CHECK(!ColorAliasSuperseded(true, 10, /*selected_compatible=*/false, true, 12, true));
+    CHECK(!ColorAliasSuperseded(true, 10, true, /*has_any_newest=*/false, 0, false));
+    CHECK(!ColorAliasSuperseded(true, 10, true, true, /*any_newest_order=*/10, false));
+    CHECK(!ColorAliasSuperseded(true, 10, true, true, /*any_newest_order=*/9, false));
+    CHECK(!ColorAliasSuperseded(true, 10, true, true, 12, /*newest_compatible=*/true)); // prefix/newer smaller
+    CHECK(ColorAliasSuperseded(true, 10, true, true, 12, /*newest_compatible=*/false)); // layout/format mismatch
+    CHECK(!ColorAliasSuperseded(true, 10, true, true, 0, false));
 
     if (failures) {
         std::printf("gnm_texalias_test: %d FAILED\n", failures);

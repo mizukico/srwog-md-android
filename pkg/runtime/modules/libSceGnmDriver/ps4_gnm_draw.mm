@@ -6732,7 +6732,7 @@ static id<MTLTexture> ColorTargetForImage(const ImageDesc& img) {
     const SurfaceDesc sd = img.ToSurfaceDesc();
     const ps4gnm_texalias::Layout sampled_layout = ColorAliasLayout(sd, img.num_layers);
     return S.tex->FindColorTargetForImage(img.address, img.width, img.height, img.pixel.mtl_format,
-                                         sampled_layout);
+                                         sampled_layout, std::max(1u, img.num_samples));
 }
 
 // A per-mip target is a separately rendered level at its own address; its expected row pitch and
@@ -6745,7 +6745,8 @@ static id<MTLTexture> ColorTargetForMip(const ImageDesc& img, const SurfaceDesc&
     const ps4gnm_texalias::Layout sampled_layout{
         (uint32_t)sd.tile_mode, ml.pitch, ml.height, 1, sd.bank_swizzle, sd.alt_tile,
         false, sd.is_block, ml.slices, std::max(1u, img.num_layers)};
-    return S.tex->FindColorTargetForImage(address, w, h, img.pixel.mtl_format, sampled_layout);
+    return S.tex->FindColorTargetForImage(address, w, h, img.pixel.mtl_format, sampled_layout,
+                                         std::max(1u, img.num_samples));
 }
 
 // Whether `img` is assembled although it has one level: it declares more layers than its render

@@ -936,13 +936,16 @@ public:
     // Color target at an address with the given size (several surfaces of different sizes can
     // share an address over time); nil if none matches.
     id<MTLTexture> FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const;
-    // Layout- and format-filtered lookup for a sampled image/mip: exact texture extent, format
-    // equal to sampled_mtl_format or its sRGB/linear twin, and ps4gnm_texalias::Compatible
-    // between sampled_layout and the target's surface. Never falls back to an arbitrary/other
-    // sized Color target. Used by mip-chain assembly (G1) instead of the address/size-only lookup.
+    // Layout/format/sample-filtered lookup for a sampled image/mip: exact texture extent, format
+    // equal to sampled_mtl_format or its sRGB/linear twin, matching sample count, and
+    // ps4gnm_texalias::Compatible between sampled_layout and the target's surface. Never falls
+    // back to an arbitrary/other-sized Color target. W3148: a globally newer Color entry that is
+    // not aliasable to this exact mip (including a different-size same-layout entry, because a
+    // mip cannot prefix-merge here) invalidates the older match and returns nil.
     id<MTLTexture> FindColorTargetForImage(uint64_t address, uint32_t width, uint32_t height,
                                            uint32_t sampled_mtl_format,
-                                           const ps4gnm_texalias::Layout& sampled_layout) const;
+                                           const ps4gnm_texalias::Layout& sampled_layout,
+                                           uint32_t sampled_samples = 1) const;
     // Find a volume's mip chain stored level by level, one 3D texture each: the number of levels, or
     // zero when a level is missing or another surface was written over it since.
     uint32_t FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],

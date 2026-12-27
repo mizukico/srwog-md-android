@@ -3892,7 +3892,29 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
                 c->surf.layers, c->surf.layers};
             return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
         };
-        if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
+        Entry* e = LastWrittenLocked(img.address, Entry::Color, holds);
+        const Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        const auto newest_aliasable = [&](const Entry* c) {
+            if (!c || is3d != (c->tex_type == MTLTextureType3D)) return false;
+            if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
+            if (c->samples != 1 || GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block)
+                return false;
+            // Storage has no prefix merge: a newer different-size owner supersedes the old exact
+            // target instead of being treated as a compatible smaller view.
+            if (c->width != width || c->height != height || c->layers < layers) return false;
+            if (!ColorMtlFormatCompatible(c->mtl_format, img.pixel.mtl_format)) return false;
+            const ps4gnm_texalias::Layout color_layout{
+                (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+                c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+                c->surf.layers, c->surf.layers};
+            return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
+        };
+        if (ps4gnm_texalias::ColorAliasSuperseded(e != nullptr, e ? e->write_order : 0, true,
+                                                  any_newest != nullptr,
+                                                  any_newest ? any_newest->write_order : 0,
+                                                  newest_aliasable(any_newest)))
+            e = nullptr;
+        if (e) {
             MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
             if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format))
                 needed |= MTLTextureUsagePixelFormatView;
@@ -3913,6 +3935,28 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
     Entry* rt = LastWrittenLocked(img.address, Entry::Color,
                                   [&](const Entry* c) { return texel_fits(c) && c->width >= width && c->height >= height; });
     if (!rt) rt = LastWrittenLocked(img.address, Entry::Color, texel_fits);
+    // The non-storage branch only upgrades usage, but do not touch an older compatible target
+    // when a newer Color of an incompatible layout/format/texel sample layout owns the memory.
+    const ps4gnm_texalias::Layout sampled_alias_layout{
+        (uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
+        sd.is_pow2, sd.is_block, sd.layers, img.num_layers};
+    const Entry* any_newest = rt ? LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; }) : nullptr;
+    const auto any_color_aliasable = [&](const Entry* c) {
+        if (!c || is3d != (c->tex_type == MTLTextureType3D)) return false;
+        if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
+        if (c->samples != img.num_samples) return false;
+        if (!ColorMtlFormatCompatible(c->mtl_format, img.pixel.mtl_format)) return false;
+        const ps4gnm_texalias::Layout color_alias_layout{
+            (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+            c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+            c->surf.layers, c->surf.layers};
+        return ps4gnm_texalias::Compatible(sampled_alias_layout, color_alias_layout);
+    };
+    if (ps4gnm_texalias::ColorAliasSuperseded(rt != nullptr, rt ? rt->write_order : 0, true,
+                                              any_newest != nullptr,
+                                              any_newest ? any_newest->write_order : 0,
+                                              any_color_aliasable(any_newest)))
+        rt = nullptr;
     if (rt && rt->width == width && rt->height == height &&
         ViewNeedsPixelFormatUsage((MTLPixelFormat)rt->mtl_format, (MTLPixelFormat)img.pixel.mtl_format)) {
         UpgradeEntryUsageLocked(rt, MTLTextureUsagePixelFormatView);
@@ -4133,9 +4177,30 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         rt = LastWrittenLocked(img.address, Entry::Color,
                                [&](const Entry* c) { return texel_fits(c) && c->width >= width && c->height >= height; });
         Entry* newest = LastWrittenLocked(img.address, Entry::Color, texel_fits);
+        // W3148 G5: a newer Color entry of another layout/format/texel-size/sample layout owns
+        // the guest memory now. Do not fall back to an older compatible rt (or its prefix) just
+        // because texel_fits filtered the newer entry out. A newer same-layout entry (including a
+        // smaller prefix target, DREDGE 768x384 over 768x512) is still compatible here and keeps
+        // the existing rt/newest/prefix semantics.
+        Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        const auto any_color_aliasable = [&](const Entry* c) {
+            if (!c) return false;
+            if (is3d != (c->tex_type == MTLTextureType3D)) return false;
+            if (GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block) return false;
+            if (c->samples != img.num_samples) return false;
+            if (!ColorMtlFormatCompatible(c->mtl_format, img.pixel.mtl_format)) return false;
+            const ps4gnm_texalias::Layout color_alias_layout{
+                (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+                c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+                c->surf.layers, c->surf.layers};
+            return ps4gnm_texalias::Compatible(sampled_alias_layout, color_alias_layout);
+        };
+        const bool superseded = ps4gnm_texalias::ColorAliasSuperseded(
+            rt != nullptr, rt ? rt->write_order : 0, true, any_newest != nullptr,
+            any_newest ? any_newest->write_order : 0, any_color_aliasable(any_newest));
         if (!rt) {
             rt = newest;
-        } else if (newest && newest->write_order > rt->write_order &&
+        } else if (!superseded && newest && newest->write_order > rt->write_order &&
                    skipped_newer_logged_.insert(img.address).second) {
             // The newer surface's bytes are part of the image, but only the covering surface is
             // read: only a newer surface with the image's row layout is merged (prefix below).
@@ -4148,13 +4213,18 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
         // mode, texel size) holds the image's first rows: DRIVECLUB's reflection probe draws a
         // 768x384 target and samples it with a 768x512 mipmapped T# of the same pitch. Its rows
         // are copied over the covering surface's (see the copy below).
-        if (rt && img.mtl_texture_type == MTLTextureType2D && img.base_level == 0) {
+        if (!superseded && rt && img.mtl_texture_type == MTLTextureType2D && img.base_level == 0) {
             prefix = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* c) {
                 return c != rt && c->write_order > rt->write_order && c->tex_type == MTLTextureType2D &&
                        c->samples == 1 && c->mtl_format == rt->mtl_format && c->surf.pitch == sd.pitch &&
                        c->surf.tile_mode == sd.tile_mode && c->surf.alt_tile == sd.alt_tile &&
                        GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block;
             });
+        }
+        if (superseded) {
+            rt = nullptr;
+            prefix = nullptr;
+            layout_reject = nullptr; // the newer owner is not a layout-reject log of the old rt
         }
     }
     if (Entry* e = rt) {
@@ -4758,18 +4828,35 @@ id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, u
 
 id<MTLTexture> TextureCache::FindColorTargetForImage(uint64_t address, uint32_t width, uint32_t height,
                                                      uint32_t sampled_mtl_format,
-                                                     const ps4gnm_texalias::Layout& sampled_layout) const {
+                                                     const ps4gnm_texalias::Layout& sampled_layout,
+                                                     uint32_t sampled_samples) const {
     TimedLock lk(mutex_);
-    const Entry* e = LastWrittenLocked(address, Entry::Color, [&](const Entry* c) {
-        if (c->tex.width != width || c->tex.height != height) return false;
-        if (!ColorMtlFormatCompatible(c->mtl_format, sampled_mtl_format)) return false;
+    const auto color_layout = [](const Entry* c) {
         const ps4gnm_texalias::Layout color_layout{
             (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
             c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
             c->surf.layers, c->surf.layers};
-        return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
+        return color_layout;
+    };
+    const auto aliasable = [&](const Entry* c) {
+        if (!c) return false;
+        if (c->samples != std::max(1u, sampled_samples)) return false;
+        if (!ColorMtlFormatCompatible(c->mtl_format, sampled_mtl_format)) return false;
+        return ps4gnm_texalias::Compatible(sampled_layout, color_layout(c));
+    };
+    const Entry* e = LastWrittenLocked(address, Entry::Color, [&](const Entry* c) {
+        return c->tex.width == width && c->tex.height == height && aliasable(c);
     });
-    return e ? (TouchLocked(e), e->tex) : nil;
+    if (!e) return nil;
+    // W3148 G5: a newer Color entry of another layout/format/sample layout, or of another size
+    // (a mip lookup cannot prefix-merge), invalidates the older exact-size compatible match.
+    const Entry* any_newest = LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
+    const bool newest_aliasable = any_newest && any_newest->tex.width == width &&
+                                  any_newest->tex.height == height && aliasable(any_newest);
+    if (ps4gnm_texalias::ColorAliasSuperseded(true, e->write_order, true, any_newest != nullptr,
+                                              any_newest ? any_newest->write_order : 0, newest_aliasable))
+        return nil;
+    return TouchLocked(e), e->tex;
 }
 
 uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
@@ -5597,6 +5684,25 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
         return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
     };
     if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
+        const Entry* any_newest = LastWrittenLocked(img.address, Entry::Color, [](const Entry*) { return true; });
+        const auto newest_aliasable = [&](const Entry* c) {
+            if (!c || is3d != (c->tex_type == MTLTextureType3D)) return false;
+            if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
+            if (c->samples != 1 || GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block != img.pixel.bytes_per_block)
+                return false;
+            // Storage has no prefix merge: a newer different-size owner supersedes the old exact
+            // target instead of being treated as a compatible smaller view.
+            if (c->width != width || c->height != height || c->layers < layers) return false;
+            if (!ColorMtlFormatCompatible(c->mtl_format, img.pixel.mtl_format)) return false;
+            const ps4gnm_texalias::Layout color_layout{
+                (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+                c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+                c->surf.layers, c->surf.layers};
+            return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
+        };
+        if (!ps4gnm_texalias::ColorAliasSuperseded(e != nullptr, e->write_order, true, any_newest != nullptr,
+                                                   any_newest ? any_newest->write_order : 0,
+                                                   newest_aliasable(any_newest))) {
         MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
         if (ViewNeedsPixelFormatUsage((MTLPixelFormat)e->mtl_format, (MTLPixelFormat)img.pixel.mtl_format))
             needed |= MTLTextureUsagePixelFormatView;
@@ -5622,6 +5728,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
             GpuWroteLocked(e);
             StampWriteLocked(e);
             return TouchLocked(e), e->alias;
+        }
         }
     }
     Entry* e = new Entry();

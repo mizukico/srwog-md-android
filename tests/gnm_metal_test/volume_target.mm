@@ -459,13 +459,6 @@ int main() {
         g3_a.slice_bytes = 128 * 128 * 4;
         g3_a.tile_mode = TileMode::DisplayLinearAligned;
         id<MTLTexture> g3_a_tex = cache.GetColorTarget(g3_a, false);
-        ColorTarget g3_b = g3_a;
-        g3_b.tile_mode = TileMode::Thin2DThin;
-        id<MTLTexture> g3_b_tex = cache.GetColorTarget(g3_b, false);
-        Check(g3_a_tex != nil && g3_b_tex != nil && g3_b_tex != g3_a_tex,
-              "G3 ordinary reuse accepted a same-size ColorTarget with another tile");
-        Check(cache.GetColorTarget(g3_a, false) == g3_a_tex,
-              "G3 original ColorTarget lost after the layout switch");
         ImageDesc g1_img = read;
         g1_img.address = g3_a.address;
         g1_img.width = g1_img.height = g1_img.pitch = 128;
@@ -489,6 +482,15 @@ int main() {
         Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, (uint32_t)MTLPixelFormatBGRA8Unorm,
                                             g1_layout) == nil,
               "G1 unrelated pixel format must not alias");
+        ColorTarget g3_b = g3_a;
+        g3_b.tile_mode = TileMode::Thin2DThin;
+        id<MTLTexture> g3_b_tex = cache.GetColorTarget(g3_b, false);
+        Check(g3_a_tex != nil && g3_b_tex != nil && g3_b_tex != g3_a_tex,
+              "G3 ordinary reuse accepted a same-size ColorTarget with another tile");
+        // W3148 G5: g3_b is the newer Color at this address and its layout is incompatible with
+        // the old layout; the old exact target must no longer be returned.
+        Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, g1_img.pixel.mtl_format, g1_layout) == nil,
+              "G5 newer incompatible Color did not invalidate the old FindColorTargetForImage target");
         g1_img.tile_mode = TileMode::Thin2DThin;
         const SurfaceDesc g1_sd2 = g1_img.ToSurfaceDesc();
         const ps4gnm_texalias::Layout g1_layout2{
@@ -496,8 +498,76 @@ int main() {
             g1_sd2.alt_tile, g1_sd2.is_pow2, g1_sd2.is_block, g1_sd2.layers, g1_img.num_layers};
         Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, g1_img.pixel.mtl_format, g1_layout2) == g3_b_tex,
               "G1 layout-filtered Color lookup did not select the matching later tile");
+        Check(cache.GetColorTarget(g3_a, false) == g3_a_tex,
+              "G3 original ColorTarget lost after the layout switch");
+        // Re-writing the compatible old target makes it the newest Color again; G5 then allows it.
         Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, g1_img.pixel.mtl_format, g1_layout) == g3_a_tex,
-              "G1 old layout lookup must still find the old target");
+              "G5 restored compatible Color was not found again");
+
+        // W3148 G5: a newer incompatible Color must not let GetTextureImpl / mipchain lookup /
+        // storage reuse fall back to the older compatible Color.
+        const uint64_t g5_addr = 0x70000;
+        ColorTarget g5_old = g2_target;
+        g5_old.address = g5_addr;
+        g5_old.pitch = g5_old.height = 128;
+        g5_old.slice_bytes = 128 * 128 * 4;
+        g5_old.tile_mode = TileMode::DisplayLinearAligned;
+        id<MTLTexture> g5_old_tex = cache.GetColorTarget(g5_old, false);
+        ImageDesc g5_img = read;
+        g5_img.address = g5_addr;
+        g5_img.width = g5_img.height = g5_img.pitch = 128;
+        g5_img.depth = 1;
+        g5_img.num_levels = 1;
+        g5_img.last_level = 0;
+        g5_img.num_layers = g5_img.layout_layers = 1;
+        g5_img.num_samples = 1;
+        g5_img.type = ImageType::Color2D;
+        g5_img.mtl_texture_type = MTLTextureType2D;
+        g5_img.tile_mode = TileMode::DisplayLinearAligned;
+        const SurfaceDesc g5_sd = g5_img.ToSurfaceDesc();
+        const ps4gnm_texalias::Layout g5_layout{
+            (uint32_t)g5_sd.tile_mode, g5_sd.pitch, g5_sd.height, g5_sd.depth, g5_sd.bank_swizzle,
+            g5_sd.alt_tile, g5_sd.is_pow2, g5_sd.is_block, g5_sd.layers, g5_img.num_layers};
+        Check(g5_old_tex != nil &&
+                  cache.FindColorTargetForImage(g5_addr, 128, 128, g5_img.pixel.mtl_format, g5_layout, 1) == g5_old_tex,
+              "G5 baseline compatible Color lookup");
+        ColorTarget g5_new = g5_old;
+        g5_new.tile_mode = TileMode::Thin2DThin;
+        id<MTLTexture> g5_new_tex = cache.GetColorTarget(g5_new, false);
+        Check(g5_new_tex != nil && g5_new_tex != g5_old_tex, "G5 newer incompatible Color allocation");
+        Check(cache.FindColorTargetForImage(g5_addr, 128, 128, g5_img.pixel.mtl_format, g5_layout, 1) == nil,
+              "G5 FindColorTargetForImage returned old Color under a newer incompatible owner");
+        id<MTLTexture> g5_sampled = cache.GetTexture(g5_img);
+        Check(g5_sampled != nil && g5_sampled != g5_old_tex && g5_sampled != g5_new_tex,
+              "G5 GetTextureImpl returned an old compatible Color under a newer incompatible owner");
+        Check(cache.GetColorTarget(g5_old, false) == g5_old_tex, "G5 restore old Color");
+        Check(cache.FindColorTargetForImage(g5_addr, 128, 128, g5_img.pixel.mtl_format, g5_layout, 1) == g5_old_tex,
+              "G5 compatible Color lookup after restoring its write order");
+
+        // Same rule for EnsureColorTargetUsage/GetStorageTexture: a newer incompatible Color
+        // (different tile) must not be bypassed to reuse the older compatible storage target.
+        const uint64_t g5_store_addr = 0x60000;
+        ColorTarget g5_store_old = g2_target;
+        g5_store_old.address = g5_store_addr;
+        id<MTLTexture> g5_store_old_tex = cache.GetColorTarget(g5_store_old, false);
+        Check(g5_store_old_tex != nil && !(g5_store_old_tex.usage & MTLTextureUsageShaderWrite),
+              "G5 storage baseline large target");
+        ColorTarget g5_store_new = g5_store_old;
+        g5_store_new.tile_mode = TileMode::Thin2DThin;
+        id<MTLTexture> g5_store_new_tex = cache.GetColorTarget(g5_store_new, false);
+        Check(g5_store_new_tex != nil && g5_store_new_tex != g5_store_old_tex,
+              "G5 storage newer incompatible Color allocation");
+        ImageDesc g5_store_img = g2_storage;
+        g5_store_img.address = g5_store_addr;
+        g5_store_img.tile_mode = TileMode::DisplayLinearAligned;
+        g5_store_img.width = g5_store_img.height = g5_store_img.pitch = 256;
+        g5_store_img.depth = 1;
+        cache.EnsureColorTargetUsage(g5_store_img, true);
+        Check(!(g5_store_old_tex.usage & MTLTextureUsageShaderWrite),
+              "G5 EnsureColorTargetUsage upgraded old storage target under newer incompatible Color");
+        id<MTLTexture> g5_stored = cache.GetStorageTexture(g5_store_img);
+        Check(g5_stored != nil && g5_stored != g5_store_old_tex && g5_stored != g5_store_new_tex,
+              "G5 GetStorageTexture reused old storage target under newer incompatible Color");
 
         // The color target a DCC T# describes: Hogwarts Legacy's minimap (282x282, pitch 384, BGRA8),
         // cleared through its DCC memory and sampled without ever being drawn to.
