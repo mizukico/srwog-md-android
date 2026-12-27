@@ -9,6 +9,21 @@
 #include <algorithm>
 #include <chrono>
 
+#if !PS4_GNM_METAL4_BACKEND_ENABLED
+
+namespace ps4gnm {
+
+// This build targets an iOS release before Metal 4 is available. Advertise no
+// Metal 4 capabilities so ChooseBackend keeps the Metal 3 backend and an
+// explicit PS4_GNM_METAL=4 request fails cleanly instead of entering this file.
+const uint32_t kMetal4BackendCaps = 0;
+
+std::unique_ptr<GnmBackend> MakeMetal4Backend() { return nullptr; }
+
+} // namespace ps4gnm
+
+#else
+
 namespace ps4gnm {
 
 // What this backend advertises: a capability only once the renderer makes
@@ -1114,3 +1129,5 @@ void Metal4Backend::OpUse(GnmBackend* b, GnmStage, __unsafe_unretained id<MTLRes
 }
 
 } // namespace ps4gnm
+
+#endif // PS4_GNM_METAL4_BACKEND_ENABLED

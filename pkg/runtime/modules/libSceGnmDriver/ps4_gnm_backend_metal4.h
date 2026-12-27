@@ -10,6 +10,13 @@
 #ifndef PS4_GNM_BACKEND_METAL4_H
 #define PS4_GNM_BACKEND_METAL4_H
 
+#include "ps4_gnm_backend.h"
+
+// The class below uses Metal 4 types, which the SDK declares only for an
+// iOS 26+ deployment target. Older iOS targets compile the backend out; the
+// fallback definitions live in ps4_gnm_backend_metal4.mm.
+#if PS4_GNM_METAL4_BACKEND_ENABLED
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -21,7 +28,6 @@
 #include <utility>
 #include <vector>
 
-#include "ps4_gnm_backend.h"
 #include "ps4_gnm_residency.h"
 
 namespace ps4gnm {
@@ -341,5 +347,7 @@ private:
 };
 
 } // namespace ps4gnm
+
+#endif // PS4_GNM_METAL4_BACKEND_ENABLED
 
 #endif // PS4_GNM_BACKEND_METAL4_H

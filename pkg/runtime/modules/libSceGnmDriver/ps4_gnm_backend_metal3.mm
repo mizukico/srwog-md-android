@@ -40,7 +40,7 @@ std::unique_ptr<GnmBackend> MakeMetal3Backend() { return std::make_unique<Metal3
 // ps4_gnm_loop_budget.h): each message printed once.
 // shortcut: Metal 3 only (the Metal 4 backend sets no log state), add it there when it is the default.
 static id<MTLCommandQueue> NewLoggingQueue(id<MTLDevice> dev) {
-    if (@available(macOS 15.0, *)) {
+    if (@available(iOS 18.0, macOS 15.0, *)) {
         static id<MTLLogState> logs;
         static dispatch_once_t once;
         dispatch_once(&once, ^{

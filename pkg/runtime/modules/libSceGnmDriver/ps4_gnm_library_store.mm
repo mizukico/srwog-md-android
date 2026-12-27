@@ -397,7 +397,7 @@ std::string OptionsTag(MTLCompileOptions* o) {
     snprintf(b, sizeof(b), "fastMath=%d;", (int)o.fastMathEnabled);
 #pragma clang diagnostic pop
     t += b;
-    if (@available(macOS 15.0, *)) {
+    if (@available(iOS 18.0, macOS 15.0, *)) {
         snprintf(b, sizeof(b), "mathMode=%ld;mathFP=%ld;", (long)o.mathMode, (long)o.mathFloatingPointFunctions);
         t += b;
     }

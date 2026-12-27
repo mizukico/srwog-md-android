@@ -3417,7 +3417,7 @@ MTLCompileOptions* CompileOptions() {
     opt.fastMathEnabled = NO;
 #pragma clang diagnostic pop
     opt.preserveInvariance = YES;
-    if (@available(macOS 15.0, *)) opt.enableLogging = YES; // the loop budget's message
+    if (@available(iOS 18.0, macOS 15.0, *)) opt.enableLogging = YES; // the loop budget's message
     return opt;
 }
 
@@ -10511,7 +10511,14 @@ bool Init(GuestContext* ctx) {
                                 : ps4_host_setting_metal() == 3 ? "3" : nullptr;
             const char *choice = (env && *env) ? env : setting;
             const bool only_clears = getenv("PS4_GNM_MTL4_ONLY_CLEARS") && !strcmp(getenv("PS4_GNM_MTL4_ONLY_CLEARS"), "1");
-            const GnmBackendChoice ch = ChooseBackend(choice, [S.dev supportsFamily:MTLGPUFamilyMetal4],
+            // MTLGPUFamilyMetal4 is an iOS 26 API. A build whose minimum is older
+            // has no Metal 4 backend (kMetal4BackendCaps is 0), so report no device
+            // support here and let ChooseBackend refuse PS4_GNM_METAL=4 cleanly.
+            bool device_has_metal4 = false;
+#if PS4_GNM_METAL4_BACKEND_ENABLED
+            device_has_metal4 = [S.dev supportsFamily:MTLGPUFamilyMetal4];
+#endif
+            const GnmBackendChoice ch = ChooseBackend(choice, device_has_metal4,
                                                       kMetal4BackendCaps, only_clears, DefaultPrefersMetal4());
             if (!ch.ok) {
                 fprintf(stderr, "[gnm-draw] FATAL: %s\n", ch.why.c_str());

@@ -99,12 +99,12 @@ public:
     void CopyBufferToTexture(id<MTLBuffer> src, uint64_t src_off, uint64_t row_bytes, uint64_t image_bytes, MTLSize size,
                              id<MTLTexture> dst, uint32_t slice, uint32_t level, MTLOrigin origin) override;
 
-    void MakeResident(id<MTLAllocation>, GnmResidencyClass) override {} // bound resources are resident by themselves
-    void Evict(id<MTLAllocation>, uint64_t) override {}
+    void MakeResident(GnmAllocationRef, GnmResidencyClass) override {} // bound resources are resident by themselves
+    void Evict(GnmAllocationRef, uint64_t) override {}
     uint64_t AccessFence() override;
     void WaitAccessFence(uint64_t id) override;
     bool AccessFenceOtherQueue(uint64_t id) const override;
-    bool IsResident(id<MTLAllocation>) const override { return true; }
+    bool IsResident(GnmAllocationRef) const override { return true; }
     GnmBackendStats Stats() const override;
     void PrintEncoderTimes(uint64_t frames) override {
         if (times_) times_->Print(frames);

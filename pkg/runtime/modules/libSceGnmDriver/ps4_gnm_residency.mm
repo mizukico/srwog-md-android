@@ -2,6 +2,8 @@
 // PS4Recomp - residency sets of the Metal 4 backend (ps4_gnm_residency.h).
 #include "ps4_gnm_residency.h"
 
+#if PS4_GNM_METAL4_BACKEND_ENABLED
+
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -138,3 +140,5 @@ uint64_t GnmResidency::AllocatedSize() const {
 }
 
 } // namespace ps4gnm
+
+#endif // PS4_GNM_METAL4_BACKEND_ENABLED

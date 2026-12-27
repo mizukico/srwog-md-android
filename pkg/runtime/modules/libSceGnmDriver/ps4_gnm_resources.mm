@@ -1938,7 +1938,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare) 
     if (compare) d.compareFunction = (MTLCompareFunction)s.mtl_compare;
     // The S# LOD bias (games bias detail textures down and blurred reflections up). Where the GPU
     // ignores it (SamplerAppliesLodBias) the renderer clears it and the shaders add it.
-    if (@available(macOS 26.0, *)) d.lodBias = s.lod_bias;
+    if (@available(iOS 26.0, macOS 26.0, *)) d.lodBias = s.lod_bias;
     d.supportArgumentBuffers = YES;
     return d;
 }
@@ -1946,7 +1946,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare) 
 bool SamplerAppliesLodBias(id<MTLDevice> dev) {
     // A sampler state with lodBias 1 reads the centre of a 2x2 level 0 target: level 1 if the GPU
     // adds the bias. Apple7 GPUs (M1) accept the property and ignore it; macOS before 26 has none.
-    if (@available(macOS 26.0, *)) {
+    if (@available(iOS 26.0, macOS 26.0, *)) {
     } else {
         return false;
     }
@@ -1983,7 +1983,7 @@ fragment float4 probe_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sa
         MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
         sd.mipFilter = MTLSamplerMipFilterNearest;
         sd.lodMaxClamp = 1.f;
-        sd.lodBias = 1.f;
+        if (@available(iOS 26.0, macOS 26.0, *)) sd.lodBias = 1.f;
         sd.supportArgumentBuffers = YES;
         id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
 

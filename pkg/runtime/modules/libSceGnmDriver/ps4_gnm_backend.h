@@ -30,6 +30,23 @@
 #include <memory>
 #include <string>
 
+// The Metal 4 API (MTL4CommandQueue and friends) is declared for an iOS 26
+// deployment target and newer. An iOS build with an older minimum compiles
+// the Metal 4 backend out and uses Metal 3 only. Non-iOS (host) builds keep it.
+#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED)
+#define PS4_GNM_METAL4_BACKEND_ENABLED (__IPHONE_OS_VERSION_MIN_REQUIRED >= 260000)
+#else
+#define PS4_GNM_METAL4_BACKEND_ENABLED 1
+#endif
+
+#if PS4_GNM_METAL4_BACKEND_ENABLED
+using GnmAllocationRef = id<MTLAllocation>;
+#else
+// MTLAllocation itself is an iOS 18 API. A build without the Metal 4 backend
+// runs Metal 3 only, which ignores residency and only sees MTLResource objects.
+using GnmAllocationRef = id<MTLResource>;
+#endif
+
 namespace ps4gnm {
 
 class GnmBackend;
@@ -348,11 +365,11 @@ public:
 
     // ---- residency (thread-safe). Metal 3: bound resources are resident by themselves, these do
     // nothing and IsResident is true. Metal 4: GnmResidency.
-    virtual void MakeResident(id<MTLAllocation> a, GnmResidencyClass c) = 0;
+    virtual void MakeResident(GnmAllocationRef a, GnmResidencyClass c) = 0;
     // a leaves its set once every seq up to after_seq has completed (the renderer passes the seq
     // of the open command buffer: committed + 1)
-    virtual void Evict(id<MTLAllocation> a, uint64_t after_seq) = 0;
-    virtual bool IsResident(id<MTLAllocation> a) const = 0;
+    virtual void Evict(GnmAllocationRef a, uint64_t after_seq) = 0;
+    virtual bool IsResident(GnmAllocationRef a) const = 0;
 
     virtual GnmBackendStats Stats() const = 0; // any thread
     // The renderer's frame ended (its present; the holder of the encoder's state). Metal 4 predicts

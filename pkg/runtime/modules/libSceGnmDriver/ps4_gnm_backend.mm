@@ -10,10 +10,13 @@ namespace ps4gnm {
 
 // The barrier bits are MTLStages and MTLBarrierScope values (ps4_gnm_backend.h); Metal 4 passes
 // them on unchanged. The casts avoid comparing two enum types (-Wdeprecated-anon-enum-enum-conversion).
+// MTLStages is an iOS 26 API, so it is checked only when the Metal 4 backend is built in.
+#if PS4_GNM_METAL4_BACKEND_ENABLED
 static_assert((uint64_t)kGnmStageVertex == (uint64_t)MTLStageVertex, "kGnmStageVertex != MTLStageVertex");
 static_assert((uint64_t)kGnmStageFragment == (uint64_t)MTLStageFragment, "kGnmStageFragment != MTLStageFragment");
 static_assert((uint64_t)kGnmStageDispatch == (uint64_t)MTLStageDispatch, "kGnmStageDispatch != MTLStageDispatch");
 static_assert((uint64_t)kGnmStageBlit == (uint64_t)MTLStageBlit, "kGnmStageBlit != MTLStageBlit");
+#endif
 static_assert((uint64_t)kGnmScopeBuffers == (uint64_t)MTLBarrierScopeBuffers, "kGnmScopeBuffers != MTLBarrierScopeBuffers");
 static_assert((uint64_t)kGnmScopeTextures == (uint64_t)MTLBarrierScopeTextures,
               "kGnmScopeTextures != MTLBarrierScopeTextures");
@@ -89,12 +92,12 @@ GnmBackendChoice ChooseBackend(const char* env, bool device_has_metal4, uint32_t
         c.why = std::string("PS4_GNM_METAL must be 3 or 4 (it is \"") + env + "\")";
         return c;
     }
-    if (!device_has_metal4) {
-        c.why = "PS4_GNM_METAL=4: this GPU does not support MTLGPUFamilyMetal4; use PS4_GNM_METAL=3";
-        return c;
-    }
     if (!metal4_caps) {
         c.why = "PS4_GNM_METAL=4: the Metal 4 backend is not implemented in this build; use PS4_GNM_METAL=3";
+        return c;
+    }
+    if (!device_has_metal4) {
+        c.why = "PS4_GNM_METAL=4: this GPU does not support MTLGPUFamilyMetal4; use PS4_GNM_METAL=3";
         return c;
     }
     if (only_clears && !(metal4_caps & kGnmCapClears)) {

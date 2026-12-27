@@ -23,6 +23,8 @@
 
 #include "ps4_gnm_backend.h"
 
+#if PS4_GNM_METAL4_BACKEND_ENABLED
+
 namespace ps4gnm {
 
 static_assert(kGnmResidencyClasses <= 32, "a queue takes at most 32 residency sets");
@@ -68,5 +70,7 @@ private:
 };
 
 } // namespace ps4gnm
+
+#endif // PS4_GNM_METAL4_BACKEND_ENABLED
 
 #endif // PS4_GNM_RESIDENCY_H
