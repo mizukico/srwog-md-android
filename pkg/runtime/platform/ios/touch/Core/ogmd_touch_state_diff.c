@@ -175,6 +175,9 @@ static bool diag_guest_bounds(const GuestContext *ctx, uint64_t addr, size_t len
 // True only when [addr, addr+len) lies in a tracked, mapped, CPU-readable
 // (not free/reserved, prot includes CPU_READ) extent, or in the untracked
 // initial image below heap_ptr (the same initial-image rule as direct touch).
+// LOCKED: caller must hold ctx->vm_mutex.  The extent list can be split/coalesced
+// and its nodes freed by recomp_runtime.c while holding that mutex; walking or
+// dereferencing it without the lock can race and use freed nodes.
 static bool diag_range_readable(const GuestContext *ctx, uint64_t addr, size_t len) {
     uint64_t end;
     if (len == 0 || addr > UINT64_MAX - len) return false;
@@ -210,6 +213,7 @@ static bool diag_bytes_resident(const GuestContext *ctx, uint64_t addr, size_t l
 // Read-only copy from guest memory.  No fault-in: every touched host page
 // must already be resident per mincore, and the range must pass the extent
 // protection rules above.  Never used for writing.
+// LOCKED: caller must hold ctx->vm_mutex (diag_range_readable walks extents).
 static bool diag_read_bytes(const GuestContext *ctx, uint64_t addr, void *out, size_t len) {
     if (out == NULL || !diag_guest_bounds(ctx, addr, len)) return false;
     if (!diag_range_readable(ctx, addr, len)) return false;
@@ -218,6 +222,7 @@ static bool diag_read_bytes(const GuestContext *ctx, uint64_t addr, void *out, s
     return true;
 }
 
+// LOCKED: caller must hold ctx->vm_mutex.
 static bool diag_read_u32(const GuestContext *ctx, uint64_t addr, uint32_t *out) {
     uint8_t bytes[4];
     if (!diag_read_bytes(ctx, addr, bytes, sizeof(bytes))) return false;
@@ -226,6 +231,7 @@ static bool diag_read_u32(const GuestContext *ctx, uint64_t addr, uint32_t *out)
     return true;
 }
 
+// LOCKED: caller must hold ctx->vm_mutex.
 static bool diag_read_u64(const GuestContext *ctx, uint64_t addr, uint64_t *out) {
     uint8_t bytes[8];
     if (!diag_read_bytes(ctx, addr, bytes, sizeof(bytes))) return false;
@@ -319,8 +325,9 @@ static int diag_region_cmp(const void *pa, const void *pb) {
     return (a->len > b->len) - (a->len < b->len);
 }
 
-// Called with ctx->vm_mutex held.  Collects the bounded eligible set and
-// applies the 64 MiB scan budget in ascending guest-address order.
+// Called with ctx->vm_mutex held (diag_begin_event is the only caller).
+// Collects the bounded eligible set and applies the 64 MiB scan budget in
+// ascending guest-address order.
 static bool diag_collect_regions(GuestContext *ctx) {
     size_t count = 0;
     uint64_t eligible = 0;
@@ -433,9 +440,10 @@ static bool diag_ensure_buffers(void) {
     return true;
 }
 
-// Baseline snapshot: called with ctx->vm_mutex held.  Copies each resident
-// 256-byte block into g_baseline and records its CRC32; nonresident blocks
-// are left invalid and counted as skipped (their pages are never touched).
+// Baseline snapshot: called with ctx->vm_mutex held (diag_begin_event is the
+// only caller).  Copies each resident 256-byte block into g_baseline and
+// records its CRC32; nonresident blocks are left invalid and counted as
+// skipped (their pages are never touched).
 static void diag_snapshot_baseline(GuestContext *ctx) {
     memset(g_base_valid, 0, (g_blocks + 7) / 8);
     g_skipped_blocks = 0;
@@ -599,7 +607,8 @@ static bool diag_begin_event(GuestContext *ctx, uint32_t player, uint32_t held, 
 }
 
 // Compare the same region layout against the baseline.  Called with
-// ctx->vm_mutex held.  Fills g_records[0..*out_records) and the counters.
+// ctx->vm_mutex held (diag_finish_event is the only caller).  Fills
+// g_records[0..*out_records) and the counters.
 static void diag_diff(GuestContext *ctx, uint32_t *out_records, uint32_t *out_changed,
                       uint32_t *out_blocks, uint32_t *out_skipped) {
     uint32_t records = 0;
@@ -756,30 +765,61 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx) {
     // polls must not take snapshots or touch the root state machine.
     if (ctx->process_ctx != ctx) return;
 
-    // Resolve the input manager through the verified AOT global (read-only).
+    // Resolve the input manager and read the small input fields while holding
+    // ctx->vm_mutex.  The extent list is mutated (split/coalesced/freed) by
+    // recomp_runtime.c under this mutex, and the renderer can take the same
+    // mutex concurrently, so the extent walk inside diag_read_* is not safe
+    // without it.  Release the mutex immediately after these reads: the
+    // state-machine calls below (diag_begin_event / diag_finish_event) take
+    // the mutex themselves and must never be entered while it is held.
     uint64_t input = 0;
+    uint32_t disabled = 0;
+    uint32_t slot = 0;
+    uint32_t held = 0;
+    uint32_t player = 0;
+    int read_status = 0; // 0 ok, 1 input ptr, 2 input state, 3 disabled, 4 held
+    const int lock_rc = pthread_mutex_lock(&ctx->vm_mutex);
+    if (lock_rc != 0) {
+        diag_abort_event("vm_mutex_lock_failed", 0);
+        g_prev_valid = false;
+        return;
+    }
     if (!diag_read_u64(ctx, DIAG_INPUT_MANAGER_PTR, &input) || input == 0) {
+        read_status = 1;
+    } else if (!diag_read_u32(ctx, input + DIAG_INPUT_DISABLED_OFF, &disabled) ||
+               !diag_read_u32(ctx, input + DIAG_INPUT_PLAYER_OFF, &slot)) {
+        read_status = 2;
+    } else if (disabled != 0) {
+        read_status = 3;
+    } else {
+        player = (slot < 4u) ? slot : 0u;
+        if (!diag_read_u32(ctx, input + DIAG_INPUT_HELD_OFF + (uint64_t)player * DIAG_INPUT_STRIDE,
+                           &held)) {
+            read_status = 4;
+        }
+    }
+    const int unlock_rc = pthread_mutex_unlock(&ctx->vm_mutex);
+    if (unlock_rc != 0) {
+        diag_abort_event("vm_mutex_unlock_failed", 0);
+        g_prev_valid = false;
+        return;
+    }
+    if (read_status == 1) {
         diag_abort_event("input_ptr_unreadable", 0);
         g_prev_valid = false;
         return;
     }
-    uint32_t disabled = 0;
-    uint32_t slot = 0;
-    if (!diag_read_u32(ctx, input + DIAG_INPUT_DISABLED_OFF, &disabled) ||
-        !diag_read_u32(ctx, input + DIAG_INPUT_PLAYER_OFF, &slot)) {
+    if (read_status == 2) {
         diag_abort_event("input_state_unreadable", 0);
         g_prev_valid = false;
         return;
     }
-    if (disabled != 0) {
+    if (read_status == 3) {
         diag_abort_event("input_disabled", 0);
         g_prev_valid = false;
         return;
     }
-    const uint32_t player = (slot < 4u) ? slot : 0u;
-    uint32_t held = 0;
-    if (!diag_read_u32(ctx, input + DIAG_INPUT_HELD_OFF + (uint64_t)player * DIAG_INPUT_STRIDE,
-                       &held)) {
+    if (read_status == 4) {
         diag_abort_event("input_held_unreadable", 0);
         g_prev_valid = false;
         return;

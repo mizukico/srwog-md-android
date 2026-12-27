@@ -934,10 +934,44 @@ diagnostic; default OFF):
   direct_mem/sync_objects/named/read-only/free/reserved are not scanned;
   8-event cap; both `shim_scePadReadState` and `shim_scePadRead` hook sites;
   and byte-for-byte guest/extent zero-write proof covering the data extent,
-  initial image, input object and pointer variable). `tests_result.txt`:
-  **PASS 1473 checks, 0 failures**.
+  initial image, input object and pointer variable).  W3191 adds 12
+  lock-domain checks (see below); current `tests_result.txt`:
+  **PASS 1485 checks, 0 failures**.
 - **Not yet validated on device**: this commit only adds the diagnostic.
   No game start, no window, no push; the map-cursor write prototype and the
   final direct-click switch remain future work, gated on a real log showing
   reversible per-direction state words.  The W3171 pixel path/default probe
   is untouched.
+
+W3191 (2026-12-27; W3190 independent-review lock fix; on top of `664903c`):
+
+- **Defect**: the per-pad-read input lookup in
+  `ogmd_touch_state_diff_on_pad_read()` read `*(0x10c3608)` and the input
+  fields through `diag_read_u64/u32` -> `diag_range_readable()`, which walked
+  `ctx->vm_extents` without `ctx->vm_mutex`.  `recomp_runtime.c` splits /
+  coalesces / frees extent nodes while holding that mutex (and the renderer
+  may take it too), so a real-device race could have caused a use-after-free.
+- **Fix**: the complete input read block (`input`, `+0xf0`, `+0xf4`,
+  `+0x108+player*0xbc`) now runs inside one
+  `pthread_mutex_lock(&ctx->vm_mutex)` ... `pthread_mutex_unlock(...)`
+  leaf section; the mutex is released before the state machine calls
+  `diag_begin_event()` / `diag_finish_event()` (both of which take the mutex
+  themselves for their own extent/memory scan).  All early-return error paths
+  unlock before calling `diag_abort_event()` or returning.  `diag_read_*` /
+  `diag_range_readable` are now documented as `LOCKED` helpers whose only
+  call site is that critical section; `diag_collect_regions`,
+  `diag_snapshot_baseline` and `diag_diff` remain under their callers'
+  mutex (`diag_begin_event` / `diag_finish_event`).  No scan range, budget,
+  format, output path or log field changed.
+- **Host proof**: the test pthread shim now counts `lock_calls`,
+  `unlock_calls`, `recursive_locks`, `unlock_errors`, `locked` and `max_depth`.
+  `state-diff/lock-domain-vm-mutex` asserts exact balanced lock counts after
+  every pad read (neutral=1; press=+2 sequential; release=+1; wait1=+1;
+  wait2=+2 sequential), `max_depth==1`, `recursive_locks==0`,
+  `unlock_errors==0`, `locked==0`, including the null-pointer and
+  disabled-manager early-return paths; the shim-hook section also asserts
+  `locked==0`, `recursive_locks==0`, `max_depth==1`.  Current host result:
+  **PASS 1485 checks, 0 failures** (W3189 1473 + 12 W3191 checks).
+- **SDK**: real iPhoneOS 27.1 SDK / arm64 / `-O2` compile: 2/2 OK, 0 warnings;
+  new `ogmd_touch_state_diff.c.o` **22,576 B**;
+  `ogmd_ios_input.c.o` unchanged (24,296 B).  No push/dispatch/device run.
