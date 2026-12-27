@@ -841,3 +841,103 @@ independent review):
   `OGMDTouchOverlayView.m.o` OK **266,808 B** sha256
   `8F91AE105C79365E388C3CA4F26E027467571CF8B218B50C1E2E13017F8FE74D`;
   2/2 OK, 0 warnings.  `git diff --check` clean.
+
+W3189 (2026-12-27; R3 follow-up: opt-in, strictly read-only state-diff
+diagnostic; default OFF):
+
+- **Purpose**: the W3182 static trace reached the generic input manager
+  (`_fn_0x1ea960`, object `*(0x10c3608)`, per-player state at
+  `+0x108+player*0xbc`, held/pressed/released/repeat at
+  `+0x108/+0x10c/+0x110/+0x114`) and proved the direction getter callers are
+  menus/lists, but could not locate the PS4 map tile cursor/target state.
+  This diagnostic lets a real device find it by comparing CPU-RW anon/heap
+  and initial-image memory across a single D-pad step.  It is **not** the
+  map-click replacement and does not change any click/probe behaviour.
+- **Switch**: `PS4_GNM_TOUCH_STATE_DIFF=1` in `Documents/PS4Recomp/diag.env`,
+  exact `"1"` only.  Unset, `0`, `true`, `01`, empty and all other values are
+  off.  When off, `ogmd_touch_state_diff_on_pad_read()` returns before any
+  read, allocation, file or log.
+- **Hook and zero-write guarantee**: `shim_scePadReadState` and
+  `shim_scePadRead` (`Core/ogmd_ios_input.c`) call
+  `ogmd_touch_state_diff_on_pad_read(ctx)` before the direct-touch queue and
+  scene-observe hooks.  The module (`Core/ogmd_touch_state_diff.{c,h}`) only
+  reads `*(uint64_t*)0x10c3608`, the input manager fields `+0xf0`, `+0xf4`
+  and `+0x108+player*0xbc`, and the snapshot regions through bounds-,
+  extent-protection- and mincore-checked read-only helpers.  It never writes
+  guest memory, never calls CAS/`guest_commit_cursor`, never pulses buttons,
+  never touches `ogmd_direct_touch`'s queue or the normal touch state
+  machine and never changes W3171's switches (only the opt-in env above).
+  (The only non-const operation is locking/unlocking the host
+  `ctx->vm_mutex` while enumerating extents / copying / diffing, as existing
+  pad hooks already do.)
+- **Edge trigger**: direction bits are `held & 0xf0` (`0x10/0x20/0x40/0x80`)
+  of `player = [input+0xf4]` (clamped to 0..3; `[input+0xf0] != 0` disables).
+  A 0 -> nonzero transition at a pad read captures the baseline; after all
+  direction bits release, the second following pad read captures the after
+  snapshot and diffs.  A hold longer than 600 pad reads aborts that event
+  (`STATE_DIFF abort reason=held_timeout`).  At most 8 events per run;
+  up to 4096 records per event.
+- **Scan set (bounded)**: initial image `[0x100000, min(heap_ptr, 32 MiB))`
+  plus tracked extents with `!is_free && !is_reserved && (prot & 3)==3` and
+  name empty / `anon` / `heap` only.  `direct_mem`, `sync_objects`, every
+  named GPU/audio/font/video pool, read-only extents, free/reserved extents
+  and the main stack are excluded.  No scan of the 7 GiB arena, no read of
+  write-only direct memory (`prot=0x2`), no scan of `0x1037b320`.
+  Regions are sorted by guest address and the first 64 MiB are scanned
+  (regions beyond the budget are dropped and `TRUNCATED_SCAN` is reported;
+  nonresident pages are skipped via mincore and counted).
+- **Diff**: 256-byte block CRC32 (IEEE, 0xEDB88320).  For every block whose
+  CRC changed, each 4-byte word is compared with the baseline; changed
+  words emit a reversible record `(guest_addr, before, after)` in ascending
+  region/block/word order.  Nonresident pages are never dereferenced.
+- **Output**: `Documents/PS4Recomp/diag/touch_state_diff.bin` (default
+  `$HOME/Documents/...`, directories created recursively; path logged).
+  Little-endian binary format:
+  - 32-byte file header: `"OGMDSD01"` (8), version=1, header_size=32,
+    block_size=256, max_events=8, max_records=4096, record_size=16 (all u32).
+  - Per event: 64-byte event header (magic `0x31545645` = `"EVT1"`, u16
+    dir_bits, u16 flags, u32 seq, u32 player, u32 held_before, u32 held_after,
+    u32 n_records, u32 n_changed, u32 n_blocks, u32 skipped_blocks, u64
+    scanned_bytes, u64 eligible_bytes, u32 frames_press_to_after, u32 reserved)
+    followed by `n_records` × 16 bytes: u64 guest_addr, u32 before, u32 after.
+  - Flag bits: 0x1 records truncated, 0x2 scan budget truncated, 0x4 file cap
+    truncated, 0x8 nonresident blocks skipped, 0x10 unaligned tails skipped.
+    Largest possible file is `32 + 8*(64 + 4096*16) = 524,832` bytes; a hard
+    1 MiB file cap is also enforced and logged if ever reached.
+  - Peak heap allocation: 64 MiB baseline + 1 MiB CRC array + 32 KiB valid
+    bitset = **68,190,208 B (65.03 MiB)**; the static record buffer is 64 KiB,
+    so the footprint stays below 80 MiB.  Buffers are allocated once on the
+    first event and freed by the test reset helper (or process exit).
+- **Logs** (stderr -> `runtime.log`, prefix `[ios-touch-diag]`):
+  `STATE_DIFF ready path=... scanCap=67108864 maxEvents=8 maxRecords=4096
+  block=256`; per event `STATE_DIFF event seq=... dir=... player=...
+  heldBefore=... heldAfter=... frames=... records=... changed=... blocks=...
+  skipped=... scanned=... eligible=... flags=... fileBytes=... path=...`
+  plus explicit `TRUNCATED_RECORDS` / `TRUNCATED_SCAN` / `TRUNCATED_FILE`
+  tokens, `STATE_DIFF truncated=scan eligible=... scanned=...`, at most four
+  `STATE_DIFF record seq=... addr=0x... before=0x... after=0x...` lines per
+  event, `STATE_DIFF abort reason=...`, and `STATE_DIFF done events=8`.
+  Log volume is bounded (<~50 lines per run).
+- **Minimal device use (for the next diagnostic build)**: add
+  `PS4_GNM_TOUCH_STATE_DIFF=1` next to the existing diag vars, relaunch, go
+  to a normal map (not a menu/dialogue; hardware pad or the current working
+  touch-drag also generates direction bits), nudge one cell per short press
+  with >=0.5 s pause: e.g. Right, Right, Left, Down, Up (5-10 presses), then
+  export `Documents/PS4Recomp/diag/touch_state_diff.bin` and
+  `logs/runtime.log`.  A second run in attack-target mode does the same for
+  target state.  Do not hand-calculate addresses.
+- **Host tests**: `run_host_tests.ps1` now links
+  `ogmd_touch_state_diff.c`; W3189 adds 154 checks (default-off/env
+  parsing; exact binary header/event/record format; player stride; block
+  boundaries; nonresident skip; 4096-record truncation; 64 MiB scan-budget
+  truncation with excluded tail; anon/heap/initial-only filter proving
+  direct_mem/sync_objects/named/read-only/free/reserved are not scanned;
+  8-event cap; both `shim_scePadReadState` and `shim_scePadRead` hook sites;
+  and byte-for-byte guest/extent zero-write proof covering the data extent,
+  initial image, input object and pointer variable). `tests_result.txt`:
+  **PASS 1473 checks, 0 failures**.
+- **Not yet validated on device**: this commit only adds the diagnostic.
+  No game start, no window, no push; the map-cursor write prototype and the
+  final direct-click switch remain future work, gated on a real log showing
+  reversible per-direction state words.  The W3171 pixel path/default probe
+  is untouched.

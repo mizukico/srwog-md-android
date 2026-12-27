@@ -18,6 +18,7 @@
 
 #include "ogmd_clock.h"
 #include "ogmd_direct_touch.h"
+#include "ogmd_touch_state_diff.h"
 
 #include "ps4_pad.h"
 #include "ps4_pad_map.h"
@@ -419,12 +420,17 @@ static void observe_scene_periodic(GuestContext *ctx) {
 }
 
 void shim_scePadReadState(GuestContext *ctx) {
+    // W3189: opt-in, read-only state-diff diagnostic (default off; env exact "1").
+    // Runs before the direct-touch queue/observe hooks and never writes guest memory.
+    ogmd_touch_state_diff_on_pad_read(ctx);
     ogmd_direct_touch_consume(ctx, pad_now_us());
     observe_scene_periodic(ctx);
     OrbisPadData *data = ctx->rsi ? (OrbisPadData *)(ctx->mem_base + ctx->rsi) : NULL;
     SHIM_RET_CODE(scePadReadState((int32_t)ctx->rdi, data));
 }
 void shim_scePadRead(GuestContext *ctx) {
+    // W3189: opt-in, read-only state-diff diagnostic (default off; env exact "1").
+    ogmd_touch_state_diff_on_pad_read(ctx);
     ogmd_direct_touch_consume(ctx, pad_now_us());
     observe_scene_periodic(ctx);
     OrbisPadData *data = ctx->rsi ? (OrbisPadData *)(ctx->mem_base + ctx->rsi) : NULL;
