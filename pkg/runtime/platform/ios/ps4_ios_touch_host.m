@@ -77,6 +77,20 @@ static _Atomic int g_touch_surface_fresh = 0;
         ps4_metal_screen_set_display_scale((int)mode);
         ps4_ios_probe_log("touch display_scale_mode=%ld", (long)mode);
     };
+    // W3133: presentation-only FPS cap chip.  The core setter returns 0/-1, so
+    // report the accepted effective value (0/30/60) back to the overlay; only
+    // that accepted value is persisted/showed by the chip.  Seed the chip with
+    // the core's effective startup value so a PS4_(GNM_)PRESENT_LIMIT override
+    // is what the user sees, not the raw defaults value.
+    overlay.presentLimitHandler = ^NSInteger(NSInteger fps) {
+        (void)weakSelf;
+        const int rc = ps4_metal_screen_set_present_limit((int)fps);
+        const int accepted = rc == 0 ? ps4_metal_screen_present_limit() : -1;
+        ps4_ios_probe_log("touch present_limit request=%ld rc=%d accepted=%d", (long)fps, rc, accepted);
+        return (NSInteger)accepted;
+    };
+    overlay.presentLimitFPS = (NSInteger)ps4_metal_screen_present_limit();
+    ps4_ios_probe_log("touch present_limit effective=%ld", (long)overlay.presentLimitFPS);
     // On-demand 384x216 RGBA8 sample of the game picture the game just
     // presented (content only, W3102: full picture mapped once onto the full
     // sample, no bars, no overlay).  Only a tap that needs pixel classification

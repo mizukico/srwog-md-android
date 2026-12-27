@@ -60,6 +60,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger displayScaleMode;
 @property (nonatomic, copy, nullable) void (^displayScaleHandler)(NSInteger mode);
 
+// W3133: presentation-only FPS cap chip: 0 = original, 60 or 30 (never 45).
+// The host must seed presentLimitFPS with ps4_metal_screen_present_limit()
+// after attach so a diagnostic env override is reflected.  Assigning this
+// property only updates the visible chip; it does not persist or call the
+// handler.  A chip tap cycles 0 -> 60 -> 30 -> 0, calls presentLimitHandler
+// with the requested value and expects the value the core accepted back
+// (0/30/60), or -1 when the core rejected it.  The overlay persists the
+// accepted value to NSUserDefaults "moon_present_limit_fps"; on rejection it
+// keeps the previous state and logs.  The value survives background/foreground.
+@property (nonatomic, assign) NSInteger presentLimitFPS;
+@property (nonatomic, copy, nullable) NSInteger (^presentLimitHandler)(NSInteger fps);
+
 // Applied vertical/clock multiplier for the runtime: 1 or 2.  Called at start
 // and whenever speed mode or the scene classification changes it.
 @property (nonatomic, copy, nullable) void (^speedMultiplierHandler)(NSInteger multiplier);
