@@ -909,7 +909,7 @@ diagnostic; default OFF):
   exact `"1"` only.  Unset, `0`, `true`, `01`, empty and all other values are
   off.  When off, `ogmd_touch_state_diff_on_pad_read()` returns before any
   read, allocation, file or log.
-- **Hook and zero-write guarantee** (updated by W3201/W3209): `shim_scePadReadState`
+- **Hook and zero-write guarantee** (updated by W3201/W3209/W3211): `shim_scePadReadState`
   and `shim_scePadRead` (`Core/ogmd_ios_input.c`) first call the real
   `scePadReadState`/`scePadRead`, then pass the exact `OrbisPadData.buttons`
   just returned to `ogmd_touch_state_diff_on_pad_read(ctx, buttons, valid)`,
@@ -917,10 +917,12 @@ diagnostic; default OFF):
   input-manager read (pointer, `+0xf0` disabled, `+0xf4` slot, `+0x108` held):
   a valid raw `buttons` value and the module's own previous-buttons shadow are
   the only trigger inputs, and the event-header `player` field is always 0.
-  Any caller context is accepted; its `process_ctx` (or itself) is used as
-  the root holding the vm extent list/mutex.  Snapshot regions are still
-  limited to the filtered anon/heap extents and initial image and checked with
-  mincore.  It never writes guest memory, pad data, never calls
+  W3211 makes the state machine root-only again
+  (`ctx->process_ctx == ctx`): worker contexts touch no state, file or
+  `vm_mutex`, and emit at most one atomic-guarded ignore line.  Snapshot
+  regions are still limited to the filtered anon/heap extents and initial
+  image and checked with mincore.  It never writes guest memory, pad data,
+  never calls
   CAS/`guest_commit_cursor`, never pulses buttons, never touches
   `ogmd_direct_touch`'s queue or the normal touch state machine and never
   changes W3171's switches (only the opt-in env above).  (The only non-const
@@ -976,10 +978,11 @@ diagnostic; default OFF):
     so the footprint stays below 80 MiB.  Buffers are allocated once on the
     first event and freed by the test reset helper (or process exit).
 - **Logs** (stderr -> `runtime.log`, prefix `[ios-touch-diag]`):
-  `STATE_DIFF armed ctx=... process_ctx=... root=... nonroot=... mem=...
-  root_mem=... usable=... buttons=0x... valid=1 reason=...` once on the first
-  valid read under env `1` (before context/root returns; no direction press
-  needed), then `STATE_DIFF ready path=... scanCap=67108864 maxEvents=8
+  `STATE_DIFF armed ctx=... process_ctx=... mem=... usable=...
+  buttons=0x... valid=1 reason=...` once on the root's first valid read
+  under env `1` (no direction press needed); nonroot calls emit at most one
+  `STATE_DIFF ignore nonroot ctx=... process_ctx=... buttons=... valid=...`
+  and never set armed.  Then `STATE_DIFF ready path=... scanCap=67108864 maxEvents=8
   maxRecords=4096 block=256` when the first event starts; per event
   `STATE_DIFF event seq=... dir=... player=...`
   buttonsBefore=... buttonsAfter=... frames=... afterReads=... records=...
@@ -1009,7 +1012,8 @@ diagnostic; default OFF):
   initial image, input object and pointer variable).  W3191 adds 12
   lock-domain checks and W3201 adds press-frame timing, consecutive/raw-mask,
   no-change, invalid-read, and both-shim same-frame regression checks (see
-  W3209 below); current `tests_result.txt`: **PASS 1621 checks, 0 failures**.
+  W3209/W3211 below); current `tests_result.txt`:
+  **PASS 1677 checks, 0 failures**.
 - **Not yet validated on device**: this commit only adds the diagnostic.
   No game start, no window, no push; the map-cursor write prototype and the
   final direct-click switch remain future work, gated on a real log showing
@@ -1159,8 +1163,9 @@ W3201 (2026-12-27; state-diff trigger timing against the returned pad state):
   `afterReads=...` on the `STATE_DIFF event` line; all other prefixes/flags
   and the `STATE_DIFF record` format are unchanged.
 - **Tests**: W3201 raised the host count to **PASS 1594 checks, 0 failures**
-  (1521 + 73); W3209 updates the metadata/lock cases and current count is
-  **PASS 1621 checks, 0 failures** (see W3209 below).  W3201 sections:
+  (1521 + 73); W3209/W3211 update the metadata/lock and root-only cases, and
+  the current count is **PASS 1677 checks, 0 failures** (see W3211 below).
+  W3201 sections:
   `state-diff/press-frame-timing` models the exact regression: raw press is
   returned while guest `+0x108` is still zero, guest immediately moves one
   32-bit cell word and only then updates `+0x108`, the next pad read is still
@@ -1210,6 +1215,11 @@ W3201 (2026-12-27; state-diff trigger timing against the returned pad state):
 
 W3209 (2026-12-27; remove remaining input-manager dependency from state-diff):
 
+- **W3211 supersedes the nonroot-acceptance and armed-log format portions of
+  this section.**  The input-manager independence and `player=0` results
+  remain; the state machine is root-only again, worker calls are ignored
+  after one atomic-guarded log, and the current host count is 1677.  See the
+  W3211 section at the end for the current contract.
 - **Defect**: r012/r013 showed `tap action=MOVE` and gamepad use, but sent
   zips contained no `diag/touch_state_diff.bin` and zero `STATE_DIFF` log
   lines despite `diag.env applied=1`.  W3201 had moved edge detection to raw
@@ -1253,8 +1263,9 @@ W3209 (2026-12-27; remove remaining input-manager dependency from state-diff):
   guarantee and no change to default touch/probe.  Neutral pad reads now take
   **zero** `vm_mutex` locks; only baseline (`begin_event`) and final diff
   (`finish_event`) take the lock.
-- **Tests**: host now reports **PASS 1621 checks, 0 failures** (W3201 1594 +
-  27).  New `state-diff/input-manager-independence-and-armed`:
+- **Tests**: W3209 reported **PASS 1621 checks, 0 failures** (W3201 1594 +
+  27); current is 1677 after W3211's root-only updates.  W3209's
+  `state-diff/input-manager-independence-and-armed`:
   - with `*(0x10c3608)=0`, `+0xf0=1`, `+0xf4=3` and no direction, the first
     neutral valid read logs exactly one `STATE_DIFF armed` with
     `buttons=0x00000000 valid=1`, `mem=1 root_mem=1 usable=1`,
@@ -1293,3 +1304,83 @@ W3209 (2026-12-27; remove remaining input-manager dependency from state-diff):
   frames).  Direct/analog-stick-only input still does not open an event;
   only direction bits `0xf0` do.  The v2 `player` field is now always 0;
   consumers must not interpret it as a real controller slot.
+
+W3211 (2026-12-27; W3210 review fix: restore root-only state machine):
+
+- **Defect fixed**: W3209 accepted any root/worker context to unblock the
+  metadata failure, but the mutable state (`g_state`, `g_prev_buttons`,
+  `g_frame`, `g_file`, `g_armed_logged`, ...) is non-atomic module state.
+  Concurrent worker/root calls could race, open begin twice, or lose edges.
+- **Root-only state machine**: at the top of
+  `ogmd_touch_state_diff_on_pad_read()`, after the env check, any
+  `ctx == NULL || ctx->process_ctx != ctx` call returns immediately.  It does
+  not read/write any state, armed flag, shadow, after-count, file or vm_mutex;
+  the only mutation is one `_Atomic bool` guard for its bounded log.  Only the
+  root context (`ctx->process_ctx == ctx`) drives armed, edges, events and
+  output; no `root = process_ctx ? ... : ctx` normalization is used anymore.
+  This restores the single-threaded root state-machine domain, so no new lock
+  is added; the root still takes `vm_mutex` only in `begin_event` /
+  `finish_event` (neutral reads stay lock-free), and only root output/log
+  writes occur.
+- **W3209 results retained**: no `*(0x10c3608)` / `+0xf0` / `+0xf4` /
+  `+0x108` / player-slot read exists; real returned raw `buttons` plus the
+  module's `g_prev_buttons` shadow and 8-after v2 logic are unchanged; event
+  `player` is always 0.  Bad pointer, disabled flag, bad slot or metadata
+  reads cannot block a root event.
+- **Logs**:
+  - root's first valid read under env exact `"1"` logs once, before
+    `g_finished`/`mem_base` checks:
+    `STATE_DIFF armed ctx=0x... process_ctx=0x... mem=... usable=...
+    buttons=0x... valid=1 reason=...` (`reason=ok` or `no_mem_base`).  It does
+    not open a file; no direction is needed.
+  - the first nonroot/null-context call under env `"1"` (valid or invalid)
+    logs once through the atomic guard:
+    `STATE_DIFF ignore nonroot ctx=0x... process_ctx=0x... buttons=0x...
+    valid=...`.  It never sets `armed`, never opens a file, never advances
+    after-reads and takes no vm_mutex.  No root call is required for this line,
+    so a worker-only device log explains why no event was produced.
+  - later nonroot calls are silent.  `STATE_DIFF ready ...` is still the
+    first-event line; `armed` proves the root hook was reached.
+- **Tests**: host now reports **PASS 1677 checks, 0 failures** (W3209 1621 +
+  56; 0 warnings), stable across four total runs.  New/changed checks:
+  - `state-diff/input-manager-independence-and-armed`: root neutral with
+    pointer 0 / disabled / slot 3 still gives exactly one armed with
+    `buttons=0`, `mem=1 usable=1 reason=ok`, no file/allocation; three root
+    raw-press scenarios (pointer 0, pointer `0xDEADBEEFDEADBEEF`, disabled=1
+    slot=3) each write the same-frame v2 record with `player=0` and no
+    `ignore nonroot` line; root lock balanced at begin+finish=2.
+  - `state-diff/nonroot-ignored-root-only`: first worker call logs one
+    `ignore nonroot`, `armed` count 0, file absent, peak 0, zero locks on
+    both root and worker; 64 more worker raw states remain one log and no
+    state changes.  Root then arms and drives one event while 32 worker calls
+    during hold and one worker call during each after-read gap do not alter
+    root shadow/after-count or file; final event has `after_reads=8`,
+    `frames_press_to_after=9` and the root's changed word.  The worker context
+    uses `process_ctx=&g_ctx`, `vm_extents=NULL`, zeroed own mutex.
+  - `state-diff/root-only-concurrency`: four real Windows worker threads
+    spin calling the hook with four different raw direction masks while root
+    performs one press/release/8-after event.  Each thread executes >0 calls;
+    exactly one event/one record is written, `buttons_before=0x10`,
+    `player=0`, `after_reads=8`; root lock stays balanced begin+finish=2 and
+    worker mutex lock_calls==unlock_calls==0; armed and ignore-nonroot each
+    stay at exactly one.  (This host harness is Windows-only; non-Windows
+    builds keep a single peak check.)
+  - `state-diff/lock-domain-vm-mutex`: root neutral still zero locks; press
+    only begin=1; after 8 only finish=1 (total 2); invalid root read zero; a
+    valid NULL-context call logs `ignore nonroot` (not armed) and zero locks.
+  - Prior sections (W3201 timing/window/consecutive/no-change, format,
+    player field 0, budget/truncation/filter, both shims) remain passing.
+- **SDK**: real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2`:
+  `ogmd_touch_state_diff.c.o` **21,520 B** sha256
+  `1E882378D1B6651B535C78636AF28562D6297F6090FCD0369EE871BA48442F8B`;
+  `ogmd_ios_input.c.o` **24,424 B** unchanged sha256
+  `5A4C012665183186E07E876D614CB094A15054805A7E08FCB75D63D7F3C035DB`;
+  compiled=2 fails=0, 0 warnings.  No push/dispatch/game start/window/device
+  run.
+- **Residual risk**: no device run yet.  If the real game polls the pad ONLY
+  from a worker (never the root), the safe root-only design will produce no
+  event; the new `ignore nonroot` line will prove that case and must be
+  reported rather than silently changing the state domain.  NULL/worker calls
+  log once per run; root's armed log requires a valid read.  If shims are
+  never called or env is not loaded, neither line appears.  W3201's 8-after
+  window/new-press cutoff and `player=0` v2 caveats remain.

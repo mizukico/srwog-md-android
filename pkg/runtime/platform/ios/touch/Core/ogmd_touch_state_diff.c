@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +93,8 @@ static bool g_buffers_ready;
 static bool g_file_failed;
 static bool g_ready_logged;
 static bool g_armed_logged;
+// W3211: bounded, race-free log guard for ignored worker/bad-context calls.
+static _Atomic bool g_nonroot_logged;
 
 /* Output path and log sink configuration. */
 static char g_output_override[1024];
@@ -675,53 +678,46 @@ static void diag_finish_event(GuestContext *ctx, uint32_t buttons_after) {
     g_after_reads = 0;
 }
 
-static void diag_log_armed_once(const GuestContext *ctx, uint32_t buttons, bool valid) {
-    if (!valid || g_armed_logged) return;
+static void diag_log_armed_once(const GuestContext *ctx, uint32_t buttons) {
+    if (g_armed_logged) return;
     g_armed_logged = true;
-    const GuestContext *root = NULL;
-    uint64_t ctxp = 0, procp = 0, rootp = 0;
-    int nonroot = 0, mem = 0, root_mem = 0, usable = 0;
-    const char *reason = "ok";
-    if (ctx == NULL) {
-        reason = "null_ctx";
-    } else {
-        ctxp = (uint64_t)(uintptr_t)ctx;
-        procp = (uint64_t)(uintptr_t)ctx->process_ctx;
-        root = ctx->process_ctx ? ctx->process_ctx : ctx;
-        rootp = (uint64_t)(uintptr_t)root;
-        nonroot = (root != ctx);
-        mem = (ctx->mem_base != NULL);
-        root_mem = (root != NULL && root->mem_base != NULL);
-        if (!mem) {
-            reason = "no_mem_base";
-        } else if (!root_mem) {
-            reason = "root_no_mem_base";
-        } else {
-            usable = 1;
-        }
-    }
-    diag_log("STATE_DIFF armed ctx=0x%llx process_ctx=0x%llx root=0x%llx nonroot=%d mem=%d "
-             "root_mem=%d usable=%d buttons=0x%08x valid=1 reason=%s",
-             (unsigned long long)ctxp, (unsigned long long)procp, (unsigned long long)rootp,
-             nonroot, mem, root_mem, usable, (unsigned)buttons, reason);
+    const uint64_t ctxp = (uint64_t)(uintptr_t)ctx;
+    const uint64_t procp = (uint64_t)(uintptr_t)ctx->process_ctx;
+    const int mem = (ctx->mem_base != NULL);
+    const int usable = mem;
+    diag_log("STATE_DIFF armed ctx=0x%llx process_ctx=0x%llx mem=%d usable=%d "
+             "buttons=0x%08x valid=1 reason=%s",
+             (unsigned long long)ctxp, (unsigned long long)procp, mem, usable,
+             (unsigned)buttons, usable ? "ok" : "no_mem_base");
+}
+
+static void diag_log_ignore_nonroot_once(const GuestContext *ctx, uint32_t buttons, bool valid) {
+    // W3211: shared atomic guard; worker pollers never touch the state machine,
+    // file, armed flag or vm_mutex.  At most one bounded line per process/run.
+    if (atomic_exchange_explicit(&g_nonroot_logged, true, memory_order_relaxed)) return;
+    const uint64_t ctxp = ctx ? (uint64_t)(uintptr_t)ctx : 0;
+    const uint64_t procp = ctx ? (uint64_t)(uintptr_t)ctx->process_ctx : 0;
+    diag_log("STATE_DIFF ignore nonroot ctx=0x%llx process_ctx=0x%llx buttons=0x%08x valid=%d",
+             (unsigned long long)ctxp, (unsigned long long)procp, (unsigned)buttons,
+             valid ? 1 : 0);
 }
 
 void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx, uint32_t buttons, bool valid) {
     if (!ogmd_touch_state_diff_env_enabled()) return;
+    // W3211: root-only state machine.  Worker/bad contexts return here without
+    // reading or writing any non-atomic state, taking vm_mutex or touching the
+    // file/armed flag.  The only shared mutation is the atomic once-log guard.
+    if (ctx == NULL || ctx->process_ctx != ctx) {
+        diag_log_ignore_nonroot_once(ctx, buttons, valid);
+        return;
+    }
     if (!valid) return; // no delivered pad state: do not advance edges or frame count
-    // W3209: emit this before any context/root check or other early return, so
-    // even a setup that cannot gather events proves the shim reached the hook.
-    diag_log_armed_once(ctx, buttons, valid);
+    // Root's first valid read always logs armed, before g_finished/mem checks.
+    diag_log_armed_once(ctx, buttons);
     if (g_finished) return;
-    if (ctx == NULL || ctx->mem_base == NULL) return;
-    // W3209: never ignore a non-root pad read.  A worker context carries the
-    // raw buttons and shares the guest arena; its process_ctx is the owning
-    // root that holds the vm extent list and mutex.  Follow that pointer for
-    // snapshots/extents, while accepting the buttons delivered to either ctx.
-    // All valid reads feed the module-owned prev-buttons shadow, so repeated
-    // polls at the same held state cannot open duplicate events.
-    GuestContext *root = ctx->process_ctx ? ctx->process_ctx : ctx;
-    if (root == NULL || root->mem_base == NULL) return;
+    if (ctx->mem_base == NULL) return;
+    // No input-manager metadata is read anywhere in this function.  Edges come
+    // only from the real read's raw buttons and this module's own shadow.
 
     g_frame++;
     // `buttons` is the exact OrbisPadData.buttons just returned by the real
@@ -733,7 +729,7 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx, uint32_t buttons, bool
             if (g_events_written >= OGMD_TOUCH_STATE_DIFF_MAX_EVENTS) {
                 g_finished = true;
                 diag_log("STATE_DIFF done events=%u", (unsigned)g_events_written);
-            } else if (diag_begin_event(root, buttons, dirs)) {
+            } else if (diag_begin_event(ctx, buttons, dirs)) {
                 // state entered DIAG_WAIT_RELEASE with the baseline captured
             }
         }
@@ -751,20 +747,20 @@ void ogmd_touch_state_diff_on_pad_read(GuestContext *ctx, uint32_t buttons, bool
             // the old event from the last zero-direction observation, then
             // open the new one on this same read (its baseline is still taken
             // before the guest executes the new press).
-            diag_finish_event(root, g_buttons_after);
+            diag_finish_event(ctx, g_buttons_after);
             if (!g_finished) {
                 if (g_events_written >= OGMD_TOUCH_STATE_DIFF_MAX_EVENTS) {
                     g_finished = true;
                     diag_log("STATE_DIFF done events=%u", (unsigned)g_events_written);
                 } else {
-                    (void)diag_begin_event(root, buttons, dirs);
+                    (void)diag_begin_event(ctx, buttons, dirs);
                 }
             }
         } else {
             g_after_reads++;
             g_buttons_after = buttons;
             if (g_after_reads >= OGMD_TOUCH_STATE_DIFF_AFTER_READS) {
-                diag_finish_event(root, buttons);
+                diag_finish_event(ctx, buttons);
             }
         }
     }
@@ -808,5 +804,6 @@ void ogmd_touch_state_diff_reset(void) {
     g_skipped_blocks = 0;
     g_ready_logged = false;
     g_armed_logged = false;
+    atomic_store_explicit(&g_nonroot_logged, false, memory_order_relaxed);
     g_resolved_path[0] = '\0';
 }

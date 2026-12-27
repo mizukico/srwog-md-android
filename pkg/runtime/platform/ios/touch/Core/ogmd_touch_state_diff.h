@@ -17,16 +17,20 @@
 // W3209: triggering is completely independent of the guest input manager.
 // No input-manager pointer/state/slot is read, and no metadata failure or
 // disabled flag can block an event.  The event-header `player` field is
-// always 0 (not parsed).  Any valid pad-read context may supply the raw
-// buttons (a worker context's process_ctx is followed to the process root
-// for the vm extent list/mutex); a non-root context is not ignored.
+// always 0 (not parsed).
+//
+// W3211: state machine is strictly root-only.  Only a context with
+// `context->process_ctx == context` may touch the state machine, armed flag,
+// edge shadow, file or vm_mutex.  Worker (non-root) contexts return after at
+// most one atomic-guarded `STATE_DIFF ignore nonroot ...` line; they never
+// set armed, open a file, advance after-reads or take a vm_mutex lock.
 //
 // The diagnostic still only reads guest memory:
 //   * CPU-readable/CPU-writable "anon"/"heap" extents and the initial image
 // It never writes guest memory, never pulses buttons, never touches the
-// direct-touch queue, pad data or the normal touch path.  The first valid
-// pad read under the exact env "1" emits one mandatory `STATE_DIFF armed`
-// line (raw buttons + context/root state) even when no direction press ever
+// direct-touch queue, pad data or the normal touch path.  The root's first
+// valid pad read under the exact env "1" emits one mandatory `STATE_DIFF
+// armed` line (raw buttons + context state) even when no direction press ever
 // becomes an event.
 //
 // After the direction bits fall to zero, the event stays open for eight more
@@ -124,12 +128,13 @@ bool ogmd_touch_state_diff_env_enabled(void);
 // before returning to the guest.  `buttons` is the exact raw OrbisPadData
 // .buttons value just returned; `valid` is false when the real read failed or
 // the guest data pointer was NULL (an invalid read advances neither the
-// previous-buttons shadow nor the frame counter).  A valid call uses
-// root = context->process_ctx ? context->process_ctx : context for guest
-// memory/extents/mutex and accepts raw buttons from either root or a worker
-// context.  Safe with NULL/partial contexts; returns immediately when the
-// environment switch is off.  The first valid call with env exact "1" logs
-// one `STATE_DIFF armed ...` line before any context/root early return.
+// previous-buttons shadow nor the frame counter).  Only the root context
+// (`context != NULL && context->process_ctx == context`) drives state,
+// extents/mutex and events; its first valid call under env exact "1" logs one
+// `STATE_DIFF armed ...` line before any g_finished/mem early return.  Worker
+// or invalid contexts return without touching state; the first such call
+// under env "1" logs one atomic-guarded `STATE_DIFF ignore nonroot ...` line.
+// Returns immediately when the environment switch is off.
 void ogmd_touch_state_diff_on_pad_read(struct GuestContext *context, uint32_t buttons, bool valid);
 
 // Session reset for host tests: closes the output, frees buffers, clears the
