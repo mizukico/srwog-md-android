@@ -118,16 +118,32 @@ int main() {
         CHECK(stream2.active && !stream2.draw_skips());
     }
 
-    // B3 model: skipped flips go through the same CompleteFlip sequence as normal presents.
-    // A skip that is ready first must wait for an earlier normal flip; normal->skip->normal
-    // completes in submission order regardless of which callbacks become ready first.
+    // W3183 B3 model: normal Present and SkipPresent have the same two stages as the renderer.
+    // Stage 1 is the GfxSubmit marker on the CP/watchdog thread. Normal Present's marker calls
+    // on_reached and only DEFERS its run to the encoder FIFO; it has not taken a sequence number
+    // yet. SkipPresent's marker must do the same: a manual begin() at the marker hid the async
+    // bug that let a skip overtake an earlier normal Present that was still queued.
+    //
+    // Stage 2 is the encoder job, under the encoder's serialization: normal Present takes its
+    // sequence at PresentImpl and normally publishes CompleteFlip later (AfterGpu); a skipped
+    // flip takes its sequence and publishes CompleteFlip in the same job. Enqueued normal jobs
+    // always run before a later skip job because they share the single encoder FIFO.
     {
         struct FlipOrder {
+            struct Job {
+                std::string name;
+                bool skip;
+                bool gpu_pending;
+            };
+            bool async = true;
             uint64_t next = 0, done = 0;
             std::map<uint64_t, std::string> ready;
-            std::vector<std::string> order;
-            uint64_t begin() { return next++; }
-            void complete(uint64_t seq, const char* name) {
+            std::map<std::string, uint64_t> gpu_pending;
+            std::vector<std::string> order, reached;
+            std::vector<Job> encoder;
+            size_t worker_pos = 0;
+
+            void complete(uint64_t seq, const std::string& name) {
                 ready[seq] = name;
                 while (ready.count(done)) {
                     order.push_back(ready[done]);
@@ -135,23 +151,93 @@ int main() {
                     ++done;
                 }
             }
-        } flips;
-        const uint64_t normal0 = flips.begin();
-        const uint64_t skip1 = flips.begin();
-        flips.complete(skip1, "skip1");
-        CHECK(flips.order.empty()); // skip must not overtake normal0
-        flips.complete(normal0, "normal0");
-        CHECK(flips.order == std::vector<std::string>({"normal0", "skip1"}));
+            void run_job(const Job& j) {
+                const uint64_t seq = next++; // PresentImpl / SkipPresent's encoder job only
+                if (j.skip || !j.gpu_pending) complete(seq, j.name);
+                else gpu_pending[j.name] = seq;
+            }
+            // GfxSubmit marker for a normal Present: reached now; run deferred in async mode.
+            void normal_marker(const std::string& name) {
+                reached.push_back(name);
+                if (async) encoder.push_back(Job{name, false, true});
+                else run_job(Job{name, false, true});
+            }
+            // GfxSubmit marker for a skipped Present: reached now; only the encoder job takes a
+            // sequence and calls CompleteFlip. No g_flip_next++ here.
+            void skip_marker(const std::string& name) {
+                reached.push_back(name);
+                if (async) encoder.push_back(Job{name, true, false});
+                else run_job(Job{name, true, false});
+            }
+            bool worker_step() {
+                if (worker_pos >= encoder.size()) return false;
+                run_job(encoder[worker_pos++]);
+                return true;
+            }
+            void gpu_finish(const std::string& name) {
+                auto it = gpu_pending.find(name);
+                if (it == gpu_pending.end()) return;
+                const uint64_t seq = it->second;
+                gpu_pending.erase(it);
+                complete(seq, name);
+            }
+        };
 
-        FlipOrder flips2;
-        const uint64_t n0 = flips2.begin();
-        const uint64_t s1 = flips2.begin();
-        const uint64_t n2 = flips2.begin();
-        flips2.complete(n2, "normal2");
-        flips2.complete(s1, "skip1");
-        CHECK(flips2.order.empty()); // neither can overtake n0
-        flips2.complete(n0, "normal0");
-        CHECK(flips2.order == std::vector<std::string>({"normal0", "skip1", "normal2"}));
+        // The reported B3 race: normal Present is already in the encoder FIFO, but the worker
+        // has not run it (and therefore has not taken g_flip_next) when the skip reaches its
+        // marker. Neither marker may assign a sequence on the CP thread.
+        FlipOrder f;
+        f.normal_marker("normal0");
+        CHECK(f.next == 0);
+        CHECK(f.order.empty());
+        f.skip_marker("skip1");
+        CHECK(f.reached == std::vector<std::string>({"normal0", "skip1"}));
+        CHECK(f.next == 0); // skip did not overtake the queued normal Present
+        CHECK(f.order.empty());
+        CHECK(f.worker_step()); // encoder runs normal0, reserves seq 0; GPU completion pending
+        CHECK(f.next == 1);
+        CHECK(f.order.empty());
+        CHECK(f.worker_step()); // encoder runs skip1, reserves seq 1 and publishes CompleteFlip
+        CHECK(f.next == 2);
+        CHECK(f.order.empty()); // skip1's completion waits for normal0
+        f.gpu_finish("normal0");
+        CHECK(f.order == std::vector<std::string>({"normal0", "skip1"}));
+
+        // normal -> skip -> normal: queued before the worker runs, with the GPU completions
+        // arriving out of order. Sequences are assigned in encoder FIFO order and flips still
+        // finish normal0 -> skip1 -> normal2.
+        FlipOrder f2;
+        f2.normal_marker("normal0");
+        f2.skip_marker("skip1");
+        f2.normal_marker("normal2");
+        CHECK(f2.next == 0);
+        CHECK(f2.worker_step() && f2.next == 1);
+        CHECK(f2.worker_step() && f2.next == 2);
+        CHECK(f2.worker_step() && f2.next == 3);
+        CHECK(f2.order.empty());
+        f2.gpu_finish("normal2");
+        CHECK(f2.order.empty());
+        f2.gpu_finish("normal0");
+        CHECK(f2.order == std::vector<std::string>({"normal0", "skip1", "normal2"}));
+
+        // PS4_GNM_SYNC_ENCODE / inline mode: both markers run in order on the CP thread under
+        // the same encoder lock. A skipped flip still waits for the earlier normal completion.
+        FlipOrder fi;
+        fi.async = false;
+        fi.normal_marker("inline-normal0");
+        CHECK(fi.next == 1);
+        fi.skip_marker("inline-skip1");
+        CHECK(fi.next == 2);
+        CHECK(fi.order.empty());
+        fi.gpu_finish("inline-normal0");
+        CHECK(fi.order == std::vector<std::string>({"inline-normal0", "inline-skip1"}));
+
+        // No earlier normal flip: a skipped flip may complete its own sequence immediately.
+        FlipOrder fs;
+        fs.skip_marker("only-skip0");
+        CHECK(fs.worker_step());
+        CHECK(fs.next == 1);
+        CHECK(fs.order == std::vector<std::string>({"only-skip0"}));
     }
 
     if (failures) {

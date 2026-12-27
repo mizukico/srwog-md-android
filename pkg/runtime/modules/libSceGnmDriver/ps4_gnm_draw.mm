@@ -7344,7 +7344,10 @@ bool GpuUploadTexture(const ImageDesc& img, uint64_t write_epoch) {
     return false;
 }
 
-const bool g_verify_gpu_upload = getenv("PS4_GNM_VERIFY_GPU_UPLOAD") != nullptr;
+const bool g_verify_gpu_upload = [] {
+    const char* v = getenv("PS4_GNM_VERIFY_GPU_UPLOAD");
+    return v && v[0] == '1' && v[1] == '\0';
+}();
 
 // Debug: compares a GPU copy with a CPU upload of the same guest memory once the GPU is done,
 // over every mip level and every array/cube/depth slice the uploads write. The game rewriting
@@ -10294,13 +10297,15 @@ bool RenderSkipDiagEnvActive() {
     static const bool active = [] {
         // Boolean switches: exact "0" (or empty) is off.
         static const char* const boolean_names[] = {
-            "PS4_GNM_TRACE", "PS4_GNM_TRACE_BUFS", "MTL_CAPTURE_ENABLED",
-            "PS4_GNM_VERIFY_GPU_UPLOAD"};
+            "PS4_GNM_TRACE", "PS4_GNM_TRACE_BUFS", "MTL_CAPTURE_ENABLED"};
         for (const char* name : boolean_names) {
             const char* v = getenv(name);
             if (!v || !*v) continue;
             if (!(v[0] == '0' && v[1] == '\0')) return true;
         }
+        // The upload verifier itself accepts only exact "1": "0"/empty keeps it off and must
+        // not force a full render either (both checks use the same parsed value).
+        if (g_verify_gpu_upload) return true;
         // Capture frame/replay values are frame numbers: "0" is frame 0 and is VALID, not off.
         static const char* const value_names[] = {
             "PS4_GNM_CAPTURE_FRAME", "PS4_GNM_CAPTURE_REPLAY", "PS4_GNM_CAPTURE_REPLAY_SHADER",
@@ -16463,7 +16468,10 @@ void PresentFromGuestMemory(GuestContext* ctx, uint64_t addr, uint32_t width, ui
 // screen has copied it into a slot, on the screen's own queue, independent of the renderer's
 // stream. So a later frame can complete first; its flip then waits here for the earlier ones.
 std::mutex g_flip_mu;
-uint64_t g_flip_next = 0;  // sequence number of the next flip (renderer context: encoder or CP lock)
+// Sequence number of the next flip. Every access is serialized by encq::state_mu: PresentImpl /
+// the CPU-present fallback and SkipPresent's queued job run inside encq::Locked (worker or the
+// lock-holding inline path), so no CP/watchdog thread may modify it directly.
+uint64_t g_flip_next = 0;
 uint64_t g_flip_done = 0;  // flips completed, in order (g_flip_mu)
 std::map<uint64_t, std::function<void()>> g_flip_ready; // completed before an earlier one (g_flip_mu)
 
@@ -16481,15 +16489,24 @@ void CompleteFlip(uint64_t seq, std::function<void()> fn) {
 }
 
 void SkipPresent(std::function<void()> on_reached, std::function<void()> on_done) {
-    // W3178 B3: this is called only when a skipped flip's GfxSubmit marker reaches the queue
-    // head (after all earlier submissions/present markers have taken their order). Reserve the
-    // sequence here, never in the driver call that submitted the skipped frame, and hand the
-    // completion to the same CompleteFlip ordering map as normal presents. The skipped frame
-    // takes no presenter slot/drawable and performs no GPU present; VideoOut's finish_flip (and
-    // flip status/labels/events) therefore runs in submission order.
-    const uint64_t seq = g_flip_next++;
+    // W3183 B3: a skipped flip's GfxSubmit marker reaches this function after all earlier
+    // submissions/present markers, but in async mode a normal Present's marker has only queued
+    // its job in the encoder FIFO. It has not taken g_flip_next yet. Do not touch g_flip_next
+    // on the CP/watchdog thread: queue the sequence reservation and completion in the same
+    // encoder FIFO as Present(), so they run behind every earlier normal Present job and under
+    // the same encoder state serialization (encq::Locked). on_reached stays at the CP marker,
+    // the same point where a normal present marker calls it.
+    auto run = [done = std::move(on_done)]() mutable {
+        const uint64_t seq = g_flip_next++;
+        CompleteFlip(seq, std::move(done));
+    };
     if (on_reached) on_reached();
-    CompleteFlip(seq, std::move(on_done));
+    if (encq::Inline()) {
+        encq::Locked lk;
+        run();
+        return;
+    }
+    encq::Defer(std::move(run));
 }
 
 struct HeldFlip {

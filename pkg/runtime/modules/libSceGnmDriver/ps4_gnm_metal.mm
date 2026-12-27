@@ -1864,10 +1864,11 @@ void ps4_gnm_metal_reset_compute_queue(uint32_t queue_slot) {
     g_cq[queue_slot % kMaxComputeQueues].Reset();
 }
 
-// W3178 B3: a skipped frame's flip completion is a marker in the same GfxSubmit queue as normal
-// presents. It is processed only after all earlier command buffers and present markers, takes no
-// presenter slot/drawable, and calls ps4draw::SkipPresent at that point (reserving g_flip_next
-// there and completing through CompleteFlip in order). The caller keeps its PendingFlip alive.
+// W3178/W3183 B3: a skipped frame's flip completion is a marker in the same GfxSubmit queue as
+// normal presents. It is processed only after all earlier command buffers and present markers and
+// takes no presenter slot/drawable. ps4draw::SkipPresent() then queues the g_flip_next reservation
+// and CompleteFlip behind earlier normal Present jobs in the encoder FIFO. The caller keeps its
+// PendingFlip alive until that completion runs.
 int ps4_gnm_metal_skip_present(void (*on_reached)(void *), void (*on_done)(void *), void *arg) {
     std::scoped_lock lock(g_state.mutex);
     auto marker = [=]() {

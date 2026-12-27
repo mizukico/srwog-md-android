@@ -67,8 +67,9 @@ void SetRenderSkipDraws(bool skip);
 bool RenderSkipDrawsActive();
 uint64_t RenderSkipSkippedDrawCount();
 bool RenderSkipDiagnosticsActive();
-// W3178 B3: account a skipped-frame flip through the same g_flip_next / CompleteFlip sequence
-// as normal presents. Called when its queued marker reaches the head of GfxSubmit.
+// W3178/W3183 B3: account a skipped-frame flip through the same g_flip_next / CompleteFlip
+// sequence as normal presents. Called when its GfxSubmit marker is reached; in async mode the
+// sequence reservation and completion are queued in the encoder FIFO behind earlier Present jobs.
 void SkipPresent(std::function<void()> on_reached, std::function<void()> on_done);
 // The queues whose synchronization points order the CP's reads (ComputeBarrier, Dispatch): the
 // graphics ring and the compute (asc) rings.
