@@ -324,6 +324,11 @@ W3134 (2026-12-27; the user rejected W3133's standalone top-left chip; the
 presentation-only FPS cap now lives in the radial command wheel; no change to
 the core limit algorithm or to `ps4_metal_screen.*`):
 
+> **Superseded in W3203 (below):** wing 7 is now a runtime guest flip-rate
+> limit ("限帧"), not a presentation-only cap. `PS4_PRESENT_LIMIT` /
+> `PS4_GNM_PRESENT_LIMIT` are retired; the history in this W3134 block is
+> retained only as history.
+
 - **Chip fully removed**: `OGMDRoutePresentLimit`, `_presentLimitTouch`, the
   chip rect/hit rect/text/shown helpers, the top-left drawing, and all
   `touchesBegan/Moved/Ended/Cancelled` chip handling are gone.  There is no
@@ -393,6 +398,53 @@ the core limit algorithm or to `ps4_metal_screen.*`):
   existing `[metal-screen] present: displayed …` / `present limit … admitted
   … dropped by limit …` stats show the presented rate.  Relaunch (remove env
   first) to confirm `moon_present_limit_fps` reloads.
+
+W3203 (2026-12-27; wing 7 now paces guest flips at runtime instead of
+throttling presentation):
+
+- **Semantics**: the same wing 7, label and cycle remain (`限帧 原 -> 60 -> 30 ->
+  原`, 10 wings, scroll/hit/animation unchanged). `原` = no guest flip-rate
+  override; `60` = force flip-rate override `0` (60 Hz); `30` = force override
+  `1` (30 Hz). The override is the existing `_Atomic
+  g_guest_flip_rate_override` consumed by `effective_guest_flip_rate` on the
+  next pacing/step-pacer decision; no restart or asset reload. The old
+  presentation-only `g_present_limit` gate and `PS4_PRESENT_LIMIT` /
+  `PS4_GNM_PRESENT_LIMIT` env readers were removed from `ps4_metal_screen.m`
+  (the pure `ps4_present_limit.h` policy and its historical host test remain
+  internal and are no longer called from present paths).
+- **API / persistence**: `ps4_metal_screen_set_runtime_limit_fps(int fps)`
+  accepts `0/30/60`, returns `0` or `-1` (invalid keeps the previous state),
+  and `ps4_metal_screen_runtime_limit_fps()` returns the accepted wheel value
+  `0/30/60`; both are thread-safe via the atomic and a `dispatch_once` startup
+  load. The touch host handler calls this setter/getter and the overlay keeps
+  persisting the accepted value under the same `NSUserDefaults` key
+  `moon_present_limit_fps` (old saved `30`/`60` take the new semantics at
+  once). The overlay property name `presentLimitFPS` is kept for a minimal
+  diff; logs now say `[ios-touch] runtime limit` and `[metal-screen] runtime
+  limit`.
+- **Startup / env precedence**: before the first pacing, the core loads
+  `moon_present_limit_fps` (valid 0/30/60; missing or invalid -> original and
+  a log) and maps it (`0 -> no override`, `60 -> override 0`, `30 -> override
+  1`). A valid diagnostic `PS4_GNM_FORCE_FLIP_RATE=0|1|2` still wins over the
+  persisted/default value for that launch and is not persisted. Any later
+  wheel setter call supersedes the env/default choice for the rest of the
+  process; env is not re-applied. Legacy `PS4_PRESENT_LIMIT` /
+  `PS4_GNM_PRESENT_LIMIT` never affect pacing (a non-empty legacy env only
+  logs a retired warning). `PS4_GNM_FORCE_FLIP_RATE=2` (20 Hz) remains active
+  for pacing; because the wheel has no 20 Hz state, its getter/label degrades
+  to `原` (0) without crashing, and the next wheel tap sets a normal value.
+- **Logs**: `[metal-screen] runtime limit: <fps/original> (source:
+  moon_present_limit_fps|PS4_GNM_FORCE_FLIP_RATE|user wheel; guest flip rate
+  override N)` and, when the pacing source changes, the existing `[metal-screen]
+  guest flip rate N paced by ...` line now ends with `[runtime limit: ...,
+  source ...]`. `[ios-touch] runtime limit: user A -> B (persisted)` and the
+  host `touch runtime_limit request=... rc=... accepted=...` are the new
+  touch logs.
+- **Tests**: `tests/flip_rate_override_test.cpp` (also run by `go test
+  ./pkg/hosttest -run TestFlipRateOverride`) covers the 0/30/60 <-> override
+  mapping, original preserving the guest rate, round-trip persisted values,
+  env-wins precedence, override 2 degradation, and the legacy presentation
+  module staying default-off (no double gating).
 
 W3153 (2026-12-27; radar-less map probe for the attack-target screen; built on
 the W3149 read-only report):

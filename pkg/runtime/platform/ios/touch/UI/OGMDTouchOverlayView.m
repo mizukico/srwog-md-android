@@ -372,9 +372,10 @@ static void ogmd_h_diag(void *user, const char *line) {
         _padTransparency = MAX(0, MIN(85, [d integerForKey:OGMDKeyPadTransparency]));
     else
         _padTransparency = 35;
-    // W3134: fallback for standalone use; the host overwrites this with the
-    // effective value from ps4_metal_screen_present_limit() after attach (the
-    // core may have an env override).  This only reads defaults, never writes.
+    // W3203: fallback for standalone use; the host overwrites this with the
+    // wheel value from ps4_metal_screen_runtime_limit_fps() after attach (the
+    // core may have a diagnostic env override; override 2 reads back as 0).
+    // This only reads defaults, never writes.
     _presentLimitFPS = ogmd_present_limit_normalize((int)[d integerForKey:OGMDKeyPresentLimit]);
 
     OgmdTouchHost host;
@@ -473,9 +474,10 @@ static void ogmd_h_diag(void *user, const char *line) {
 }
 - (NSInteger)displayScaleMode { return _displayScaleMode; }
 
-// W3134: presentation-only FPS cap wing state.  The host assigns the initial
-// effective value (ps4_metal_screen_present_limit) through this setter; it
-// updates the visible wing only and never writes defaults or calls the core.
+// W3203: runtime guest flip-rate limit wing state (legacy property name kept
+// for a small diff).  The host assigns the initial effective wheel value
+// (ps4_metal_screen_runtime_limit_fps) through this setter; it updates the
+// visible wing only and never writes defaults or calls the core.
 - (void)setPresentLimitFPS:(NSInteger)fps {
     const NSInteger value = (NSInteger)ogmd_present_limit_normalize((int)fps);
     if (_presentLimitFPS == value) return;
@@ -485,26 +487,26 @@ static void ogmd_h_diag(void *user, const char *line) {
 - (NSInteger)presentLimitFPS { return _presentLimitFPS; }
 
 // Wheel wing hit: original(0) -> 60 -> 30 -> original; the caller keeps the
-// wheel open.  The handler applies the requested value through
-// ps4_metal_screen_set_present_limit and returns the value the core accepted
-// (0/30/60), or -1 if it rejected it.  Only an accepted value is shown and
-// persisted to NSUserDefaults "moon_present_limit_fps".
+// wheel open.  The handler applies the requested runtime guest flip-rate
+// limit through ps4_metal_screen_set_runtime_limit_fps and returns the value
+// the core accepted (0/30/60), or -1 if it rejected it.  Only an accepted
+// value is shown and persisted to NSUserDefaults "moon_present_limit_fps".
 - (void)cyclePresentLimitFPS {
     const NSInteger requested = (NSInteger)ogmd_present_limit_next((int)_presentLimitFPS);
     if (self.presentLimitHandler == nil) {
-        fprintf(stderr, "[ios-touch] present limit: no host handler, keep %ld\n", (long)_presentLimitFPS);
+        fprintf(stderr, "[ios-touch] runtime limit: no host handler, keep %ld\n", (long)_presentLimitFPS);
         return;
     }
     const NSInteger accepted = self.presentLimitHandler(requested);
     if (accepted != requested || !ogmd_present_limit_supported((int)accepted)) {
-        fprintf(stderr, "[ios-touch] present limit: core rejected request=%ld accepted=%ld -> keep %ld\n",
+        fprintf(stderr, "[ios-touch] runtime limit: core rejected request=%ld accepted=%ld -> keep %ld\n",
                 (long)requested, (long)accepted, (long)_presentLimitFPS);
         return;
     }
     const NSInteger previous = _presentLimitFPS;
     _presentLimitFPS = accepted;
     [NSUserDefaults.standardUserDefaults setInteger:accepted forKey:OGMDKeyPresentLimit];
-    fprintf(stderr, "[ios-touch] present limit: user %ld -> %ld (persisted)\n", (long)previous,
+    fprintf(stderr, "[ios-touch] runtime limit: user %ld -> %ld (persisted)\n", (long)previous,
             (long)accepted);
     [self redraw];
 }

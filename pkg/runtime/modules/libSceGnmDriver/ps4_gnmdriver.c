@@ -48,8 +48,9 @@ static GnmResource g_resources[MAX_GNM_RESOURCES];
 static bool g_gnm_initialized = false;
 
 // W3172 POC: controlled alternate-frame draw skip. Everything stays off unless
-// PS4_GNM_RENDER_SKIP is set at startup (Documents/PS4Recomp/diag.env or env). The existing
-// presentation-only PS4_PRESENT_LIMIT / moon_present_limit_fps path is untouched.
+// PS4_GNM_RENDER_SKIP is set at startup (Documents/PS4Recomp/diag.env or env). The W3203
+// runtime flip-rate limit (wheel / moon_present_limit_fps / PS4_GNM_FORCE_FLIP_RATE) only
+// changes pacing and is independent of this draw-only POC.
 static ps4_gnm_render_skip_poc g_render_skip;
 static bool g_render_skip_inited = false;
 static struct {
@@ -76,8 +77,8 @@ static void render_skip_init_locked(void) {
     if (enabled) {
         fprintf(stderr,
                 "[gnm-render-skip] POC enabled (default-off switch; draw-only every other eligible frame; "
-                "compute %s; diagnostics force full render). Set moon_present_limit_fps/PS4_PRESENT_LIMIT "
-                "to 0 or 60 for this POC: the existing presenter-only 30 cap still applies if left on.\n",
+                "compute %s; diagnostics force full render). Use the original or 60 runtime limit for this POC: "
+                "30 now paces the guest at 30 Hz (the old presentation-only cap is retired).\n",
                 allow_compute ? "is NOT skipped but ALLOW_COMPUTE permits skipping its frame"
                               : "present forces full render");
     }

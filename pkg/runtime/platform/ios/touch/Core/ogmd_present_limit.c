@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// W3134: presentation-only FPS cap wheel-wing state (labels and cycle).
+// W3134/W3203: runtime limit wheel-wing state (labels and cycle).  The core
+// maps 60 to flip-rate override 0 and 30 to override 1; original clears it.
 #include "ogmd_present_limit.h"
 
 bool ogmd_present_limit_supported(int fps) {

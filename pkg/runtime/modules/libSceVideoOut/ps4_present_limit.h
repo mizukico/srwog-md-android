@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Presentation-only output rate limit (W3131; iOS FPS cap).
+// Presentation-only output rate limit (W3131; historical/internal).
+//
+// W3203: this module is retained for the historical policy/unit checks only. It is no longer
+// called from any Metal present path: the wheel's runtime limit now changes the guest
+// flip-rate override instead, and the old PS4_PRESENT_LIMIT envs are retired.
 //
 // This only spaces frames that are actually handed to a drawable/presented. It never changes the
 // guest's flip pacing, ps4_vblank_now_ns(), render content or the producer's acquisition path:

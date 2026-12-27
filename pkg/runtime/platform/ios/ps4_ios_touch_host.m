@@ -77,21 +77,23 @@ static _Atomic int g_touch_surface_fresh = 0;
         ps4_metal_screen_set_display_scale((int)mode);
         ps4_ios_probe_log("touch display_scale_mode=%ld", (long)mode);
     };
-    // W3134: presentation-only FPS cap is wing 7 of the radial command wheel
-    // (directly below display scale).  The core setter returns 0/-1, so report
-    // the accepted effective value (0/30/60) back to the overlay; only that
-    // accepted value is persisted/shown by the wing.  Seed it with the core's
-    // effective startup value so a PS4_(GNM_)PRESENT_LIMIT override is what
-    // the wing shows, not the raw defaults value.
+    // W3203: wing 7 (directly below display scale) is the runtime guest
+    // flip-rate limit, not a presentation-only cap.  The core setter maps
+    // 60 -> flip-rate override 0, 30 -> override 1, 0 -> no override and
+    // returns 0/-1; report the accepted effective wheel value (0/30/60)
+    // back so only an accepted value is shown and persisted.  Seed it with
+    // the core's startup value: persisted moon_present_limit_fps or a valid
+    // PS4_GNM_FORCE_FLIP_RATE diagnostic override (override 2 / 20 Hz has no
+    // wheel state and reads back as 0 without crashing).
     overlay.presentLimitHandler = ^NSInteger(NSInteger fps) {
         (void)weakSelf;
-        const int rc = ps4_metal_screen_set_present_limit((int)fps);
-        const int accepted = rc == 0 ? ps4_metal_screen_present_limit() : -1;
-        ps4_ios_probe_log("touch present_limit request=%ld rc=%d accepted=%d", (long)fps, rc, accepted);
+        const int rc = ps4_metal_screen_set_runtime_limit_fps((int)fps);
+        const int accepted = rc == 0 ? ps4_metal_screen_runtime_limit_fps() : -1;
+        ps4_ios_probe_log("touch runtime_limit request=%ld rc=%d accepted=%d", (long)fps, rc, accepted);
         return (NSInteger)accepted;
     };
-    overlay.presentLimitFPS = (NSInteger)ps4_metal_screen_present_limit();
-    ps4_ios_probe_log("touch present_limit effective=%ld", (long)overlay.presentLimitFPS);
+    overlay.presentLimitFPS = (NSInteger)ps4_metal_screen_runtime_limit_fps();
+    ps4_ios_probe_log("touch runtime_limit effective=%ld", (long)overlay.presentLimitFPS);
     // On-demand 384x216 RGBA8 sample of the game picture the game just
     // presented (content only, W3102: full picture mapped once onto the full
     // sample, no bars, no overlay).  Only a tap that needs pixel classification

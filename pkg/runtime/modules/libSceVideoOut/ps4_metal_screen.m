@@ -257,141 +257,15 @@ void ps4_host_run_main_loop(void) {}
 static void metal_screen_pump_events_main(void) {}
 #endif
 
-// ---------------------------------------------------------------------------
-// Presentation-only output rate cap (W3131).
-//
-// Gated right before a frame is handed to a drawable in the presenter thread and in the two
-// synchronous CPU present paths. Frames over the cap are dropped (not encoded or presented);
-// the presenter consumes them so producer/held paths keep their existing non-blocking shape.
-// The clock is host wall time: 2x guest fast-forward (ps4_vblank_now_ns) must not raise the
-// number of frames shown per wall second. No credit is saved while dropping, so a late or
-// stalled frame cannot produce a catch-up burst.
-// ---------------------------------------------------------------------------
-static pthread_mutex_t g_present_limit_mu = PTHREAD_MUTEX_INITIALIZER;
-static ps4_present_limit g_present_limit; // zero = off until loaded
-static uint64_t g_present_limit_admitted; // filled/limit-admitted in the current report window
-static uint64_t g_present_limit_dropped;  // dropped by the limit in the current report window
-static dispatch_once_t g_present_limit_once;
-
-static uint64_t present_limit_wall_ns(void) {
-    return (uint64_t)llround(CACurrentMediaTime() * 1000000000.0);
-}
-
-static bool present_limit_admit_now(void) {
-    const uint64_t now_ns = present_limit_wall_ns();
-    pthread_mutex_lock(&g_present_limit_mu);
-    const bool allow = ps4_present_limit_admit(&g_present_limit, now_ns);
-    if (allow) {
-        if (g_present_limit.fps) g_present_limit_admitted++;
-    } else {
-        g_present_limit_dropped++;
-    }
-    pthread_mutex_unlock(&g_present_limit_mu);
-    return allow;
-}
-
-// Called with the existing once-per-600-displayed-frames Metal present report. Limit-off runs
-// do not print anything. The existing [metal-screen] present: line still counts actual
-// presentedTime callbacks only, so its displayed/dropped/interval meanings are unchanged.
-static void present_limit_report_window(void) {
-    uint64_t admitted, dropped;
-    int fps;
-    pthread_mutex_lock(&g_present_limit_mu);
-    fps = g_present_limit.fps;
-    admitted = g_present_limit_admitted;
-    dropped = g_present_limit_dropped;
-    g_present_limit_admitted = 0;
-    g_present_limit_dropped = 0;
-    pthread_mutex_unlock(&g_present_limit_mu);
-    if (fps && (admitted || dropped))
-        fprintf(stderr, "[metal-screen] present limit %d fps: admitted %llu, dropped by limit %llu\n", fps,
-                (unsigned long long)admitted, (unsigned long long)dropped);
-}
-
-static void present_limit_load_once(void) {
-    dispatch_once(&g_present_limit_once, ^{
-        int fps = 0;
-        const char *source = "default";
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        id saved = [defaults objectForKey:@"moon_present_limit_fps"];
-        if (saved != nil) {
-            const NSInteger v = [defaults integerForKey:@"moon_present_limit_fps"];
-            if (v >= 0 && v <= 1000 && ps4_present_limit_valid((int)v)) {
-                fps = (int)v;
-                source = "defaults";
-            } else {
-                fps = 0;
-                source = "invalid defaults -> off";
-                fprintf(stderr,
-                        "[metal-screen] present limit: ignoring invalid moon_present_limit_fps=%ld (valid: 0, 30, 60); using 0\n",
-                        (long)v);
-            }
-        }
-        // diag.env on iOS accepts only PS4_GNM_* names, so also accept its spelling for the
-        // no-UI device check while keeping the requested PS4_PRESENT_LIMIT name for normal env.
-        const char *env = getenv("PS4_PRESENT_LIMIT");
-        const char *env_key = "PS4_PRESENT_LIMIT";
-        if (env == NULL) {
-            env = getenv("PS4_GNM_PRESENT_LIMIT");
-            env_key = "PS4_GNM_PRESENT_LIMIT";
-        }
-        if (env != NULL) {
-            const int parsed = ps4_present_limit_parse(env);
-            if (parsed >= 0) {
-                fps = parsed;
-                source = "env";
-            } else {
-                fps = 0;
-                source = "invalid env -> off";
-                fprintf(stderr,
-                        "[metal-screen] present limit: ignoring invalid %s=%s (valid: 0, 30, 60); using 0\n",
-                        env_key, env);
-            }
-        }
-        pthread_mutex_lock(&g_present_limit_mu);
-        ps4_present_limit_init(&g_present_limit, fps);
-        g_present_limit_admitted = 0;
-        g_present_limit_dropped = 0;
-        pthread_mutex_unlock(&g_present_limit_mu);
-        fprintf(stderr, "[metal-screen] present limit %d fps (%s)\n", fps, source);
-    });
-}
-
-int ps4_metal_screen_set_present_limit(int fps) {
-    present_limit_load_once();
-    if (!ps4_present_limit_valid(fps)) {
-        pthread_mutex_lock(&g_present_limit_mu);
-        const int current = g_present_limit.fps;
-        pthread_mutex_unlock(&g_present_limit_mu);
-        fprintf(stderr, "[metal-screen] present limit: rejecting %d fps (valid: 0, 30, 60); keeping %d fps\n", fps,
-                current);
-        return -1;
-    }
-    bool changed = false;
-    pthread_mutex_lock(&g_present_limit_mu);
-    if (g_present_limit.fps != fps) changed = true;
-    const int rc = ps4_present_limit_set(&g_present_limit, fps);
-    if (rc == 0 && changed) {
-        g_present_limit_admitted = 0;
-        g_present_limit_dropped = 0;
-    }
-    pthread_mutex_unlock(&g_present_limit_mu);
-    if (rc == 0 && changed) fprintf(stderr, "[metal-screen] present limit %d fps (set)\n", fps);
-    return rc;
-}
-
-int ps4_metal_screen_present_limit(void) {
-    present_limit_load_once();
-    pthread_mutex_lock(&g_present_limit_mu);
-    const int fps = g_present_limit.fps;
-    pthread_mutex_unlock(&g_present_limit_mu);
-    return fps;
-}
+// W3203: the old presentation-only FPS cap was removed from every present path. The
+// runtime guest-flip-rate limit state and its startup loader live with the other
+// flip-rate state below; this forward declaration lets init load it before pacing.
+static void runtime_limit_load_once(void);
 
 static int metal_screen_init_main(int width, int height, const char *title);
 
 int ps4_metal_screen_init(int width, int height, const char *title) {
-    present_limit_load_once();
+    runtime_limit_load_once();
     if (g_inited) return 0;
     __block int ret = 0;
     run_on_main(^{
@@ -741,7 +615,6 @@ static void pstats_presented(id<MTLDrawable> d) {
     char line[768];
     if (ps4_present_stats_report(s, line, sizeof(line))) {
         fprintf(stderr, "[metal-screen] present: %s\n", line);
-        present_limit_report_window();
     }
 }
 
@@ -1006,10 +879,6 @@ int ps4_metal_screen_present_frame(const void *pixels, size_t pitch, int width, 
         }
     }
     presenter_drain();
-    if (!present_limit_admit_now()) {
-        ps4_metal_screen_pump_events();
-        return 0;
-    }
 
     @autoreleasepool {
         // The game may present at a different size than the one the screen
@@ -1084,10 +953,6 @@ int ps4_metal_screen_present_texture(void *texture) {
         if (ps4_metal_screen_init(width, height, "PS4Recomp - Native Metal Display") != 0) return -1;
     }
     presenter_drain();
-    if (!present_limit_admit_now()) {
-        ps4_metal_screen_pump_events();
-        return 0;
-    }
     @autoreleasepool {
         if (width != g_width || height != g_height || !g_screenTexture) {
             g_width = width;
@@ -2002,27 +1867,118 @@ static _Atomic int g_guest_flip_rate_override = PS4_FLIP_RATE_NO_OVERRIDE;
 static _Atomic int g_guest_flip_mode = PS4_FLIP_MODE_VSYNC;
 static dispatch_once_t g_guest_flip_rate_override_once;
 
+enum {
+    kRuntimeLimitSourceDefault = 0,
+    kRuntimeLimitSourceDefaults,
+    kRuntimeLimitSourceEnv,
+    kRuntimeLimitSourceUser,
+};
+static _Atomic int g_runtime_limit_source = kRuntimeLimitSourceDefault;
+
+static const char *runtime_limit_source_name(int source) {
+    switch (source) {
+    case kRuntimeLimitSourceDefaults: return "moon_present_limit_fps";
+    case kRuntimeLimitSourceEnv: return "PS4_GNM_FORCE_FLIP_RATE";
+    case kRuntimeLimitSourceUser: return "user wheel";
+    default: return "default";
+    }
+}
+
 void ps4_metal_screen_set_guest_flip_rate(int flip_rate) {
     atomic_store(&g_guest_flip_rate, flip_rate);
 }
 
-static void flip_rate_override_load_once(void) {
+// Loads the persisted runtime limit once, before the first pacing decision. A valid
+// PS4_GNM_FORCE_FLIP_RATE diagnostic env wins over the persisted/default value for this
+// launch (not persisted). Legacy PS4_PRESENT_LIMIT / PS4_GNM_PRESENT_LIMIT are retired: they
+// only produce a warning if non-empty and never touch pacing.
+static void runtime_limit_load_once(void) {
     dispatch_once(&g_guest_flip_rate_override_once, ^{
-        const char *raw = getenv("PS4_GNM_FORCE_FLIP_RATE");
-        if (!raw || !*raw) return;
-        const int parsed = ps4_flip_rate_override_parse(raw);
-        if (parsed == PS4_FLIP_RATE_NO_OVERRIDE) {
-            fprintf(stderr, "[metal-screen] ignoring invalid PS4_GNM_FORCE_FLIP_RATE=%s (valid: 0, 1, 2)\n", raw);
-            return;
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        int saved_fps = 0;
+        bool saved_valid = false;
+        if ([defaults objectForKey:@"moon_present_limit_fps"] != nil) {
+            const NSInteger v = [defaults integerForKey:@"moon_present_limit_fps"];
+            if (v == 0 || v == 30 || v == 60) {
+                saved_fps = (int)v;
+                saved_valid = true;
+            } else {
+                fprintf(stderr,
+                        "[metal-screen] runtime limit: ignoring invalid moon_present_limit_fps=%ld (valid: 0, 30, 60); using original\n",
+                        (long)v);
+            }
         }
-        atomic_store(&g_guest_flip_rate_override, parsed);
-        fprintf(stderr, "[metal-screen] flip rate override %d (guest SetFlipRate ignored for pacing; PS4_GNM_FORCE_FLIP_RATE)\n",
-                parsed);
+
+        int env_override = PS4_FLIP_RATE_NO_OVERRIDE;
+        const char *raw = getenv("PS4_GNM_FORCE_FLIP_RATE");
+        if (raw && *raw) {
+            const int parsed = ps4_flip_rate_override_parse(raw);
+            if (parsed == PS4_FLIP_RATE_NO_OVERRIDE)
+                fprintf(stderr, "[metal-screen] ignoring invalid PS4_GNM_FORCE_FLIP_RATE=%s (valid: 0, 1, 2); using %s\n",
+                        raw, saved_valid ? "moon_present_limit_fps" : "default");
+            else
+                env_override = parsed;
+        }
+
+        const char *legacy = getenv("PS4_PRESENT_LIMIT");
+        if (legacy && *legacy)
+            fprintf(stderr,
+                    "[metal-screen] ignoring retired PS4_PRESENT_LIMIT=%s (presentation cap removed; use moon_present_limit_fps or PS4_GNM_FORCE_FLIP_RATE)\n",
+                    legacy);
+        const char *legacy_gnm = getenv("PS4_GNM_PRESENT_LIMIT");
+        if (legacy_gnm && *legacy_gnm)
+            fprintf(stderr,
+                    "[metal-screen] ignoring retired PS4_GNM_PRESENT_LIMIT=%s (presentation cap removed; use moon_present_limit_fps or PS4_GNM_FORCE_FLIP_RATE)\n",
+                    legacy_gnm);
+
+        bool env_used = false;
+        const int override_rate = ps4_runtime_limit_resolve_override(saved_fps, env_override, &env_used);
+        const int source = env_used ? kRuntimeLimitSourceEnv
+                                    : (saved_valid ? kRuntimeLimitSourceDefaults : kRuntimeLimitSourceDefault);
+        atomic_store(&g_guest_flip_rate_override, override_rate);
+        atomic_store(&g_runtime_limit_source, source);
+        if (override_rate == 2) {
+            fprintf(stderr,
+                    "[metal-screen] runtime limit: 20 Hz diagnostic override 2 (source: %s; wheel state degrades to original; guest flip rate override 2)\n",
+                    runtime_limit_source_name(source));
+        } else if (override_rate >= 0) {
+            fprintf(stderr, "[metal-screen] runtime limit: %d fps (source: %s; guest flip rate override %d)\n",
+                    ps4_runtime_limit_fps_for_override(override_rate), runtime_limit_source_name(source), override_rate);
+        } else {
+            fprintf(stderr, "[metal-screen] runtime limit: original (source: %s; no guest flip rate override)\n",
+                    runtime_limit_source_name(source));
+        }
     });
 }
 
+int ps4_metal_screen_set_runtime_limit_fps(int fps) {
+    runtime_limit_load_once();
+    if (!ps4_runtime_limit_valid(fps)) {
+        fprintf(stderr, "[metal-screen] runtime limit: rejecting %d fps (valid: 0, 30, 60); keeping wheel state %d fps\n",
+                fps, ps4_metal_screen_runtime_limit_fps());
+        return -1;
+    }
+    const int override_rate = ps4_runtime_limit_override_for_fps(fps);
+    atomic_store(&g_guest_flip_rate_override, override_rate);
+    atomic_store(&g_runtime_limit_source, kRuntimeLimitSourceUser);
+    if (override_rate < 0) {
+        fprintf(stderr,
+                "[metal-screen] runtime limit: original (source: user wheel; guest flip rate override cleared; next pacing cycle)\n");
+    } else {
+        fprintf(stderr,
+                "[metal-screen] runtime limit: %d fps (source: user wheel; guest flip rate override %d; next pacing cycle)\n",
+                fps, override_rate);
+    }
+    return 0;
+}
+
+int ps4_metal_screen_runtime_limit_fps(void) {
+    runtime_limit_load_once();
+    return ps4_runtime_limit_fps_for_override(atomic_load(&g_guest_flip_rate_override));
+}
+
 static int effective_guest_flip_rate(void) {
-    flip_rate_override_load_once();
+    runtime_limit_load_once();
     return ps4_flip_rate_effective(atomic_load(&g_guest_flip_rate), atomic_load(&g_guest_flip_rate_override));
 }
 
@@ -2144,15 +2100,26 @@ static double pace_vblank(void) {
     const ps4_display_info d = {(double)atomic_load(&g_pr.display_hz), atomic_load(&g_pr.display_variable)};
     const int rate = effective_guest_flip_rate();
     const int override_rate = atomic_load(&g_guest_flip_rate_override);
+    const int limit_source = atomic_load(&g_runtime_limit_source);
     if (g_pr.mode == PS4_PRESENT_VSYNC) {
         // logged when the display or the guest's flip rate changes which one paces
         static int s_paced_by = -1;
         const int by_display = ps4_display_paces_guest(d, rate);
         if (by_display != s_paced_by) {
             s_paced_by = by_display;
-            fprintf(stderr, "[metal-screen] guest flip rate %d paced by %s (display %.0f Hz%s)%s\n", rate,
-                    by_display ? "the display" : "the guest vblank timeline", d.hz, d.variable ? ", adaptive" : "",
-                    override_rate >= 0 ? " [PS4_GNM_FORCE_FLIP_RATE override]" : "");
+            char limit_detail[96];
+            if (override_rate == 2)
+                snprintf(limit_detail, sizeof(limit_detail), "20 Hz diagnostic override, source %s",
+                         runtime_limit_source_name(limit_source));
+            else if (override_rate >= 0)
+                snprintf(limit_detail, sizeof(limit_detail), "%d fps, source %s",
+                         ps4_runtime_limit_fps_for_override(override_rate), runtime_limit_source_name(limit_source));
+            else
+                snprintf(limit_detail, sizeof(limit_detail), "original, source %s",
+                         runtime_limit_source_name(limit_source));
+            fprintf(stderr, "[metal-screen] guest flip rate %d paced by %s (display %.0f Hz%s) [runtime limit: %s]\n",
+                    rate, by_display ? "the display" : "the guest vblank timeline", d.hz,
+                    d.variable ? ", adaptive" : "", limit_detail);
         }
     }
     const ps4_present_plan plan =
@@ -2198,8 +2165,6 @@ static int held_take(void);
 static void present_held(int h, id<CAMetalDrawable> drawable);
 static void held_init(void);
 static void presented_one(void);
-static void drop_slot_limit(int s);
-static void drop_held_limit(int i);
 
 static void present_slot(int s, id<CAMetalDrawable> drawable) {
     PresentSlot *ps = &g_pr.slot[s];
@@ -2283,18 +2248,9 @@ static void *presenter_main(void *arg) {
                 }
                 pthread_mutex_unlock(&g_pr.q.mu);
                 if (s < 0 && h < 0) return NULL; // stopped
-                if (present_limit_admit_now()) {
-                    if (s >= 0) present_slot(s, drawable);
-                    else present_held(h, drawable);
-                    break; // the drawable is used; the next frame gets a new one
-                }
-                // Presentation-only cap: consume the frame without encoding/presenting it.
-                // The same drawable stays held for the frame that is eventually admitted; give
-                // it back as the one FIFO credit the next producer frame may use (the previous
-                // frame consumed the earlier credit). This keeps starts/drops off the producer.
-                if (s >= 0) drop_slot_limit(s);
-                else drop_held_limit(h);
-                if (g_pr.mode != PS4_PRESENT_MAILBOX) ps4_pq_grant(&g_pr.q);
+                if (s >= 0) present_slot(s, drawable);
+                else present_held(h, drawable);
+                break; // the drawable is used; the next frame gets a new one
             }
         }
     }
@@ -2598,34 +2554,6 @@ static int held_take(void) {
     if (i >= 0) g_held.f[i].state = HELD_PRESENTING;
     pthread_mutex_unlock(&g_held.mu);
     return i;
-}
-
-// Presentation-only cap: consume a queued slot frame without encoding it to the drawable.
-// The slot texture is still being written by the renderer until g_pr.ready reaches ps->ready,
-// so release it from that event's notification instead of freeing it now. No drawable is used.
-static void drop_slot_limit(int s) {
-    PresentSlot *ps = &g_pr.slot[s];
-    const uint64_t ready = ps->ready;
-    [g_pr.ready notifyListener:g_held.listener
-                      atValue:ready
-                        block:^(id<MTLSharedEvent> ev, uint64_t value) {
-                            (void)ev;
-                            (void)value;
-                            ps4_pq_release(&g_pr.q, s);
-                        }];
-}
-
-// Presentation-only cap: consume a held frame. Its renderer callback completes the flip with
-// shown=0 and the texture is freed once the renderer's event signals; count it separately from
-// held-timeout/backpressure drops (present_limit_dropped already counted this frame).
-static void drop_held_limit(int i) {
-    HeldFrame *h = &g_held.f[i];
-    HeldDrop d;
-    pthread_mutex_lock(&g_held.mu);
-    h->state = HELD_DROPPING;
-    d = (HeldDrop){i, h->order, h->ready, false};
-    pthread_mutex_unlock(&g_held.mu);
-    held_finish_drop(d);
 }
 
 static void present_held(int i, id<CAMetalDrawable> drawable) {

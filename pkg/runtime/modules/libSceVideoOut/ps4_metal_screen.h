@@ -85,19 +85,24 @@ uint64_t ps4_metal_screen_held_count(void);
 // 2 = 20 Hz) and the flip mode of the last sceVideoOutSubmitFlip.
 void ps4_metal_screen_set_guest_flip_rate(int flip_rate);
 void ps4_metal_screen_set_guest_flip_mode(int flip_mode);
-// Presentation-only output rate cap (W3131): 0 = off (default), or 30 / 60 frames per wall
-// second actually handed to a drawable. It does not change guest timing, ps4_vblank_clock speed,
-// render content or resolution. Frames over the cap are dropped by the presenter without
-// blocking the producer; no catch-up credits are accumulated. Safe from any thread; a changed
-// value takes effect on the next frame and starts a fresh interval grid.
-// The value is loaded once from NSUserDefaults key "moon_present_limit_fps" (default 0) and
-// then overridden by PS4_PRESENT_LIMIT when it is 0, 30 or 60. Invalid startup values fall back
-// to 0 and log; an invalid set is rejected (-1) and keeps the previous value. On iOS the
-// Documents/PS4Recomp/diag.env filter only admits PS4_GNM_* names, so PS4_GNM_PRESENT_LIMIT is
-// accepted with the same values as an alias for no-UI device checks.
-// ps4_metal_screen_present_limit returns the accepted value (0/30/60).
-int ps4_metal_screen_set_present_limit(int fps);
-int ps4_metal_screen_present_limit(void);
+// Runtime frame-rate limit (W3203; replaces the old presentation-only cap): 0 = original /
+// no override, 60 = force guest flip-rate override 0 (60 Hz), 30 = force override 1 (30 Hz).
+// It changes the presenter's pacing of guest flips (the same atomic consumed by
+// effective_guest_flip_rate); it never drops presented frames behind the game's back, never
+// touches guest vblank timing, render content or resolution. Values take effect on the next
+// pacing cycle without restart/reload.
+//
+// Startup loads NSUserDefaults "moon_present_limit_fps" once (0/30/60; missing/invalid maps
+// to original and logs). A valid diagnostic PS4_GNM_FORCE_FLIP_RATE=0|1|2 overrides that
+// persisted/default choice for this launch; it is not persisted. Any later setter call (the
+// user wheel) supersedes the env/default override for the rest of the process and does not
+// re-apply env. The legacy PS4_PRESENT_LIMIT / PS4_GNM_PRESENT_LIMIT env vars are retired and
+// never affect pacing (a non-empty one only logs a warning). Invalid sets return -1 and keep
+// the previous override. The getter returns the wheel state 0/30/60; diagnostic override 2
+// (20 Hz) has no UI state and degrades to 0 ("original"), while pacing still uses 20 Hz until
+// the user changes the wing. Safe from any thread.
+int ps4_metal_screen_set_runtime_limit_fps(int fps);
+int ps4_metal_screen_runtime_limit_fps(void);
 // PS4_PRESENT_PACE (ps4_pace_spec in ps4_present_queue.h): what late frames are paced by.
 // ps4_metal_screen_pace_word reads the title's step count for the flip being submitted
 // (PS4_PACE_NO_WORD without "ticks:..." or when the address cannot be read); the renderer hands it

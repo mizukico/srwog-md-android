@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// W3134: presentation-only FPS cap wing state for the iOS radial command
-// wheel.  The core's ps4_metal_screen_set_present_limit() accepts 0 (off /
-// original), 30 and 60 only.  45 is deliberately never part of this cycle.
+// W3134/W3203: runtime guest flip-rate limit wing state for the iOS radial
+// command wheel (the legacy "present_limit" names are kept to avoid churn).
+// The core's ps4_metal_screen_set_runtime_limit_fps() accepts 0 (original /
+// no override), 30 and 60 only; 60 forces flip-rate override 0 (60 Hz) and
+// 30 forces override 1 (30 Hz).  There is no presentation-only cap anymore.
+// 45 is deliberately never part of this cycle.
 #ifndef OGMD_PRESENT_LIMIT_H
 #define OGMD_PRESENT_LIMIT_H
 
@@ -12,7 +15,7 @@
 extern "C" {
 #endif
 
-// Same NSUserDefaults key as the presenter loads at startup.
+// Same NSUserDefaults key as the presenter loads at startup (legacy name kept).
 #define OGMD_PRESENT_LIMIT_KEY "moon_present_limit_fps"
 
 enum {
