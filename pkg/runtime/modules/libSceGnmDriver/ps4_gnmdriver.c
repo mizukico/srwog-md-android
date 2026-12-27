@@ -78,7 +78,8 @@ static void render_skip_init_locked(void) {
         fprintf(stderr,
                 "[gnm-render-skip] POC enabled (default-off switch; draw-only every other eligible frame; "
                 "compute %s; diagnostics force full render). Use the original or 60 runtime limit for this POC: "
-                "30 now paces the guest at 30 Hz (the old presentation-only cap is retired).\n",
+                "30 paces presentation at 30 Hz and can only backpressure the guest indirectly "
+                "(the old presentation-only cap is retired).\n",
                 allow_compute ? "is NOT skipped but ALLOW_COMPUTE permits skipping its frame"
                               : "present forces full render");
     }
