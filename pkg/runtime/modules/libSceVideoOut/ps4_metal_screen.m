@@ -23,6 +23,7 @@
 #include "ps4_mouse.h"
 #include "ps4_output_gamma.h"
 #include "ps4_present_queue.h"
+#include "ps4_flip_rate_override.h"
 #include "ps4_present_stats.h"
 #include "ps4_screenshot_cadence.h"
 #include "ps4_title_stats.h"
@@ -1997,10 +1998,32 @@ static struct {
 } g_pr;
 
 static _Atomic int g_guest_flip_rate = 0;
+static _Atomic int g_guest_flip_rate_override = PS4_FLIP_RATE_NO_OVERRIDE;
 static _Atomic int g_guest_flip_mode = PS4_FLIP_MODE_VSYNC;
+static dispatch_once_t g_guest_flip_rate_override_once;
 
 void ps4_metal_screen_set_guest_flip_rate(int flip_rate) {
     atomic_store(&g_guest_flip_rate, flip_rate);
+}
+
+static void flip_rate_override_load_once(void) {
+    dispatch_once(&g_guest_flip_rate_override_once, ^{
+        const char *raw = getenv("PS4_GNM_FORCE_FLIP_RATE");
+        if (!raw || !*raw) return;
+        const int parsed = ps4_flip_rate_override_parse(raw);
+        if (parsed == PS4_FLIP_RATE_NO_OVERRIDE) {
+            fprintf(stderr, "[metal-screen] ignoring invalid PS4_GNM_FORCE_FLIP_RATE=%s (valid: 0, 1, 2)\n", raw);
+            return;
+        }
+        atomic_store(&g_guest_flip_rate_override, parsed);
+        fprintf(stderr, "[metal-screen] flip rate override %d (guest SetFlipRate ignored for pacing; PS4_GNM_FORCE_FLIP_RATE)\n",
+                parsed);
+    });
+}
+
+static int effective_guest_flip_rate(void) {
+    flip_rate_override_load_once();
+    return ps4_flip_rate_effective(atomic_load(&g_guest_flip_rate), atomic_load(&g_guest_flip_rate_override));
 }
 
 void ps4_metal_screen_set_guest_flip_mode(int flip_mode) {
@@ -2096,7 +2119,7 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
         const uint64_t done = ps4_vblank_now_ns();
         const ps4_step_pacer before = g_pr.step_pacer;
         uint64_t due = ps4_step_pacer_plan(&g_pr.step_pacer, st->steps, done);
-        due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, atomic_load(&g_guest_flip_rate),
+        due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, effective_guest_flip_rate(),
                                  atomic_load(&g_guest_flip_mode));
         if (!in_time) { // a GPU that is that late: shown as soon as it is there, not held as well
             due = done;
@@ -2119,15 +2142,17 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
 // The plan on the guest's vblank timeline, or the display's.
 static double pace_vblank(void) {
     const ps4_display_info d = {(double)atomic_load(&g_pr.display_hz), atomic_load(&g_pr.display_variable)};
-    const int rate = atomic_load(&g_guest_flip_rate);
+    const int rate = effective_guest_flip_rate();
+    const int override_rate = atomic_load(&g_guest_flip_rate_override);
     if (g_pr.mode == PS4_PRESENT_VSYNC) {
         // logged when the display or the guest's flip rate changes which one paces
         static int s_paced_by = -1;
         const int by_display = ps4_display_paces_guest(d, rate);
         if (by_display != s_paced_by) {
             s_paced_by = by_display;
-            fprintf(stderr, "[metal-screen] guest flip rate %d paced by %s (display %.0f Hz%s)\n", rate,
-                    by_display ? "the display" : "the guest vblank timeline", d.hz, d.variable ? ", adaptive" : "");
+            fprintf(stderr, "[metal-screen] guest flip rate %d paced by %s (display %.0f Hz%s)%s\n", rate,
+                    by_display ? "the display" : "the guest vblank timeline", d.hz, d.variable ? ", adaptive" : "",
+                    override_rate >= 0 ? " [PS4_GNM_FORCE_FLIP_RATE override]" : "");
         }
     }
     const ps4_present_plan plan =
