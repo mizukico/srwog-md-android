@@ -89,6 +89,20 @@ static inline bool DepthCompatible(const Layout& sampled, const Layout& depth) {
     return true;
 }
 
+// G4 (W3143): selection rule for the depth lookups that filter by layout. `filtered` is the
+// newest layout-compatible covering depth, `covering` the newest covering depth under
+// bytes/extent alone (no layout filter; samples preference stays with the caller). If the
+// newest covering depth is newer than the filtered choice and its layout is incompatible, the
+// old compatible entry must not be used: the guest address was last written by a surface of a
+// different layout. A newer compatible entry is harmless even when its sample count differs.
+static inline bool DepthSelectionAllowed(bool has_filtered, uint64_t filtered_order,
+                                         bool has_covering, uint64_t covering_order,
+                                         bool covering_layout_ok) {
+    if (!has_filtered) return false;
+    if (has_covering && covering_order > filtered_order && !covering_layout_ok) return false;
+    return true;
+}
+
 } // namespace ps4gnm_texalias
 
 #endif // PS4_GNM_TEXALIAS_H

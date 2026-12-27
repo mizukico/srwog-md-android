@@ -214,15 +214,31 @@ int main() {
         Check(!cache.DepthHoldsImage(read), "a color surface written later");
         Check(cache.GetDepthTarget(depth) != nil && cache.DepthHoldsImage(read), "the depth target written again");
 
-        // An image at the stencil address of that depth target: its stencil plane only as an 8-bit
-        // image that fits. Hogwarts Legacy reuses the memory for 34x34 blocks of virtual texture
-        // pages, which read (stencil, 0, 0, 1) (lilac floor).
         ImageDesc plane = read;
         plane.address = 327680;
         plane.dfmt = DataFormat::Format8;
         plane.nfmt = NumberFormat::Uint;
         plane.pixel = GetPixelFormat(plane.dfmt, plane.nfmt);
         plane.tile_mode = depth.tile_mode;
+
+        // G4/G7: W3140 may keep two Depth entries at one address (different tile/pitch). A newer
+        // incompatible covering depth must block the older compatible one for color, stencil and
+        // true-depth T# lookups; restoring the compatible depth makes the reads valid again.
+        DepthTarget depth_b = depth;
+        depth_b.tile_mode = TileMode::Depth2DThin128; // only tile differs (pitch stays 64)
+        depth_b.pitch = 64;
+        Check(cache.GetDepthTarget(depth_b) != nil, "second same-address depth target");
+        Check(!cache.DepthHoldsImage(read), "older compatible depth after a newer incompatible depth");
+        Check(cache.FindDepthTargetForColorImage(read) == nil, "older color depth target after newer incompatible");
+        Check(cache.FindDepthTargetForDepthImage(262144, read) == nil, "older true-depth target after newer incompatible");
+        Check(!cache.StencilHoldsImage(plane, 262144), "older stencil depth after newer incompatible");
+        Check(cache.FindDepthTargetForStencilImage(plane, 262144) == nil, "older stencil target after newer incompatible");
+        Check(cache.GetDepthTarget(depth) != nil && cache.DepthHoldsImage(read), "restored depth layout for color");
+        Check(cache.FindDepthTargetForDepthImage(262144, read) != nil, "restored true-depth layout");
+
+        // An image at the stencil address of that depth target: its stencil plane only as an 8-bit
+        // image that fits. Hogwarts Legacy reuses the memory for 34x34 blocks of virtual texture
+        // pages, which read (stencil, 0, 0, 1) (lilac floor).
         Check(cache.StencilHoldsImage(plane, 262144), "an 8-bit read of the stencil plane");
         ImageDesc plane_tile = plane;
         plane_tile.tile_mode = TileMode::DisplayLinearAligned;
@@ -307,6 +323,86 @@ int main() {
         Check(first != nil && first.pixelFormat == MTLPixelFormatR32Uint, "storage image for atomics");
         cache.EnsureColorTargetUsage(atomics, true);
         Check(cache.GetStorageTexture(atomics) == first, "the storage image is kept");
+
+        // G2/G3: same-size same-format Color target with another tile/pitch must not be reused as
+        // a storage image or as a render target after a later layout switch. The 256x256 target
+        // is large enough that its initial Metal usage has no ShaderWrite (so the Ensure branch
+        // changing it would be observable).
+        ColorTarget g2_target;
+        g2_target.bound = g2_target.enabled = true;
+        g2_target.address = 0x80000;
+        g2_target.pitch = g2_target.height = 256;
+        g2_target.slice_bytes = 256 * 256 * 4;
+        g2_target.num_slices = 1;
+        g2_target.bpp = 32;
+        g2_target.dfmt = DataFormat::Format8_8_8_8;
+        g2_target.nfmt = NumberFormat::Unorm;
+        g2_target.mtl_format = MTLPixelFormatRGBA8Unorm;
+        g2_target.tile_mode = TileMode::DisplayLinearAligned;
+        id<MTLTexture> g2_color = cache.GetColorTarget(g2_target, false);
+        Check(g2_color != nil && !(g2_color.usage & MTLTextureUsageShaderWrite), "large color target baseline");
+        ImageDesc g2_storage = read;
+        g2_storage.address = g2_target.address;
+        g2_storage.width = g2_storage.height = g2_storage.pitch = 256;
+        g2_storage.depth = 1;
+        g2_storage.type = ImageType::Color2D;
+        g2_storage.mtl_texture_type = MTLTextureType2D;
+        g2_storage.tile_mode = TileMode::Thin2DThin;
+        cache.EnsureColorTargetUsage(g2_storage, true);
+        Check(!(g2_color.usage & MTLTextureUsageShaderWrite),
+              "G2 EnsureColorTargetUsage upgraded a different-layout target");
+        id<MTLTexture> g2_stored = cache.GetStorageTexture(g2_storage);
+        Check(g2_stored != nil && g2_stored != g2_color,
+              "G2 storage target reused a same-size different-layout Color target");
+        Check(cache.GetColorTarget(g2_target, false) == g2_color, "G2 original Color target changed");
+
+        // G3 direct: a same-address same-size/format/samples ColorTarget with a different tile
+        // must allocate a second entry instead of reusing the old Metal texture under stale surf.
+        ColorTarget g3_a = g2_target;
+        g3_a.address = 0xD0000;
+        g3_a.pitch = g3_a.height = 128;
+        g3_a.slice_bytes = 128 * 128 * 4;
+        g3_a.tile_mode = TileMode::DisplayLinearAligned;
+        id<MTLTexture> g3_a_tex = cache.GetColorTarget(g3_a, false);
+        ColorTarget g3_b = g3_a;
+        g3_b.tile_mode = TileMode::Thin2DThin;
+        id<MTLTexture> g3_b_tex = cache.GetColorTarget(g3_b, false);
+        Check(g3_a_tex != nil && g3_b_tex != nil && g3_b_tex != g3_a_tex,
+              "G3 ordinary reuse accepted a same-size ColorTarget with another tile");
+        Check(cache.GetColorTarget(g3_a, false) == g3_a_tex,
+              "G3 original ColorTarget lost after the layout switch");
+        ImageDesc g1_img = read;
+        g1_img.address = g3_a.address;
+        g1_img.width = g1_img.height = g1_img.pitch = 128;
+        g1_img.depth = 1;
+        g1_img.num_levels = 1;
+        g1_img.last_level = 0;
+        g1_img.num_layers = g1_img.layout_layers = 1;
+        g1_img.num_samples = 1;
+        g1_img.type = ImageType::Color2D;
+        g1_img.mtl_texture_type = MTLTextureType2D;
+        g1_img.tile_mode = TileMode::DisplayLinearAligned;
+        const SurfaceDesc g1_sd = g1_img.ToSurfaceDesc();
+        const ps4gnm_texalias::Layout g1_layout{
+            (uint32_t)g1_sd.tile_mode, g1_sd.pitch, g1_sd.height, g1_sd.depth, g1_sd.bank_swizzle,
+            g1_sd.alt_tile, g1_sd.is_pow2, g1_sd.is_block, g1_sd.layers, g1_img.num_layers};
+        Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, g1_img.pixel.mtl_format, g1_layout) == g3_a_tex,
+              "G1 layout-filtered Color lookup rejected the exact target");
+        Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, (uint32_t)MTLPixelFormatRGBA8Unorm_sRGB,
+                                            g1_layout) == g3_a_tex,
+              "G1 sRGB/linear twin format must still view the same target");
+        Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, (uint32_t)MTLPixelFormatBGRA8Unorm,
+                                            g1_layout) == nil,
+              "G1 unrelated pixel format must not alias");
+        g1_img.tile_mode = TileMode::Thin2DThin;
+        const SurfaceDesc g1_sd2 = g1_img.ToSurfaceDesc();
+        const ps4gnm_texalias::Layout g1_layout2{
+            (uint32_t)g1_sd2.tile_mode, g1_sd2.pitch, g1_sd2.height, g1_sd2.depth, g1_sd2.bank_swizzle,
+            g1_sd2.alt_tile, g1_sd2.is_pow2, g1_sd2.is_block, g1_sd2.layers, g1_img.num_layers};
+        Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, g1_img.pixel.mtl_format, g1_layout2) == g3_b_tex,
+              "G1 layout-filtered Color lookup did not select the matching later tile");
+        Check(cache.FindColorTargetForImage(g1_img.address, 128, 128, g1_img.pixel.mtl_format, g1_layout) == g3_a_tex,
+              "G1 old layout lookup must still find the old target");
 
         // The color target a DCC T# describes: Hogwarts Legacy's minimap (282x282, pitch 384, BGRA8),
         // cleared through its DCC memory and sampled without ever being drawn to.

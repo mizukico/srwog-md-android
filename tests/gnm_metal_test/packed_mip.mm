@@ -73,6 +73,10 @@ int main() {
                 Check(cache.FindPackedMipTargets(image, sources) == 0, "incomplete chain accepted");
         }
         Check(cache.FindPackedMipTargets(image, sources, addresses) == layout.num_mips, "packed chain not found");
+        auto wrong_tile = image;
+        wrong_tile.tile_mode = TileMode::Thin2DThin; // targets were made with Thin1DThin
+        Check(cache.FindPackedMipTargets(wrong_tile, sources) == 0,
+              "G10: Thin2DThin accepted targets with another tile/layout");
         auto other = image;
         other.pitch *= 2;
         Check(cache.FindPackedMipTargets(other, sources) == 0, "incompatible pitch accepted");

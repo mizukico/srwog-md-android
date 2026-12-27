@@ -2417,14 +2417,12 @@ void OcclBeforeDraw(uint32_t count_control);
 id<MTLTexture> DepthTargetFor(uint64_t address, const ImageDesc& img);
 id<MTLTexture> DepthTargetAsColor(const ImageDesc& img);
 id<MTLTexture> MipChainFor(ImageDesc& img, bool encode);
+static id<MTLTexture> ColorTargetForImage(const ImageDesc& img);
 // A multisampled color target with the samples in the guest's order (the copy of one whose passes had
 // a PassKey::sample_order); others unchanged.
 id<MTLTexture> SampleOrderCopy(id<MTLTexture> t, bool encode);
 id<MTLTexture> EqaaTwin(id<MTLTexture> t, uint32_t samples);
 void EqaaCopy(id<MTLTexture> src, id<MTLTexture> dst, uint32_t sample_order);
-// The color target at `address` for a level of `w` x `h`: the last written one of that size, else
-// the last written one.
-id<MTLTexture> ColorTargetFor(uint64_t address, uint32_t w, uint32_t h);
 // The Depth32Float_Stencil8 depth target whose stencil plane `img` (an 8-bit image at the stencil
 // address of a known depth surface, stencil_to_z) reads; nil if none.
 id<MTLTexture> StencilPlaneDepth(const ImageDesc& img);
@@ -5050,7 +5048,7 @@ void NoteImage(Stage st, uint32_t index, const ImageDesc& img, bool storage, boo
     id<MTLTexture> mips[kMaxMips];
     uint32_t nmips = 0;
     if (!storage && !depth_image && !ids.empty() && !S.tex->FindDepthTarget(img.address)) {
-        id<MTLTexture> base = img.pixel.compressed ? nil : ColorTargetFor(img.address, img.width, img.height);
+        id<MTLTexture> base = ColorTargetForImage(img);
         nmips = MipChainSources(img, base, mips);
     }
     for (uint32_t m = 1; m < nmips; ++m) {
@@ -6705,8 +6703,7 @@ uint64_t MipChainKey(const ImageDesc& img, uint32_t first_slice, uint32_t slices
 }
 
 id<MTLTexture> DepthTargetFor(uint64_t address, const ImageDesc& img) {
-    id<MTLTexture> t = S.tex->FindDepthTarget(address, img.num_samples);
-    return t ? t : S.tex->FindDepthTarget(address);
+    return S.tex->FindDepthTargetForDepthImage(address, img);
 }
 
 // The depth target a color image of `img` reads.
@@ -6721,9 +6718,34 @@ id<MTLTexture> StencilPlaneDepth(const ImageDesc& img) {
     return dt && dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? dt : nil;
 }
 
-id<MTLTexture> ColorTargetFor(uint64_t address, uint32_t w, uint32_t h) {
-    id<MTLTexture> t = S.tex->FindColorTarget(address, w, h);
-    return t ? t : S.tex->FindColorTarget(address);
+// G1: a mip chain must not bypass GetTextureImpl's layout gate through a width/height-only
+// ColorTargetFor lookup. These helpers ask TextureCache for a target with the sampled layout
+// (tile/pitch/alt/bank/POW2PAD/no block), exact extent and a format equal to the T# format or
+// its sRGB/linear twin. No arbitrary-size/layout fallback.
+static ps4gnm_texalias::Layout ColorAliasLayout(const SurfaceDesc& sd, uint32_t logical_layers) {
+    return {(uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
+            sd.is_pow2, sd.is_block, sd.layers, logical_layers};
+}
+
+static id<MTLTexture> ColorTargetForImage(const ImageDesc& img) {
+    if (img.pixel.compressed) return nil;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout = ColorAliasLayout(sd, img.num_layers);
+    return S.tex->FindColorTargetForImage(img.address, img.width, img.height, img.pixel.mtl_format,
+                                         sampled_layout);
+}
+
+// A per-mip target is a separately rendered level at its own address; its expected row pitch and
+// height come from the mip's SurfaceLayout (already incorporating POW2PAD when that layout is
+// used). is_pow2 is false here because the expected padded pitch/height are explicit; alt/bank
+// come from the T# and must match the target (same Compatible rule as level 0).
+static id<MTLTexture> ColorTargetForMip(const ImageDesc& img, const SurfaceDesc& sd, const SurfaceLayout& layout,
+                                        uint32_t m, uint64_t address, uint32_t w, uint32_t h) {
+    const MipLayout& ml = layout.mips[m];
+    const ps4gnm_texalias::Layout sampled_layout{
+        (uint32_t)sd.tile_mode, ml.pitch, ml.height, 1, sd.bank_swizzle, sd.alt_tile,
+        false, sd.is_block, ml.slices, std::max(1u, img.num_layers)};
+    return S.tex->FindColorTargetForImage(address, w, h, img.pixel.mtl_format, sampled_layout);
 }
 
 // Whether `img` is assembled although it has one level: it declares more layers than its render
@@ -6743,12 +6765,14 @@ uint32_t MipChainSources(const ImageDesc& img, id<MTLTexture> base, __strong id<
     if (img.mtl_texture_type == MTLTextureType3D) return S.tex->FindVolumeMips(img, srcs, addrs);
     if (!IsMipChainType(img.mtl_texture_type) || (img.num_levels < 2 && !IsPartialArray(img, base))) return 0;
     if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height) return 0;
+    if (!ColorMtlFormatCompatible((uint32_t)base.pixelFormat, img.pixel.mtl_format)) return 0;
+    const SurfaceDesc sd = img.ToSurfaceDesc();
     SurfaceLayout layout;
-    if (!ComputeSurfaceLayout(img.ToSurfaceDesc(), &layout)) return 0;
+    if (!ComputeSurfaceLayout(sd, &layout)) return 0;
     SurfaceLayout unpadded_layout{};
     bool have_unpadded = false;
     if (img.layout_layers != img.num_layers) {
-        SurfaceDesc usd = img.ToSurfaceDesc();
+        SurfaceDesc usd = sd;
         usd.layers = img.num_layers;
         have_unpadded = ComputeSurfaceLayout(usd, &unpadded_layout);
     }
@@ -6758,10 +6782,10 @@ uint32_t MipChainSources(const ImageDesc& img, id<MTLTexture> base, __strong id<
     for (uint32_t m = 1; m < levels; ++m) {
         const uint32_t mw = std::max(1u, img.width >> m), mh = std::max(1u, img.height >> m);
         uint64_t maddr = img.address + layout.mips[m].offset;
-        id<MTLTexture> st = ColorTargetFor(maddr, mw, mh);
+        id<MTLTexture> st = ColorTargetForMip(img, sd, layout, m, maddr, mw, mh);
         if (!st && have_unpadded && m < unpadded_layout.num_mips) {
             const uint64_t uaddr = img.address + unpadded_layout.mips[m].offset;
-            if (id<MTLTexture> ust = ColorTargetFor(uaddr, mw, mh)) {
+            if (id<MTLTexture> ust = ColorTargetForMip(img, sd, unpadded_layout, m, uaddr, mw, mh)) {
                 st = ust;
                 maddr = uaddr;
             }
@@ -6857,9 +6881,13 @@ id<MTLTexture> MipChainFor(ImageDesc& img, bool encode) {
         if (!S.tex->FindVolumeMips(img, chain)) return nil;
         base = chain[0];
     } else if (!packed) {
-        base = ColorTargetFor(img.address, img.width, img.height);
+        base = ColorTargetForImage(img);
         if (!base || base.sampleCount > 1 || base.width != img.width || base.height != img.height)
             return nil;
+        // SingleMipTarget has always required the exact format; the full-chain path uses the
+        // base's pixelFormat for fmt, so enforce the same (or the documented sRGB/linear twin
+        // view relationship, whose encoded bytes are identical) before assembling anything.
+        if (!ColorMtlFormatCompatible((uint32_t)base.pixelFormat, img.pixel.mtl_format)) return nil;
         if (img.num_levels < 2 && !IsPartialArray(img, base)) return nil;
     }
     // Cube shaders use 2D face arrays; assemble only the faces (or array layers) the T# can see.
@@ -7112,7 +7140,7 @@ void PrepareDepthCompanions(const Shader* s, const std::vector<uint32_t>& flat) 
         if (!staged || !staged->valid) continue;
         const ImageDesc& img = *staged;
         if (s->imgs[i].is_depth) {
-            if (!S.tex->FindDepthTarget(img.address)) DepthFromMemory(img, true);
+            if (!S.tex->FindDepthTargetForDepthImage(img.address, img)) DepthFromMemory(img, true);
             continue;
         }
         if (id<MTLTexture> dt = DepthTargetAsColor(img)) {

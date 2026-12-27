@@ -41,6 +41,7 @@
 
 #include "ps4_gnm_membudget.h"
 #include "ps4_gnm_capture.h"
+#include "ps4_gnm_texalias.h"
 
 namespace ps4gnm {
 
@@ -50,6 +51,9 @@ namespace ps4gnm {
 
 // Keep encoded texels intact when copying a level between UNORM and sRGB views.
 id<MTLTexture> MipCopySourceView(id<MTLTexture> src, MTLPixelFormat format, uint32_t array_slices = 0);
+// A sampled T# may view a target whose pixel format is the T#'s format or its sRGB/linear twin
+// (same encoded bytes). Other format differences must not alias.
+bool ColorMtlFormatCompatible(uint32_t target_format, uint32_t sampled_format);
 
 // Table 8.13 Data and Image Formats [Sea Islands Series Instruction Set Architecture]
 // (CB_COLORn_INFO.FORMAT uses the same numbering for the color formats.)
@@ -932,6 +936,13 @@ public:
     // Color target at an address with the given size (several surfaces of different sizes can
     // share an address over time); nil if none matches.
     id<MTLTexture> FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const;
+    // Layout- and format-filtered lookup for a sampled image/mip: exact texture extent, format
+    // equal to sampled_mtl_format or its sRGB/linear twin, and ps4gnm_texalias::Compatible
+    // between sampled_layout and the target's surface. Never falls back to an arbitrary/other
+    // sized Color target. Used by mip-chain assembly (G1) instead of the address/size-only lookup.
+    id<MTLTexture> FindColorTargetForImage(uint64_t address, uint32_t width, uint32_t height,
+                                           uint32_t sampled_mtl_format,
+                                           const ps4gnm_texalias::Layout& sampled_layout) const;
     // Find a volume's mip chain stored level by level, one 3D texture each: the number of levels, or
     // zero when a level is missing or another surface was written over it since.
     uint32_t FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
@@ -950,6 +961,10 @@ public:
     // Unlike FindDepthTarget, never returns a covering-but-layout-incompatible depth surface.
     id<MTLTexture> FindDepthTargetForColorImage(const ImageDesc& img) const;
     id<MTLTexture> FindDepthTargetForStencilImage(const ImageDesc& img, uint64_t z_address) const;
+    // A true depth T# (ib.is_depth) lookup: only depth entries whose surface layout is compatible
+    // with img; samples preference is the old first-exact-then-any order. Never returns an
+    // incompatible old entry when a newer covering depth exists (G4/G7).
+    id<MTLTexture> FindDepthTargetForDepthImage(uint64_t address, const ImageDesc& img) const;
     // Whether the depth target at the image's address is what a color read of it finds: the texel
     // size and extent fit, and no color surface there that fits was written later. Otherwise the
     // memory was a depth surface once and holds something else now (a streamed texture).

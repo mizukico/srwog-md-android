@@ -3792,6 +3792,10 @@ static MTLPixelFormat SrgbTwinFormat(MTLPixelFormat f) {
     }
 }
 
+bool ColorMtlFormatCompatible(uint32_t target_format, uint32_t sampled_format) {
+    return target_format == sampled_format || (uint32_t)SrgbTwinFormat((MTLPixelFormat)target_format) == sampled_format;
+}
+
 id<MTLTexture> MipCopySourceView(id<MTLTexture> src, MTLPixelFormat format, uint32_t array_slices) {
     if (!src || (src.pixelFormat != format && SrgbTwinFormat(src.pixelFormat) != format)) return nil;
     if (array_slices)
@@ -3869,13 +3873,24 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
                           img.mtl_texture_type == MTLTextureTypeCube ||
                           img.mtl_texture_type == MTLTextureTypeCubeArray;
     const uint32_t layers = is3d ? 1 : (is_array ? std::max(1u, img.num_layers) : 1u);
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout{
+        (uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
+        sd.is_pow2, sd.is_block, sd.layers, img.num_layers};
     if (is_storage) {
         TimedLock lk(mutex_);
         const auto holds = [&](const Entry* c) {
             if (is3d != (c->tex_type == MTLTextureType3D)) return false;
             if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
-            return c->samples == 1 && GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block &&
-                   c->width >= width && c->height >= height && c->layers >= layers;
+            if (!(c->samples == 1 &&
+                  GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block &&
+                  c->width >= width && c->height >= height && c->layers >= layers))
+                return false;
+            const ps4gnm_texalias::Layout color_layout{
+                (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+                c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+                c->surf.layers, c->surf.layers};
+            return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
         };
         if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
             MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
@@ -3885,7 +3900,6 @@ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage)
         }
         return;
     }
-    const SurfaceDesc sd = img.ToSurfaceDesc();
     if (sd.bpp == 0) return;
     SurfaceLayout image_layout{};
     if (!ComputeSurfaceLayout(sd, &image_layout)) return;
@@ -4429,7 +4443,15 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
                           e->dfmt == cb.dfmt && e->cb_swizzle == cb.swizzle &&
                           e->surf.tile_mode == surface.tile_mode && e->surf.pitch == surface.pitch &&
                           e->surf.alt_tile == surface.alt_tile;
-        if (e->kind == Entry::Color && (e->mtl_format == cb.mtl_format || twin) && e->width == w &&
+        // Ordinary reuse needs the complete surface identity: the old condition only checked
+        // mtl_format/size/samples, so a same-address same-size target that changed tile, pitch,
+        // alt/bank or CB swizzle kept the old Metal texture (and its old surf/layout) underneath.
+        const bool same_surface = e->kind == Entry::Color && e->mtl_format == cb.mtl_format &&
+                                  e->dfmt == cb.dfmt && e->nfmt == cb.nfmt && e->cb_swizzle == cb.swizzle &&
+                                  e->surf.tile_mode == surface.tile_mode && e->surf.pitch == surface.pitch &&
+                                  e->surf.alt_tile == surface.alt_tile &&
+                                  e->surf.bank_swizzle == surface.bank_swizzle;
+        if (e->kind == Entry::Color && (same_surface || twin) && e->width == w &&
             e->height == h && e->samples == cb.num_samples) {
             if (e->layers < layers && cb.num_samples == 1) {
                 MTLTextureDescriptor* td = [MTLTextureDescriptor new];
@@ -4734,6 +4756,22 @@ id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, u
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
+id<MTLTexture> TextureCache::FindColorTargetForImage(uint64_t address, uint32_t width, uint32_t height,
+                                                     uint32_t sampled_mtl_format,
+                                                     const ps4gnm_texalias::Layout& sampled_layout) const {
+    TimedLock lk(mutex_);
+    const Entry* e = LastWrittenLocked(address, Entry::Color, [&](const Entry* c) {
+        if (c->tex.width != width || c->tex.height != height) return false;
+        if (!ColorMtlFormatCompatible(c->mtl_format, sampled_mtl_format)) return false;
+        const ps4gnm_texalias::Layout color_layout{
+            (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+            c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+            c->surf.layers, c->surf.layers};
+        return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
+    });
+    return e ? (TouchLocked(e), e->tex) : nil;
+}
+
 uint32_t TextureCache::FindVolumeMips(const ImageDesc& img, __strong id<MTLTexture> (&srcs)[kMaxMips],
                                       uint64_t* addrs) const {
     if (img.mtl_texture_type != MTLTextureType3D || img.pixel.compressed || img.num_levels < 2 ||
@@ -4783,9 +4821,13 @@ uint32_t TextureCache::FindPackedMipTargets(const ImageDesc& img, __strong id<MT
         for (; n < layout.num_mips && n < kMaxMips; ++n) {
             const uint64_t addr = img.address + layout.mips[n].offset;
             const Entry* e = latest(addr);
+            const MipLayout& level = layout.mips[n];
             if (!e || e->mtl_format != format || !e->write_order || e->tex_type != MTLTextureType2D ||
                 e->samples != 1 || e->width != (std::max(1u,img.width >> n)+3)/4 ||
-                e->height != (std::max(1u,img.height >> n)+3)/4) break;
+                e->height != (std::max(1u,img.height >> n)+3)/4 || e->levels != 1 ||
+                e->surf.tile_mode != sd.tile_mode || !(e->cb_swizzle == CompMapping{}) ||
+                e->layout.mips[0].pitch != level.pitch ||
+                e->layout.mips[0].height != level.height || e->size != level.size) break;
             TouchLocked(e);
             srcs[n] = e->tex;
             if (addrs) addrs[n] = addr;
@@ -4883,29 +4925,33 @@ bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
         const auto layout_ok = [&](const Entry* c) {
             return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
         };
+        // G4: the newest covering depth (bytes/extent only, any layout) is the authority. A
+        // newer incompatible Depth B must not silently fall back to an older compatible A.
+        const Entry* covering = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
+            return bytes_ok(c) && extent(c);
+        });
         const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
             return bytes_ok(c) && extent(c) && layout_ok(c);
         });
         const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
             return GetPixelFormat(e->dfmt, e->nfmt).bytes_per_block == img.pixel.bytes_per_block && extent(e);
         });
-        if (d) {
+        if (ps4gnm_texalias::DepthSelectionAllowed(d != nullptr, d ? d->write_order : 0, covering != nullptr,
+                                                   covering ? covering->write_order : 0,
+                                                   covering != nullptr && layout_ok(covering))) {
             result = !c || c->write_order <= d->write_order;
         } else {
             // The new layout filter refused every covering depth candidate. Log once per address
             // only if the old bytes/extent-only test would have hit one and no newer/same Color
             // target would have hidden it (the W3140 2607 red-block case).
-            const Entry* old = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* e) {
-                return bytes_ok(e) && extent(e);
-            });
-            if (old && (!c || c->write_order <= old->write_order) && !layout_ok(old) &&
+            if (covering && (!c || c->write_order <= covering->write_order) && !layout_ok(covering) &&
                 depth_layout_reject_logged_.insert(img.address).second) {
                 log_reject = true;
-                log_w = old->width;
-                log_h = old->height;
-                log_fmt = old->mtl_format;
-                log_pitch = old->surf.pitch;
-                log_tile = (uint32_t)old->surf.tile_mode;
+                log_w = covering->width;
+                log_h = covering->height;
+                log_fmt = covering->mtl_format;
+                log_pitch = covering->surf.pitch;
+                log_tile = (uint32_t)covering->surf.tile_mode;
             }
         }
     }
@@ -4928,10 +4974,14 @@ bool TextureCache::StencilHoldsImage(const ImageDesc& img, uint64_t z_address) c
     const auto layout_ok = [&](const Entry* c) {
         return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
     };
+    const Entry* covering = LastWrittenLocked(z_address, Entry::Depth, extent);
     const Entry* d = LastWrittenLocked(z_address, Entry::Depth, [&](const Entry* c) {
         return extent(c) && layout_ok(c);
     });
-    if (!d) return false;
+    if (!ps4gnm_texalias::DepthSelectionAllowed(d != nullptr, d ? d->write_order : 0, covering != nullptr,
+                                                covering ? covering->write_order : 0,
+                                                covering != nullptr && layout_ok(covering)))
+        return false;
     const Entry* c = LastWrittenLocked(img.address, Entry::Color, [&](const Entry* e) {
         // a storage image over the whole plane is copied into the stencil (SyncStorageToStencil)
         if (e->mtl_format == MTLPixelFormatR8Uint && e->width == d->width && e->height == d->height) return false;
@@ -4953,9 +5003,17 @@ id<MTLTexture> TextureCache::FindDepthTargetForColorImage(const ImageDesc& img) 
         const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
         return bytes == img.pixel.bytes_per_block && extent(c) && layout_ok(c);
     };
+    const Entry* covering = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
+        const uint32_t bytes = c->mtl_format == MTLPixelFormatDepth16Unorm ? 2 : 4;
+        return bytes == img.pixel.bytes_per_block && extent(c);
+    });
     const Entry* e = LastWrittenLocked(img.address, Entry::Depth,
                                        [&](const Entry* c) { return valid(c) && c->tex.sampleCount == std::max(1u, img.num_samples); });
     if (!e) e = LastWrittenLocked(img.address, Entry::Depth, valid);
+    if (!ps4gnm_texalias::DepthSelectionAllowed(e != nullptr, e ? e->write_order : 0, covering != nullptr,
+                                                covering ? covering->write_order : 0,
+                                                covering != nullptr && layout_ok(covering)))
+        return nil;
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
@@ -4968,9 +5026,36 @@ id<MTLTexture> TextureCache::FindDepthTargetForStencilImage(const ImageDesc& img
     const auto layout_ok = [&](const Entry* c) {
         return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
     };
+    const Entry* covering = LastWrittenLocked(z_address, Entry::Depth, extent);
     const Entry* e = LastWrittenLocked(z_address, Entry::Depth, [&](const Entry* c) {
         return extent(c) && layout_ok(c);
     });
+    if (!ps4gnm_texalias::DepthSelectionAllowed(e != nullptr, e ? e->write_order : 0, covering != nullptr,
+                                                covering ? covering->write_order : 0,
+                                                covering != nullptr && layout_ok(covering)))
+        return nil;
+    return e ? (TouchLocked(e), e->tex) : nil;
+}
+
+id<MTLTexture> TextureCache::FindDepthTargetForDepthImage(uint64_t address, const ImageDesc& img) const {
+    TimedLock lk(mutex_);
+    const SurfaceDesc sd = img.ToSurfaceDesc();
+    const ps4gnm_texalias::Layout sampled_layout = DepthAliasSampledLayout(sd, img.num_layers);
+    const auto layout_ok = [&](const Entry* c) {
+        return ps4gnm_texalias::DepthCompatible(sampled_layout, DepthAliasTargetLayout(c->surf));
+    };
+    // G7: a true depth T# must describe the same depth surface layout. Keep the old
+    // first-exact-samples-then-any preference, but among layout-compatible entries only; G4
+    // still blocks an older compatible entry when a newer covering depth has another layout.
+    const Entry* covering = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
+    const Entry* e = LastWrittenLocked(address, Entry::Depth, [&](const Entry* c) {
+        return layout_ok(c) && c->tex.sampleCount == std::max(1u, img.num_samples);
+    });
+    if (!e) e = LastWrittenLocked(address, Entry::Depth, layout_ok);
+    if (!ps4gnm_texalias::DepthSelectionAllowed(e != nullptr, e ? e->write_order : 0, covering != nullptr,
+                                                covering ? covering->write_order : 0,
+                                                covering != nullptr && layout_ok(covering)))
+        return nil;
     return e ? (TouchLocked(e), e->tex) : nil;
 }
 
@@ -5512,12 +5597,22 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
                           img.mtl_texture_type == MTLTextureTypeCube ||
                           img.mtl_texture_type == MTLTextureTypeCubeArray;
     const uint32_t layers = is_array ? std::max(1u, img.num_layers) : 1u;
+    const ps4gnm_texalias::Layout sampled_layout{
+        (uint32_t)sd.tile_mode, sd.pitch, sd.height, sd.depth, sd.bank_swizzle, sd.alt_tile,
+        sd.is_pow2, sd.is_block, sd.layers, img.num_layers};
     // of several surfaces that hold the image, the last written (LastWrittenLocked)
     const auto holds = [&](const Entry* c) {
         if (is3d != (c->tex_type == MTLTextureType3D)) return false;
         if (is3d && (c->width != width || c->height != height || c->depth != depth)) return false;
-        return c->samples == 1 && GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block &&
-               c->width == width && c->height == height && c->layers >= layers; // exact: another size is another surface
+        if (!(c->samples == 1 &&
+              GetPixelFormat(c->dfmt, c->nfmt).bytes_per_block == img.pixel.bytes_per_block &&
+              c->width == width && c->height == height && c->layers >= layers)) // exact size is another surface
+            return false;
+        const ps4gnm_texalias::Layout color_layout{
+            (uint32_t)c->surf.tile_mode, c->surf.pitch, c->surf.height, c->surf.depth,
+            c->surf.bank_swizzle, c->surf.alt_tile, c->surf.is_pow2, c->surf.is_block,
+            c->surf.layers, c->surf.layers};
+        return ps4gnm_texalias::Compatible(sampled_layout, color_layout);
     };
     if (Entry* e = LastWrittenLocked(img.address, Entry::Color, holds)) {
         MTLTextureUsage needed = MTLTextureUsageShaderWrite | AtomicUsage(e->mtl_format);
