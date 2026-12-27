@@ -3,6 +3,7 @@
 #include "../pkg/runtime/modules/libSceVideoOut/ps4_flip_rate_override.h"
 #include "../pkg/runtime/modules/libSceVideoOut/ps4_present_limit.h"
 
+#include <cmath>
 #include <cstdio>
 
 static int checks = 0, failures = 0;
@@ -107,6 +108,39 @@ int main() {
     CHECK(legacy_default_admits_all);
     CHECK(ps4_runtime_limit_override_for_fps(30) == 1);
     CHECK(ps4_runtime_limit_fps_for_override(1) == 30); // exactly 30, never 15
+
+    // W3213: runtime limits are wall-clock targets; "original" follows the guest and speed.
+    // speed 1/2/3 x base rate 0/1/2 x {original, runtime limit}. The vblank clock currently
+    // clamps at 2x; the policy is generic and 3 is the future mode.
+    const int speeds[] = {1, 2, 3};
+    const int rates[] = {0, 1, 2};
+    for (int speed : speeds) {
+        for (int rate : rates) {
+            const int base = rate + 1;
+            CHECK(ps4_flip_guest_divider_for_speed(rate, speed, false) == base);
+            CHECK(ps4_flip_guest_divider_for_speed(rate, speed, true) == base * speed);
+            CHECK(std::fabs(ps4_flip_wall_period_for_speed(rate, speed, false) - base / (60.0 * speed)) < 1e-12);
+            CHECK(std::fabs(ps4_flip_wall_period_for_speed(rate, speed, true) - base / 60.0) < 1e-12);
+            // The wall period is always the guest divider / (60 * speed).
+            CHECK(std::fabs(ps4_flip_wall_period_for_speed(rate, speed, true) -
+                            ps4_flip_guest_divider_for_speed(rate, speed, true) / (60.0 * speed)) < 1e-12);
+            CHECK(std::fabs(ps4_flip_wall_period_for_speed(rate, speed, false) -
+                            ps4_flip_guest_divider_for_speed(rate, speed, false) / (60.0 * speed)) < 1e-12);
+        }
+    }
+    // Specific reported regression and future cases.
+    CHECK(ps4_flip_guest_divider_for_speed(1, 2, true) == 4);  // speed 2 + limit 30 -> 4 guest ticks
+    CHECK(std::fabs(ps4_flip_wall_period_for_speed(1, 2, true) - 1.0 / 30.0) < 1e-12);
+    CHECK(ps4_flip_guest_divider_for_speed(0, 2, true) == 2);  // speed 2 + limit 60 -> 60 wall fps
+    CHECK(std::fabs(ps4_flip_wall_period_for_speed(0, 2, true) - 1.0 / 60.0) < 1e-12);
+    CHECK(ps4_flip_guest_divider_for_speed(2, 3, true) == 9);  // future speed 3 + 20 Hz diagnostic
+    CHECK(std::fabs(ps4_flip_wall_period_for_speed(2, 3, true) - 1.0 / 20.0) < 1e-12);
+    CHECK(ps4_flip_guest_divider_for_speed(0, 3, false) == 1);   // original speed 3, guest 60 Hz
+    CHECK(std::fabs(ps4_flip_wall_period_for_speed(0, 3, false) - 1.0 / 180.0) < 1e-12);
+    // speed <= 0 / invalid rate clamp to the safe 1x / 60 Hz divider.
+    CHECK(ps4_flip_guest_divider_for_speed(0, 0, true) == 1);
+    CHECK(ps4_flip_guest_divider_for_speed(99, 2, true) == 2);
+    CHECK(std::fabs(ps4_flip_wall_period_for_speed(99, 2, false) - 1.0 / 120.0) < 1e-12);
 
     if (failures) {
         std::printf("flip_rate_override_test: %d checks, %d FAILED\n", checks, failures);

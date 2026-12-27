@@ -5,11 +5,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "ps4_present_queue.h"
+#include "ps4_flip_rate_override.h"
 #include "ps4_vblank_clock.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_MSG(c, ...) do { if (!(c)) { fails++; fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
 enum { MS = 1000000 };
 static const ps4_display_info kPro = {120, true}; // adaptive 120 Hz: the guest timeline paces
@@ -275,6 +278,190 @@ static void test_scene_change(void) {
     CHECK(PS4_STEP_HOLD_NS < 2 * 1000000000ull / 60);
 }
 
+// W3213: runtime limit = wall-clock target under the guest-time speed warp.
+// The presenter is simulated on a wall timeline: guest time = wall*speed, the pacer returns
+// guest-timeline deadlines, and the display shows at its wall refresh grid. Frame ready/encode
+// and three drawables are modeled as in videoout_pacing. We check the settled average and
+// maximum wall intervals for fixed 60/120 Hz and adaptive 120 Hz displays.
+enum { kSpeedEpoch = 1000, kSpeedFrames = 300, kSpeedSkip = 12 };
+static const double kSpeedEncodeS = 0.0007, kSpeedCpuS = 0.0002;
+typedef struct { double hz; bool variable; double phase_s; } SpeedDisplay;
+
+static uint64_t speed_guest_ns(double wall_s, int speed) {
+    return (uint64_t)kSpeedEpoch * 1000000000ull + (uint64_t)llround(wall_s * speed * 1e9);
+}
+
+static double speed_shown_at(const SpeedDisplay *d, double ready, double prev, double min_duration) {
+    const double refresh = 1.0 / d->hz;
+    double t = ready;
+    if (prev >= 0.0) {
+        t = fmax(t, prev + min_duration);
+        t = fmax(t, prev + refresh * (d->variable ? 1.0 : 0.5)); // FIFO: one refresh after prev on a fixed grid
+    }
+    if (d->variable) return t;
+    return d->phase_s + ceil((t - d->phase_s) / refresh - 1e-9) * refresh;
+}
+
+typedef struct { double avg_fps, mean_s, max_s; } SpeedResult;
+
+static SpeedResult simulate_speed_runtime(const SpeedDisplay *d, int speed, int guest_flip_rate,
+                                          bool runtime_limited, double start_s) {
+    double shown[kSpeedFrames];
+    ps4_flip_pacer p;
+    ps4_flip_pacer_init(&p, (uint64_t)kSpeedEpoch * 1000000000ull);
+    const ps4_display_info info = {d->hz, d->variable};
+    double now = start_s, prev = -1.0;
+    for (int i = 0; i < kSpeedFrames; i++) {
+        if (i >= 2) now = fmax(now, shown[i - 2]); // three drawables
+        const uint64_t guest_now = speed_guest_ns(now, speed);
+        const ps4_present_plan plan = ps4_flip_pacer_plan_speed(
+            &p, PS4_PRESENT_VSYNC, guest_flip_rate, PS4_FLIP_MODE_VSYNC, info, guest_now, speed, runtime_limited);
+        CHECK((plan.not_before_ns == 0) || (plan.min_duration == 0.0));
+        if (plan.not_before_ns > guest_now) {
+            const double wall_deadline =
+                (double)((int64_t)(plan.not_before_ns - (uint64_t)kSpeedEpoch * 1000000000ull)) / (1e9 * speed);
+            now = fmax(now, wall_deadline);
+        }
+        const double flip_done = now + kSpeedEncodeS;
+        shown[i] = speed_shown_at(d, flip_done, prev, plan.min_duration);
+        prev = shown[i];
+        now += kSpeedCpuS;
+    }
+    double sum = 0.0, max_dt = 0.0;
+    for (int i = kSpeedSkip + 1; i < kSpeedFrames; i++) {
+        const double dt = shown[i] - shown[i - 1];
+        sum += dt;
+        if (dt > max_dt) max_dt = dt;
+    }
+    const int n = kSpeedFrames - kSpeedSkip - 1;
+    return (SpeedResult){(double)n / (shown[kSpeedFrames - 1] - shown[kSpeedSkip]), sum / n, max_dt};
+}
+
+static void check_speed_case(const SpeedDisplay *d, int speed, int rate, bool runtime_limited, const char *kind) {
+    const double want_hz = runtime_limited ? 60.0 / (rate + 1) : 60.0 * speed / (rate + 1);
+    const double shown_cap = d->hz < want_hz ? d->hz : want_hz;
+    const SpeedResult r = simulate_speed_runtime(d, speed, rate, runtime_limited, 0.0023);
+    // Average wall fps and max wall interval; the tolerance catches the W3203 bug where speed 2
+    // doubled a runtime limit (e.g. 30 -> 60) and also checks no accidental cap on "original".
+    CHECK_MSG(fabs(r.avg_fps - shown_cap) <= 0.35, "%s speed=%d rate=%d: avg %.2f fps, want %.2f (disp %.0f)",
+              kind, speed, rate, r.avg_fps, shown_cap, d->hz);
+    CHECK_MSG(r.max_s <= 1.08 / shown_cap + 0.0015, "%s speed=%d rate=%d: max %.2f ms, want <= %.2f ms",
+              kind, speed, rate, r.max_s * 1e3, (1.08 / shown_cap + 0.0015) * 1e3);
+    CHECK_MSG(r.mean_s <= 1.05 / shown_cap + 0.0005, "%s speed=%d rate=%d: mean %.2f ms, want ~ %.2f ms",
+              kind, speed, rate, r.mean_s * 1e3, 1e3 / shown_cap);
+    printf("speed-limit %-9s disp=%3.0f%s speed=%d rate=%d lim=%d -> avg %.2f fps max %.2f ms (expect %.2f fps)\n",
+           kind, d->hz, d->variable ? "A" : "F", speed, rate, runtime_limited ? 1 : 0, r.avg_fps, r.max_s * 1e3,
+           shown_cap);
+}
+
+static void test_speed_runtime_limit(void) {
+    static const SpeedDisplay displays[] = {
+        {120, false, 0.0}, // fixed 120 Hz (ProMotion in fixed mode)
+        {60, false, 0.0},  // fixed 60 Hz
+        {120, true, 0.0},  // adaptive 120 Hz: the guest timeline paces
+    };
+    for (size_t di = 0; di < sizeof(displays) / sizeof(displays[0]); di++) {
+        for (int speed = 1; speed <= 3; speed++) {
+            for (int rate = 0; rate <= 2; rate++) {
+                check_speed_case(&displays[di], speed, rate, true, "limited"); // 60/30/20 wall
+                // Original follows guest*speed; test it on the adaptive display where a
+                // fixed display's refresh grid cannot add cadence jitter. The exact-multiple
+                // fixed cases are checked separately below.
+                if (displays[di].variable)
+                    check_speed_case(&displays[di], speed, rate, false, "original");
+            }
+        }
+    }
+    // Original at 2x on a 120 Hz display follows the guest to 120 wall fps (no accidental cap).
+    static const SpeedDisplay pro = {120, true, 0.0};
+    check_speed_case(&pro, 2, 0, false, "original");
+    // Future 3x on a 240 Hz adaptive display: original 60 reaches 180 wall fps (policy is generic).
+    static const SpeedDisplay adaptive240 = {240, true, 0.0};
+    check_speed_case(&adaptive240, 3, 0, false, "original");
+    static const SpeedDisplay fixed120 = {120, false, 0.0};
+    check_speed_case(&fixed120, 3, 0, false, "original");
+    static const SpeedDisplay fixed60 = {60, false, 0.0};
+    check_speed_case(&fixed60, 2, 0, false, "original");
+
+    // Fixed-Hz branch units: min_duration is wall seconds (not the speed-warped guest interval).
+    {
+        ps4_flip_pacer q;
+        ps4_flip_pacer_init(&q, 0);
+        const ps4_display_info d120 = {120, false}, d60 = {60, false};
+        ps4_present_plan pl = ps4_flip_pacer_plan_speed(
+            &q, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, d120, 0, 2, true); // 30 fps wall on fixed120
+        CHECK(pl.not_before_ns == 0 && fabs(pl.min_duration - (1.0 / 30.0 - 0.5 / 120.0)) < 1e-9);
+        ps4_flip_pacer_init(&q, 0);
+        pl = ps4_flip_pacer_plan_speed(&q, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, d60, 0, 2, true);
+        CHECK(fabs(pl.min_duration - (1.0 / 30.0 - 0.5 / 60.0)) < 1e-9); // 25 ms -> 33.3 ms on 60 Hz
+        ps4_flip_pacer_init(&q, 0);
+        pl = ps4_flip_pacer_plan_speed(&q, PS4_PRESENT_VSYNC, 0, PS4_FLIP_MODE_VSYNC, d120, 0, 2, true);
+        CHECK(fabs(pl.min_duration - (1.0 / 60.0 - 0.5 / 120.0)) < 1e-9); // 12.5 ms -> 60 fps on 120 Hz
+        ps4_flip_pacer_init(&q, 0);
+        pl = ps4_flip_pacer_plan_speed(&q, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, (ps4_display_info){120, true}, 0,
+                                       2, true);
+        CHECK(pl.min_duration == 0.0 && pl.not_before_ns > 0); // adaptive: guest tick deadline is 4 guest ticks
+    }
+
+    // ps4_step_pacer_cap_speed: every speed x base rate x {original, runtime-limited} combo.
+    for (int speed = 1; speed <= 3; speed++) {
+        for (int rate = 0; rate <= 2; rate++) {
+            for (int limited = 0; limited <= 1; limited++) {
+                ps4_step_pacer p = {0}, before = {0};
+                before.has_last = true;
+                before.last_ns = 1000ull * MS;
+                const uint64_t due = before.last_ns + 1 * MS; // too early for every flip rate
+                const uint64_t got = ps4_step_pacer_cap_speed(
+                    &p, &before, due, rate, PS4_FLIP_MODE_VSYNC, speed, limited != 0);
+                const int div = ps4_flip_guest_divider_for_speed(rate, speed, limited != 0);
+                const uint64_t want = before.last_ns + (uint64_t)div * 1000000000ull / PS4_VBLANK_HZ;
+                CHECK_MSG(got == want, "step cap speed=%d rate=%d lim=%d: got %.3f ms want %.3f ms", speed, rate,
+                          limited, (double)(got - before.last_ns) / 1e6, (double)(want - before.last_ns) / 1e6);
+                const double wall_s = (double)(got - before.last_ns) / 1e9 / speed;
+                const double want_wall = ps4_flip_wall_period_for_speed(rate, speed, limited != 0);
+                CHECK_MSG(fabs(wall_s - want_wall) < 1e-9, "step cap wall period speed=%d rate=%d lim=%d", speed, rate,
+                          limited);
+                // HSYNC/immediate flips are never held.
+                ps4_step_pacer p2 = {0};
+                CHECK(ps4_step_pacer_cap_speed(&p2, &before, due, rate, PS4_FLIP_MODE_HSYNC, speed, limited != 0) ==
+                      due);
+            }
+        }
+    }
+}
+
+static void test_speed_switch_immediate(void) {
+    // W3213: speed / runtime-limit changes are applied to the next pacing decision. At a
+    // flip boundary the pacer keeps its last guest tick and computes the new divider; there
+    // is no stale long deadline, and the wall interval becomes the new target immediately.
+    ps4_flip_pacer p;
+    ps4_flip_pacer_init(&p, 0);
+    static const ps4_display_info pro = {120, true};
+    const uint64_t d1 = ps4_flip_pacer_plan_speed(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, pro, 0, 1, true)
+                            .not_before_ns; // speed1, 30 limit: tick 1 (first frame)
+    const uint64_t d2 = ps4_flip_pacer_plan_speed(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, pro, d1, 2, true)
+                            .not_before_ns; // -> speed2, 30 limit: +4 guest ticks
+    const uint64_t d3 = ps4_flip_pacer_plan_speed(&p, PS4_PRESENT_VSYNC, 1, PS4_FLIP_MODE_VSYNC, pro, d2, 1, true)
+                            .not_before_ns; // -> speed1, 30 limit: +2 guest ticks
+    const uint64_t d4 = ps4_flip_pacer_plan_speed(&p, PS4_PRESENT_VSYNC, 0, PS4_FLIP_MODE_VSYNC, pro, d3, 2, true)
+                            .not_before_ns; // -> speed2, 60 limit: +2 guest ticks
+    const uint64_t d5 = ps4_flip_pacer_plan_speed(&p, PS4_PRESENT_VSYNC, 0, PS4_FLIP_MODE_VSYNC, pro, d4, 2, false)
+                            .not_before_ns; // -> speed2, original: +1 guest tick (120 wall)
+    const uint64_t d6 = ps4_flip_pacer_plan_speed(&p, PS4_PRESENT_VSYNC, 0, PS4_FLIP_MODE_VSYNC, pro, d5, 2, true)
+                            .not_before_ns; // -> speed2, 60 limit again: +2 guest ticks
+    CHECK_MSG(fabs((double)(d2 - d1) / (1e9 * 2) - 1.0 / 30.0) < 2e-6, "1x->2x limit30 interval %.3f ms",
+              (double)(d2 - d1) / 1e6 / 2);
+    CHECK_MSG(fabs((double)(d3 - d2) - 1.0 / 30.0 * 1e9) < 2.0, "2x->1x limit30 interval %.3f ms",
+              (double)(d3 - d2) / 1e6);
+    CHECK_MSG(fabs((double)(d4 - d3) / (1e9 * 2) - 1.0 / 60.0) < 2e-6, "1x->2x limit60 interval %.3f ms",
+              (double)(d4 - d3) / 1e6 / 2);
+    CHECK_MSG(fabs((double)(d5 - d4) / (1e9 * 2) - 1.0 / 120.0) < 2e-6, "2x limit60->original interval %.3f ms",
+              (double)(d5 - d4) / 1e6 / 2);
+    CHECK_MSG(fabs((double)(d6 - d5) / (1e9 * 2) - 1.0 / 60.0) < 2e-6, "2x original->limit60 interval %.3f ms",
+              (double)(d6 - d5) / 1e6 / 2);
+    CHECK(d2 > d1 && d3 > d2 && d4 > d3 && d5 > d4 && d6 > d5);
+}
+
 int main(void) {
     test_scene_change();
     test_parse();
@@ -282,6 +469,8 @@ int main(void) {
     test_flip_pacer();
     test_step_pacer();
     test_replay();
+    test_speed_runtime_limit();
+    test_speed_switch_immediate();
     if (!fails) puts("present_pace: OK");
     return fails != 0;
 }

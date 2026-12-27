@@ -8,6 +8,7 @@ package hosttest
 import (
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -68,6 +69,9 @@ func buildHostCFlags(t *testing.T, name string, flags []string, sources ...strin
 		t.Skip("clang not found")
 	}
 	bin := filepath.Join(t.TempDir(), name)
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	args := []string{"-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
 		"-I../runtime/core",
 		"-I../runtime/kernel/vfs",

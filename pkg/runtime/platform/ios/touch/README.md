@@ -446,6 +446,43 @@ throttling presentation):
   env-wins precedence, override 2 degradation, and the legacy presentation
   module staying default-off (no double gating).
 
+W3213 (2026-12-27; runtime limit is now a wall-clock target under the speed
+warp):
+
+- **Bug / semantics**: r013's runtime `30` at `2x` became about 60 displayed
+  fps because the guest flip-rate divider/step-pacer cap was applied on the
+  warped guest timeline (`30 Hz guest` = 60 wall frames at 2x). An active
+  runtime limit (wheel or `PS4_GNM_FORCE_FLIP_RATE` override) now multiplies
+  the guest vblank divider by `ps4_vblank_speed()`:
+  `guest_divider = base_divider(limit) * speed`; the wall period stays
+  `base_divider / 60` (`60/30/20` wall fps at `1x/2x/3x`). `原` (no override)
+  does not cap by wall time: it keeps the guest's base divider and follows
+  `speed` (60 guest -> 120 wall at 2x on a 120 Hz panel; 3x policy is tested
+  for future use without changing the current UI/vblank clamp). The vblank
+  clock's 2x guest time is untouched; runtime limit changes only when frames
+  are presented, not guest logic speed.
+- **Code**: pure conversion helpers `ps4_flip_guest_divider_for_speed` /
+  `ps4_flip_wall_period_for_speed` in `ps4_flip_rate_override.h`;
+  `ps4_display_paces_wall_hz`, `ps4_flip_pacer_plan_speed` and
+  `ps4_step_pacer_cap_speed` in `ps4_present_queue.{c,h}` (the old
+  `ps4_flip_pacer_plan` / `ps4_step_pacer_cap` remain 1x wrappers).
+  `ps4_metal_screen.m` `pace_frame` step path and `pace_vblank` use the
+  speed-aware functions; fixed-Hz `min_duration` is computed from the wall
+  period, and guest-timeline deadlines still use guest ticks. Speed/limit
+  changes are read on the next frame; changing the divider reuses the
+  last guest tick / planner state (no long stall or burst).
+- **Logs**: the pacing line now reads e.g. `guest flip rate 1 (base divider
+  2, guest divider 4, speed 2x, wall target 30.0 fps) paced by ... [runtime
+  limit: 30 fps, source: user wheel]`. The runtime-limit setter log includes
+  speed, guest divider and wall target. The old `PS4_PRESENT_LIMIT` envs remain
+  retired; `[ios-touch] runtime limit` persistence is unchanged.
+- **Tests**: `tests/flip_rate_override_test.cpp` covers the speed 1/2/3 x
+  base 60/30/20 conversion; `pkg/hosttest/testdata/present_pace/main.c` adds
+  a wall-clock display simulation for speed 1/2/3 x original/60/30/20 on
+  fixed 60/120 Hz and adaptive 120 Hz (average and maximum intervals),
+  original-at-2x no-cap, future 3x policy at 240 Hz, immediate switch
+  recomputation, and `ps4_step_pacer_cap_speed` (same speed x rate matrix).
+
 W3153 (2026-12-27; radar-less map probe for the attack-target screen; built on
 the W3149 read-only report):
 

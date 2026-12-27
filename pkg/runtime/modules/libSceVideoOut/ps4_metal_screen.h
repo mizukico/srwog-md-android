@@ -101,6 +101,13 @@ void ps4_metal_screen_set_guest_flip_mode(int flip_mode);
 // the previous override. The getter returns the wheel state 0/30/60; diagnostic override 2
 // (20 Hz) has no UI state and degrades to 0 ("original"), while pacing still uses 20 Hz until
 // the user changes the wing. Safe from any thread.
+//
+// W3213 speed awareness: an active runtime limit is a wall-clock target. Under the guest-time
+// warp ps4_vblank_speed() the presenter multiplies the guest vblank divider by speed, so 60,
+// 30 and 20 remain the real wall rate at 1x/2x/3x (e.g. 30 at 2x -> 4 guest ticks = 33.3 ms
+// wall). "Original" (no override) does not introduce a wall cap: the guest's own divider is
+// kept and its wall rate naturally scales with speed. The vblank timeline itself is unchanged;
+// speed changes and wheel changes are read on the next pacing decision.
 int ps4_metal_screen_set_runtime_limit_fps(int fps);
 int ps4_metal_screen_runtime_limit_fps(void);
 // PS4_PRESENT_PACE (ps4_pace_spec in ps4_present_queue.h): what late frames are paced by.

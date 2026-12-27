@@ -1,5 +1,6 @@
 // Present queue and pacing policy (see ps4_present_queue.h).
 #include "ps4_present_queue.h"
+#include "ps4_flip_rate_override.h"
 #include "ps4_vblank_clock.h"
 
 #include <math.h>
@@ -46,11 +47,15 @@ static double display_hz(ps4_display_info d) {
     return d.hz > 0 ? d.hz : 60.0;
 }
 
+bool ps4_display_paces_wall_hz(ps4_display_info d, double wall_hz) {
+    if (d.variable || !(wall_hz > 0.0) || !isfinite(wall_hz)) return false;
+    const double hz = display_hz(d);
+    const double n = round(hz / wall_hz);
+    return n >= 1 && fabs(hz - n * wall_hz) <= 0.01 * hz;
+}
+
 bool ps4_display_paces_guest(ps4_display_info d, int guest_flip_rate) {
-    if (d.variable) return false;
-    const double hz = display_hz(d), guest_hz = (double)PS4_VBLANK_HZ / flip_divider(guest_flip_rate);
-    const double n = round(hz / guest_hz);
-    return n >= 1 && fabs(hz - n * guest_hz) <= 0.01 * hz;
+    return ps4_display_paces_wall_hz(d, (double)PS4_VBLANK_HZ / flip_divider(guest_flip_rate));
 }
 
 void ps4_flip_pacer_init(ps4_flip_pacer *p, uint64_t epoch_ns) {
@@ -61,16 +66,18 @@ void ps4_flip_pacer_init(ps4_flip_pacer *p, uint64_t epoch_ns) {
     p->late_now = false;
 }
 
-ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
-                                     int guest_flip_mode, ps4_display_info d, uint64_t now_ns) {
+ps4_present_plan ps4_flip_pacer_plan_speed(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
+                                           int guest_flip_mode, ps4_display_info d, uint64_t now_ns,
+                                           int speed, bool runtime_limited) {
     ps4_present_plan plan = {0, 0.0};
     if (mode != PS4_PRESENT_VSYNC || guest_flip_mode == PS4_FLIP_MODE_HSYNC) return plan;
-    const int divider = flip_divider(guest_flip_rate);
-    if (ps4_display_paces_guest(d, guest_flip_rate)) {
+    const int divider = ps4_flip_guest_divider_for_speed(guest_flip_rate, speed, runtime_limited);
+    const double wall_period = ps4_flip_wall_period_for_speed(guest_flip_rate, speed, runtime_limited);
+    if (ps4_display_paces_wall_hz(d, 1.0 / wall_period)) {
         p->has_last = false; // the timeline starts over if the window moves to another display
-        const double guest = (double)divider / PS4_VBLANK_HZ, refresh = 1.0 / display_hz(d);
-        // the display cannot show frames faster than the guest asks for: vsync alone paces them
-        if (guest > refresh * 1.05) plan.min_duration = guest - refresh * 0.5;
+        const double refresh = 1.0 / display_hz(d);
+        // the display cannot show frames faster than the target asks for: vsync alone paces them
+        if (wall_period > refresh * 1.05) plan.min_duration = wall_period - refresh * 0.5;
         return plan;
     }
     if (p->late_now) {
@@ -87,6 +94,11 @@ ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, i
     p->has_last = true;
     plan.not_before_ns = p->last_ns = ps4_vblank_tick_ns(p->epoch_ns, tick);
     return plan;
+}
+
+ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
+                                     int guest_flip_mode, ps4_display_info d, uint64_t now_ns) {
+    return ps4_flip_pacer_plan_speed(p, mode, guest_flip_rate, guest_flip_mode, d, now_ns, 1, false);
 }
 
 int ps4_pace_parse(const char *s, ps4_pace_spec *out) {
@@ -157,13 +169,20 @@ uint64_t ps4_step_pacer_plan(ps4_step_pacer *p, uint32_t steps, uint64_t ready_n
     return due;
 }
 
-uint64_t ps4_step_pacer_cap(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns, int guest_flip_rate,
-                            int guest_flip_mode) {
+uint64_t ps4_step_pacer_cap_speed(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns,
+                                  int guest_flip_rate, int guest_flip_mode, int speed, bool runtime_limited) {
     if (!before->has_last || guest_flip_mode == PS4_FLIP_MODE_HSYNC) return due_ns;
-    const uint64_t least = before->last_ns + steps_ns((uint32_t)flip_divider(guest_flip_rate));
+    const uint64_t least =
+        before->last_ns +
+        steps_ns((uint32_t)ps4_flip_guest_divider_for_speed(guest_flip_rate, speed, runtime_limited));
     if (due_ns >= least) return due_ns;
     p->last_ns = least;
     return least;
+}
+
+uint64_t ps4_step_pacer_cap(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns, int guest_flip_rate,
+                            int guest_flip_mode) {
+    return ps4_step_pacer_cap_speed(p, before, due_ns, guest_flip_rate, guest_flip_mode, 1, false);
 }
 
 void ps4_pq_init(ps4_present_queue *q, int n, bool mailbox) {

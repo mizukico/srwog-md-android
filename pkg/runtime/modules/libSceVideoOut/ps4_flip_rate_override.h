@@ -59,4 +59,26 @@ static inline int ps4_runtime_limit_resolve_override(int saved_fps, int env_over
     return use_env ? env_override : ps4_runtime_limit_override_for_fps(saved_fps);
 }
 
+// W3213: the presenter's wall-clock pacing under the vblank time warp (ps4_vblank_speed).
+// A runtime limit (runtime_limited=true) is a real wall-clock target: speed x must multiply
+// the guest vblank divider so the wall interval stays the base divider / 60 (e.g. speed 2,
+// runtime 30 -> 4 guest ticks = 66.7 guest ms = 33.3 wall ms). "Original" (false) does not
+// cap by wall time: the guest's base divider is kept and its wall rate follows speed.
+// speed <= 0 is clamped to 1 (the vblank clock itself currently clamps 1..2; policies are
+// tested through 3 for a future 3x mode). base divider is guest_flip_rate+1 for 0..2, else 1.
+static inline int ps4_flip_guest_divider_for_speed(int guest_flip_rate, int speed, bool runtime_limited) {
+    const int base = (guest_flip_rate >= 0 && guest_flip_rate <= 2) ? guest_flip_rate + 1 : 1;
+    if (speed < 1) speed = 1;
+    return runtime_limited ? base * speed : base;
+}
+
+// Wall seconds between flips for that divider:
+//   runtime_limited: base / 60 (independent of speed)
+//   original:        base / (60 * speed)
+static inline double ps4_flip_wall_period_for_speed(int guest_flip_rate, int speed, bool runtime_limited) {
+    const int base = (guest_flip_rate >= 0 && guest_flip_rate <= 2) ? guest_flip_rate + 1 : 1;
+    if (speed < 1) speed = 1;
+    return runtime_limited ? (double)base / 60.0 : (double)base / (60.0 * (double)speed);
+}
+
 #endif // PS4_FLIP_RATE_OVERRIDE_H

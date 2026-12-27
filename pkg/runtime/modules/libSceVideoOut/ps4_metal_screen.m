@@ -1961,13 +1961,20 @@ int ps4_metal_screen_set_runtime_limit_fps(int fps) {
     const int override_rate = ps4_runtime_limit_override_for_fps(fps);
     atomic_store(&g_guest_flip_rate_override, override_rate);
     atomic_store(&g_runtime_limit_source, kRuntimeLimitSourceUser);
+    const int speed_raw = (int)ps4_vblank_speed();
+    const int speed = speed_raw < 1 ? 1 : speed_raw;
     if (override_rate < 0) {
         fprintf(stderr,
-                "[metal-screen] runtime limit: original (source: user wheel; guest flip rate override cleared; next pacing cycle)\n");
+                "[metal-screen] runtime limit: original (source: user wheel; guest flip rate override cleared; speed %dx; "
+                "wall rate follows the guest; next pacing cycle)\n",
+                speed);
     } else {
+        const int guest_divider = ps4_flip_guest_divider_for_speed(override_rate, speed, true);
+        const double wall_hz = 1.0 / ps4_flip_wall_period_for_speed(override_rate, speed, true);
         fprintf(stderr,
-                "[metal-screen] runtime limit: %d fps (source: user wheel; guest flip rate override %d; next pacing cycle)\n",
-                fps, override_rate);
+                "[metal-screen] runtime limit: %d fps (source: user wheel; guest flip rate override %d; "
+                "guest divider %d at speed %dx; wall target %.1f fps; next pacing cycle)\n",
+                fps, override_rate, guest_divider, speed, wall_hz);
     }
     return 0;
 }
@@ -2075,8 +2082,12 @@ static double pace_frame(const FrameStamp *st, id<MTLSharedEvent> ev, uint64_t r
         const uint64_t done = ps4_vblank_now_ns();
         const ps4_step_pacer before = g_pr.step_pacer;
         uint64_t due = ps4_step_pacer_plan(&g_pr.step_pacer, st->steps, done);
-        due = ps4_step_pacer_cap(&g_pr.step_pacer, &before, due, effective_guest_flip_rate(),
-                                 atomic_load(&g_guest_flip_mode));
+        {
+            const int speed = (int)ps4_vblank_speed();
+            const bool runtime_limited = atomic_load(&g_guest_flip_rate_override) >= 0;
+            due = ps4_step_pacer_cap_speed(&g_pr.step_pacer, &before, due, effective_guest_flip_rate(),
+                                           atomic_load(&g_guest_flip_mode), speed < 1 ? 1 : speed, runtime_limited);
+        }
         if (!in_time) { // a GPU that is that late: shown as soon as it is there, not held as well
             due = done;
             g_pr.step_pacer.last_ns = due;
@@ -2101,13 +2112,29 @@ static double pace_vblank(void) {
     const int rate = effective_guest_flip_rate();
     const int override_rate = atomic_load(&g_guest_flip_rate_override);
     const int limit_source = atomic_load(&g_runtime_limit_source);
+    const int speed_raw = (int)ps4_vblank_speed();
+    const int speed = speed_raw < 1 ? 1 : speed_raw;
+    const bool runtime_limited = override_rate >= 0;
+    const int guest_divider = ps4_flip_guest_divider_for_speed(rate, speed, runtime_limited);
+    const double wall_period = ps4_flip_wall_period_for_speed(rate, speed, runtime_limited);
+    const double wall_hz = 1.0 / wall_period;
     if (g_pr.mode == PS4_PRESENT_VSYNC) {
-        // logged when the display or the guest's flip rate changes which one paces
-        static int s_paced_by = -1;
-        const int by_display = ps4_display_paces_guest(d, rate);
-        if (by_display != s_paced_by) {
-            s_paced_by = by_display;
-            char limit_detail[96];
+        // logged when any input to the wall/guest pacing choice changes
+        static int s_by_display = -1, s_rate = -1, s_speed = -1, s_divider = -1;
+        static int s_wall_deci = -1, s_source = -1, s_override = -999;
+        const int by_display = ps4_display_paces_wall_hz(d, wall_hz);
+        const int wall_deci = (int)llround(wall_hz * 10.0);
+        if (by_display != s_by_display || rate != s_rate || speed != s_speed ||
+            guest_divider != s_divider || wall_deci != s_wall_deci || limit_source != s_source ||
+            override_rate != s_override) {
+            s_by_display = by_display;
+            s_rate = rate;
+            s_speed = speed;
+            s_divider = guest_divider;
+            s_wall_deci = wall_deci;
+            s_source = limit_source;
+            s_override = override_rate;
+            char limit_detail[112];
             if (override_rate == 2)
                 snprintf(limit_detail, sizeof(limit_detail), "20 Hz diagnostic override, source %s",
                          runtime_limit_source_name(limit_source));
@@ -2117,13 +2144,17 @@ static double pace_vblank(void) {
             else
                 snprintf(limit_detail, sizeof(limit_detail), "original, source %s",
                          runtime_limit_source_name(limit_source));
-            fprintf(stderr, "[metal-screen] guest flip rate %d paced by %s (display %.0f Hz%s) [runtime limit: %s]\n",
-                    rate, by_display ? "the display" : "the guest vblank timeline", d.hz,
+            fprintf(stderr,
+                    "[metal-screen] guest flip rate %d (base divider %d, guest divider %d, speed %dx, wall target %.1f fps) "
+                    "paced by %s (display %.0f Hz%s) [runtime limit: %s]\n",
+                    rate, ps4_flip_guest_divider_for_speed(rate, 1, false), guest_divider, speed, wall_hz,
+                    by_display ? "the display" : "the guest vblank timeline", d.hz,
                     d.variable ? ", adaptive" : "", limit_detail);
         }
     }
-    const ps4_present_plan plan =
-        ps4_flip_pacer_plan(&g_pr.pacer, g_pr.mode, rate, atomic_load(&g_guest_flip_mode), d, ps4_vblank_now_ns());
+    const ps4_present_plan plan = ps4_flip_pacer_plan_speed(
+        &g_pr.pacer, g_pr.mode, rate, atomic_load(&g_guest_flip_mode), d, ps4_vblank_now_ns(), speed,
+        runtime_limited);
     if (plan.not_before_ns) ps4_vblank_wait_until_ns(plan.not_before_ns);
     return plan.min_duration;
 }

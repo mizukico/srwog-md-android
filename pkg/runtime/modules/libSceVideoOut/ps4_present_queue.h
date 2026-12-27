@@ -52,6 +52,11 @@ typedef struct ps4_display_info {
 // tolerance for 59.94 Hz panels): each frame is then shown for the same number of refreshes.
 bool ps4_display_paces_guest(ps4_display_info d, int guest_flip_rate);
 
+// W3213: whether a fixed display alone can pace a requested wall-clock flip rate exactly.
+// A variable/adaptive display never qualifies (high-rate frames are still possible, but the
+// exact integer-refresh cadence is not guaranteed). `wall_hz` must be finite and > 0.
+bool ps4_display_paces_wall_hz(ps4_display_info d, double wall_hz);
+
 // Guest flip pacing of the presenter thread (one thread: no lock).
 typedef struct ps4_flip_pacer {
     uint64_t epoch_ns;  // the guest vblank timeline (ps4_vblank_clock.h)
@@ -88,6 +93,18 @@ typedef struct ps4_present_plan {
 // display, instead of having them rounded to 16.7 ms.
 ps4_present_plan ps4_flip_pacer_plan(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
                                      int guest_flip_mode, ps4_display_info d, uint64_t now_ns);
+
+// W3213: speed-aware plan. `speed` is ps4_vblank_speed() (guest timeline rate; tests also
+// cover 3 for a future mode). `runtime_limited` is true only when an explicit runtime flip
+// rate override is active: the override is then a wall-clock target, so the guest vblank
+// divider is multiplied by speed (60/30/20 wall fps stay 60/30/20 at 1x/2x/3x). With
+// runtime_limited false ("original") the guest's own flip rate is not wall-capped and its
+// wall rate naturally grows with speed. `min_duration` stays in wall seconds; pacing
+// deadlines stay on the guest vblank timeline (the caller waits through the vblank clock).
+// The 1x/no-override wrapper above is ps4_flip_pacer_plan_speed(..., 1, false).
+ps4_present_plan ps4_flip_pacer_plan_speed(ps4_flip_pacer *p, ps4_present_mode mode, int guest_flip_rate,
+                                           int guest_flip_mode, ps4_display_info d, uint64_t now_ns,
+                                           int speed, bool runtime_limited);
 
 // What the presenter paces late frames by (PS4_PRESENT_PACE).
 typedef enum ps4_pace_kind {
@@ -158,6 +175,13 @@ uint64_t ps4_pace_hold_parse(const char *s);
 // at 60 does more than waste power: it may take a fixed 1/30 s step of its physics per frame.
 uint64_t ps4_step_pacer_cap(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns, int guest_flip_rate,
                             int guest_flip_mode);
+
+// W3213: the step-pacing cap with the same speed/runtime-limit conversion as the vblank
+// pacer. With a runtime limit active the guest-time minimum interval is base_divider*speed
+// (wall interval stays base_divider/60); "original" keeps base_divider guest ticks and lets
+// its wall rate follow speed. The wrapper above is this with speed 1 and runtime_limited false.
+uint64_t ps4_step_pacer_cap_speed(ps4_step_pacer *p, const ps4_step_pacer *before, uint64_t due_ns,
+                                  int guest_flip_rate, int guest_flip_mode, int speed, bool runtime_limited);
 
 typedef enum ps4_pq_state {
     PS4_PQ_FREE = 0,
