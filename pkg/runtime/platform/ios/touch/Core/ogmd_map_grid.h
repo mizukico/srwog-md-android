@@ -87,6 +87,17 @@ bool ogmd_map_view_proj_plausible(const float vp[16]);
 bool ogmd_map_raycast_content(const float vp[16], float gx, float gy, float plane_y, float *world_x,
                               float *world_z);
 
+// W3260: same ray cast, also returning the clip-space w (view depth proxy) of
+// the hit so a height-field search can keep the nearest surface.  w is finite
+// and positive (nearer surfaces have smaller w for the game's perspective VP).
+bool ogmd_map_raycast_content_w(const float vp[16], float gx, float gy, float plane_y,
+                                float *world_x, float *world_z, float *clip_w);
+
+// W3260: project a world point through the same column-major VP.
+// (gx, gy) are content-normalised, top-left origin, like the tap coordinates.
+bool ogmd_map_project_content(const float vp[16], float world_x, float world_y, float world_z,
+                              float *gx, float *gy, float *clip_w);
+
 #ifdef __cplusplus
 }
 #endif

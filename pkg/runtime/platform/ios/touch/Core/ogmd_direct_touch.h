@@ -139,6 +139,7 @@ typedef struct OgmdMapDirectState {
     uint64_t p, b, w, q, mlr, r;
     uint32_t r_vtable;
     bool writeonly_direct_read; // W3256: a read crossed a write-only direct_mem extent
+    uint64_t cell_table;   // W3260: *(u64*)(H+0x300), array of 0x1c0-byte cells
     uint64_t visual;       // *(u64*)(B+0x8b50)
     uint64_t geometry_obj; // H = *(u64*)(visual+0x1e0)
     uint64_t p_b_addr;     // p+0x8038 when p != 0 (where B is read)
@@ -165,6 +166,17 @@ const char *ogmd_direct_touch_map_engine_reason(void);
 // convert world x/z through _fn_0x35c430's formula, and require the resulting
 // cell to be inside H's grid and visible rectangle.  No clamping to the edge.
 bool ogmd_map_direct_plan(const OgmdMapDirectState *state, float gx, float gy, OgmdMapCell *cell);
+
+// W3260: ground-height-aware target search.  The old plan() intersects one
+// world plane; plane_y is the current cursor's elevation, not the target
+// cell's ground.  This variant reads each visible cell's four corner heights
+// at +0x14/+0x24/+0x34/+0x44 through H+0x300 and keeps the nearest surface whose cell
+// contains the tap.  It is read-only and uses the same validated VP/geometry.
+// `ground_y` receives the selected cell's average corner height (0.25f sum),
+// exactly the value _fn_0x4be980 returns to the engine's grid->world path.
+bool ogmd_map_direct_plan_ground(struct GuestContext *context, const OgmdMapDirectState *state,
+                                 float gx, float gy, OgmdMapCell *cell, float *ground_y,
+                                 int *hit_count);
 
 #ifdef __cplusplus
 }

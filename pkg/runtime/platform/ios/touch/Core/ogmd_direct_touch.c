@@ -441,6 +441,16 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     }
     out->geometry = g;
     if (!ogmd_map_geometry_valid(&g)) return map_state_fail(out, "geometry_invalid", "geometry_invalid");
+    // W3260: H+0x300 is the per-cell array.  _fn_0x32ef80 indexes it as
+    // (row * width + col) * 0x1c0 and _fn_0x4be980 returns the average of the
+    // four corner heights at +0x14/+0x24/+0x34/+0x44 when byte +0xa0 has bit
+    // 0x10.  This is the grid->world elevation source (R+0x68 / _fn_0x35c500),
+    // unlike B+0x385c4 which is only the last cursor's elevation.
+    uint64_t cell_table = 0;
+    if (!guest_read_map_state(&guest, h + 0x300ULL, &cell_table, sizeof(cell_table))) {
+        return map_state_fail_read(out, "cell_table_read", "cell_table_read", h + 0x300ULL);
+    }
+    out->cell_table = cell_table;
 
     float plane_y = 0.0f, cursor_x = 0.0f, cursor_z = 0.0f;
     if (!guest_read_map_state(&guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
@@ -492,6 +502,83 @@ bool ogmd_map_direct_plan(const OgmdMapDirectState *state, float gx, float gy, O
     if (!ogmd_map_cell_in_view(&state->geometry, raw.x, raw.y)) return false;
     cell->x = raw.x;
     cell->y = raw.y;
+    return true;
+}
+
+// W3260: the engine cell objects are 0x1c0 bytes.  The height getter at
+// _fn_0x4be980 returns (corner[0]+corner[1]+corner[2]+corner[3])*0.25 when
+// byte +0xa0 has bit 0x10, else 0.  A single 0x1c0-byte read covers all of it
+// while keeping the same guest_range/mincore validation (max two 16 KiB
+// pages).  This is only used by the map-state/tap path, never by cursor/CAS.
+static bool map_cell_ground_height(GuestAccess *guest, const OgmdMapDirectState *state,
+                                   int32_t x, int32_t y, float *out_height) {
+    if (guest == NULL || guest->context == NULL || state == NULL || out_height == NULL) return false;
+    if (state->cell_table == 0 || !ogmd_map_geometry_valid(&state->geometry)) return false;
+    if (!ogmd_map_cell_in_grid(&state->geometry, x, y)) return false;
+    const uint64_t index =
+        (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)state->geometry.width + (uint64_t)(uint32_t)x;
+    uint8_t raw[0x1c0];
+    if (!guest_read_map_state(guest, state->cell_table + index * 0x1c0ULL, raw, sizeof(raw)))
+        return false;
+    if ((raw[0xa0] & 0x10u) == 0u) {
+        *out_height = 0.0f;
+        return true;
+    }
+    float corners[4];
+    memcpy(&corners[0], raw + 0x14, sizeof(float));
+    memcpy(&corners[1], raw + 0x24, sizeof(float));
+    memcpy(&corners[2], raw + 0x34, sizeof(float));
+    memcpy(&corners[3], raw + 0x44, sizeof(float));
+    const float h = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25f;
+    if (!isfinite(h)) return false;
+    *out_height = h;
+    return true;
+}
+
+bool ogmd_map_direct_plan_ground(GuestContext *context, const OgmdMapDirectState *state,
+                                 float gx, float gy, OgmdMapCell *cell, float *ground_y,
+                                 int *hit_count) {
+    if (hit_count) *hit_count = 0;
+    if (ground_y) *ground_y = 0.0f;
+    if (state == NULL || cell == NULL || !state->valid) return false;
+    if (!isfinite(gx) || !isfinite(gy) || gx < 0.0f || gx > 1.0f || gy < 0.0f || gy > 1.0f)
+        return false;
+    // Old fixtures / a map without a cell array keep the single-plane solve.
+    // Real maps (r017) always take the height-field branch below.
+    if (state->cell_table == 0) {
+        if (!ogmd_map_direct_plan(state, gx, gy, cell)) return false;
+        if (ground_y) *ground_y = state->plane_y;
+        return true;
+    }
+    if (context == NULL || context->mem_base == NULL) return false;
+    bool relaxed = false;
+    GuestAccess guest = {context, &relaxed};
+    bool found = false;
+    int hits = 0;
+    OgmdMapCell best = {0, 0};
+    float best_h = 0.0f, best_w = 0.0f;
+    for (int32_t y = state->geometry.min_y; y <= state->geometry.max_y; ++y) {
+        for (int32_t x = state->geometry.min_x; x <= state->geometry.max_x; ++x) {
+            float h = 0.0f, wx = 0.0f, wz = 0.0f, cw = 0.0f;
+            if (!map_cell_ground_height(&guest, state, x, y, &h)) continue;
+            if (!ogmd_map_raycast_content_w(state->view_proj, gx, gy, h, &wx, &wz, &cw)) continue;
+            OgmdMapCell raw;
+            if (!ogmd_map_raw_cell_from_world(&state->geometry, wx, wz, &raw)) continue;
+            if (raw.x != x || raw.y != y) continue;
+            if (!ogmd_map_cell_in_view(&state->geometry, raw.x, raw.y)) continue;
+            ++hits;
+            if (!found || cw < best_w) {
+                found = true;
+                best = raw;
+                best_h = h;
+                best_w = cw;
+            }
+        }
+    }
+    if (hit_count) *hit_count = hits;
+    if (!found) return false;
+    *cell = best;
+    if (ground_y) *ground_y = best_h;
     return true;
 }
 
@@ -729,7 +816,13 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
 
     // Branch D: neutral tactical map -> 3D ground-plane ray intersect -> cursor.
     // Bottom dialogue-box safe zone: never intercept dialogue-advance taps.
-    if (gy >= 0.72f) {
+    // W3260: when the map-direct feature is on, this resolver is only reached
+    // for map-routed taps (the overlay keeps dialogue CONFIRM on the classifier
+    // path).  Applying the legacy lower-screen dialogue rule here turned real
+    // map clicks into a CIRCLE pulse (r017: 13 MAP_SAFEZONE hits, all logged
+    // action=MOVE menu=MAP on_map=1).  Keep the old rule unchanged when the
+    // formal-normalized path is off.
+    if (gy >= 0.72f && !map_direct_feature_on()) {
         touch_diag("MAP_SAFEZONE gy=%.3f >= 0.72 (dialogue advance)", gy);
         return TAP_RESOLVE_PASS_CIRCLE;
     }
@@ -746,16 +839,42 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         OgmdMapCell cell;
         const bool state_ok = ogmd_map_direct_read_state(guest->context, &state);
         map_engine_publish(state_ok, state.reason ? state.reason : "unknown");
-        if (state_ok && ogmd_map_direct_plan(&state, gx, gy, &cell)) {
+        if (state_ok) {
+            touch_diag("MAP_DIRECT vp16=[%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g | "
+                       "%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g]",
+                       state.view_proj[0], state.view_proj[1], state.view_proj[2],
+                       state.view_proj[3], state.view_proj[4], state.view_proj[5],
+                       state.view_proj[6], state.view_proj[7], state.view_proj[8],
+                       state.view_proj[9], state.view_proj[10], state.view_proj[11],
+                       state.view_proj[12], state.view_proj[13], state.view_proj[14],
+                       state.view_proj[15]);
+            float cgx = 0.0f, cgy = 0.0f, ccw = 0.0f;
+            if (ogmd_map_project_content(state.view_proj, state.cursor_x, state.plane_y,
+                                         state.cursor_z, &cgx, &cgy, &ccw)) {
+                touch_diag("MAP_DIRECT cursor_proj gx=%.4f gy=%.4f sample=(%.1f,%.1f) "
+                           "world=(%.3f,%.3f,%.3f) cw=%.4f",
+                           cgx, cgy, cgx * 384.0f, cgy * 216.0f, state.cursor_x,
+                           state.plane_y, state.cursor_z, ccw);
+            } else {
+                touch_diag("MAP_DIRECT cursor_proj FAILED world=(%.3f,%.3f,%.3f)",
+                           state.cursor_x, state.plane_y, state.cursor_z);
+            }
+        }
+        float ground_y = state.plane_y;
+        int ground_hits = 0;
+        if (state_ok && ogmd_map_direct_plan_ground(guest->context, &state, gx, gy, &cell,
+                                                    &ground_y, &ground_hits)) {
             g_map_direct_cell = cell;
             g_map_direct_mlr = state.mlr;
             g_map_direct_pending = true;
             touch_diag("MAP_DIRECT plan gx=%.4f gy=%.4f cell=(%d,%d) size=%dx%d view=[%d..%d,%d..%d] "
-                       "origin=(%.4f,%.4f) plane_y=%.4f P=0x%llx B=0x%llx R=0x%llx H=0x%llx",
+                       "origin=(%.4f,%.4f) plane_y=%.4f ground_y=%.4f hits=%d P=0x%llx B=0x%llx "
+                       "R=0x%llx H=0x%llx",
                        gx, gy, cell.x, cell.y, state.geometry.width, state.geometry.height,
                        state.geometry.min_x, state.geometry.max_x, state.geometry.min_y,
                        state.geometry.max_y, state.geometry.origin_x, state.geometry.origin_z,
-                       state.plane_y, (unsigned long long)state.p, (unsigned long long)state.b,
+                       state.plane_y, ground_y, ground_hits,
+                       (unsigned long long)state.p, (unsigned long long)state.b,
                        (unsigned long long)state.r, (unsigned long long)state.geometry_obj);
             return TAP_RESOLVE_MAP_DIRECT;
         }
@@ -1082,6 +1201,33 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
         const bool committed = ogmd_map_direct_commit(context, &g_map_direct_cell);
         touch_diag("MAP_DIRECT commit cell=(%d,%d) ok=%d", g_map_direct_cell.x, g_map_direct_cell.y,
                    committed ? 1 : 0);
+        if (committed && pthread_mutex_lock(&context->vm_mutex) == 0) {
+            // W3260: read the actual post-SetCursor world point (B+0x385c0/c4/c8)
+            // and convert it with the same H formula.  This separates a wrong
+            // plan (landed==planned) from a wrong MapPoint/SetCursor payload
+            // (landed!=planned).
+            OgmdMapDirectState landed_state;
+            if (ogmd_map_direct_read_state(context, &landed_state) && landed_state.valid) {
+                OgmdMapCell landed_cell = {0, 0};
+                if (ogmd_map_raw_cell_from_world(&landed_state.geometry, landed_state.cursor_x,
+                                                 landed_state.cursor_z, &landed_cell)) {
+                    const bool match = landed_cell.x == g_map_direct_cell.x &&
+                                       landed_cell.y == g_map_direct_cell.y;
+                    touch_diag("MAP_DIRECT landed cell=(%d,%d) planned=(%d,%d) match=%d "
+                               "world=(%.4f,%.4f,%.4f)",
+                               landed_cell.x, landed_cell.y, g_map_direct_cell.x,
+                               g_map_direct_cell.y, match ? 1 : 0, landed_state.cursor_x,
+                               landed_state.plane_y, landed_state.cursor_z);
+                } else {
+                    touch_diag("MAP_DIRECT landed FAILED world=(%.4f,%.4f,%.4f)",
+                               landed_state.cursor_x, landed_state.plane_y, landed_state.cursor_z);
+                }
+            } else {
+                touch_diag("MAP_DIRECT landed read_state failed reason=%s",
+                           landed_state.reason ? landed_state.reason : "?");
+            }
+            pthread_mutex_unlock(&context->vm_mutex);
+        }
         g_map_direct_pending = false;
     }
     const char *outcome = (resolution == TAP_RESOLVE_HANDLED || resolution == TAP_RESOLVE_MAP_DIRECT)

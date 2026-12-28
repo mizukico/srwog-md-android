@@ -1858,3 +1858,88 @@ W3256 fixes only that read gate:
   `F798BBA4EE01A70D77FF549312D84CB50440B0BE7C88FAC793EFD48ED308CF13`
   (source sha256 `2E6FEB783C6D60D51528B9155A9CD27BE0FD6EE6D1389535FBC9F7DFF5C0010D`).
   `go build ./...` / `go vet ./...` pass.
+
+## W3260 - ground-height target, lower-map taps, full VP / landed diagnostics
+
+r017 (user-r017-diag-20261228-1337) showed the W3256 chain working:
+`MAP_STATE ok=1 ... writeonly_direct_read=1`, 22 `MAP_DIRECT plan`, 22
+`MAP_DIRECT commit ... ok=1`, and no read/plan misses.  The user still saw
+the cursor landing on the wrong cell.  Two concrete faults remain.
+
+- **Lower-map taps became CIRCLE.**  `resolve_tap()` checked
+  `gy >= 0.72 -> PASS_CIRCLE` before the W3227 direct branch, even with the
+  feature on.  r017 had 9 `MAP_SAFEZONE` hits after map entry, all logged
+  `action=MOVE menu=MAP on_map=1`; they queued direct and then fell through
+  to `consume fallback CIRCLE`.  W3260 gates the legacy safe-zone branch on
+  `!map_direct_feature_on()`.  With the feature ON the overlay already routes
+  only map-shaped results (map MOVE/CONFIRM/PASS/BLOCK or the no-menu PASS)
+  here; genuine dialogue `CONFIRM` stays CLASSIFIER and never reaches this
+  code.  Flag OFF keeps the old lower-screen dialogue advance exactly.
+- **The plan used the current cursor's height as the whole-map plane.**
+  `B+0x385c4` is the last cursor's world y (`set_cursor` writes it with
+  x/z), not the ground of the tapped cell.  The real source is
+  `H+0x300`: `_fn_0x32ef80` indexes it as `(row*width+col)*0x1c0`, and
+  `_fn_0x4be980` returns
+  `(float[+0x14] + float[+0x24] + float[+0x34] + float[+0x44]) * 0.25f`
+  when byte `cell+0xa0` has bit `0x10` (otherwise 0).  This is exactly what
+  the game's `R+0x68` / `_fn_0x35c500` grid->world path uses for world y.
+  The map MTD files confirm it: the four big-endian floats at record offset
+  +6 are the four corner heights.  For m0100, MTD averages match the r017
+  `plane_y` of settled cursors exactly: (13,21)=0.38, (13,17)=0.0575,
+  (11,21)=0.1125, several flat cells=0.04.  In contrast, the first r017 plan
+  used plane_y=0.38 while its planned cell (11,16) has ground 0.04; plan 7
+  used 0.04 for cell (11,21) whose ground is 0.1125.  The old single-plane
+  solve therefore chases the previous cursor's elevation.
+  `ogmd_map_direct_read_state()` now reads `H+0x300` into
+  `OgmdMapDirectState.cell_table`.  The new
+  `ogmd_map_direct_plan_ground()` scans the visible rectangle, reads each
+  cell's 0x1c0 bytes through the same validated map-state read path, gets
+  its average corner height, casts the tap ray at that cell's height, keeps
+  the hit cell (`raw cell == candidate`), and chooses the smallest positive
+  clip-w (nearest surface).  `plane_y` remains only as the legacy fallback
+  when the map has no cell array (`cell_table==0`), keeping synthetic/older
+  fixtures and the fail-closed behavior intact.  The state also carries the
+  selected height as `ground_y` in the plan log.
+- **Diagnostics for the remaining ambiguity.**  Per plan attempt the log now
+  prints the complete 16-float VP (four rows in memory order), a
+  `cursor_proj` line obtained by projecting the current cursor world
+  `(B+0x385c0, c4, c8)` through the same VP (sample pixel + clip w), and the
+  plan's `ground_y=... hits=...`.  After a successful SetCursor commit the
+  consume path re-locks `vm_mutex`, re-reads state, converts
+  `B+0x385c0/c8` back with the H formula, and logs
+  `MAP_DIRECT landed cell=(..) planned=(..) match=... world=...`.
+  This separates a wrong plan from a wrong MapPoint/SetCursor or a stale
+  camera.  It is read-only.
+- `ogmd_map_grid` gains `ogmd_map_raycast_content_w` (same ray cast plus
+  clip-w) and `ogmd_map_project_content` (column-major VP -> content
+  normalized screen).  `ogmd_map_raycast_content` remains the old API.
+
+### W3260 verification (local; no device run)
+
+- Host: **PASS 4143 checks, 0 failures** (W3256 4113 + 30 new).  New
+  `map-direct/w3260-ground-height` builds a synthetic `H+0x300` cell array
+  with four corner heights 0.5, verifies the average/ground-aware plan picks
+  `(2,2)` where old `plane_y=0` picks `(2,1)`, verifies `ground_y=0.5`,
+  `hits=1`, exact `ogmd_map_project_content`, and the `cell_table==0`
+  fallback.  `map-direct/w3260-safezone-map-keeps-direct` verifies a gy=0.80
+  map tap commits `(1,2)` with flag ON (no MAP_SAFEZONE, no CIRCLE) and that
+  flag OFF still takes the old MAP_SAFEZONE -> CIRCLE path.  All W3227/
+  W3244/W3245/W3251/W3256 checks pass.
+- Real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2`, 2 changed units:
+  compiled=2 fails=0 warnings=0.
+  `ogmd_direct_touch.c` source sha256
+  `75181FC2D05BF4C017CAEE30A7A53DF17AC3E2D2504B389C4BC1FA4B0B321059`;
+  `ogmd_map_grid.c` source sha256
+  `97B45080AC5F43A912E433BDB0706A0CE12A3F354E7D6A0C5281A4498FC410F9`.
+  `go build ./...`, `go vet ./...` and the source-selection tests pass.
+- **Open, and not hidden by this patch:** r017 logged only `vp0` (the first
+  four floats) at map entry; it did not log the full 16 floats per plan, the
+  current cursor's projected screen position, or a post-commit world point.
+  W3260 adds those.  If plan cells are still wrong on the next run, compare
+  `MAP_DIRECT cursor_proj` sample=(u,v) against the same tap's colour `cand`
+  (they must agree for the projection to be the real cursor VP) and check
+  `landed` vs `planned`.  Do not treat `0x01047090` as a proven current VP
+  yet: the first four floats are compatible with a column-major camera
+  basis, but they cannot by themselves prove the matrix layout or the
+  address.  The height lookup itself is proven against MTD data and the
+  engine's `_fn_0x4be980`.

@@ -92,8 +92,8 @@ bool ogmd_map_view_proj_plausible(const float vp[16]) {
     return isfinite(det) && fabsf(det) >= 1e-8f;
 }
 
-bool ogmd_map_raycast_content(const float vp[16], float gx, float gy, float plane_y,
-                              float *world_x, float *world_z) {
+bool ogmd_map_raycast_content_w(const float vp[16], float gx, float gy, float plane_y,
+                                float *world_x, float *world_z, float *clip_w) {
     if (world_x == NULL || world_z == NULL || vp == NULL) return false;
     if (!isfinite(gx) || !isfinite(gy) || !isfinite(plane_y)) return false;
     if (!ogmd_map_floats_finite(vp, 16)) return false;
@@ -122,5 +122,30 @@ bool ogmd_map_raycast_content(const float vp[16], float gx, float gy, float plan
     if (fabsf(wx) > 100000.0f || fabsf(wz) > 100000.0f) return false;
     *world_x = wx;
     *world_z = wz;
+    if (clip_w != NULL) *clip_w = cw;
+    return true;
+}
+
+bool ogmd_map_raycast_content(const float vp[16], float gx, float gy, float plane_y,
+                              float *world_x, float *world_z) {
+    return ogmd_map_raycast_content_w(vp, gx, gy, plane_y, world_x, world_z, NULL);
+}
+
+bool ogmd_map_project_content(const float vp[16], float world_x, float world_y, float world_z,
+                              float *gx, float *gy, float *clip_w) {
+    if (vp == NULL || gx == NULL || gy == NULL) return false;
+    if (!isfinite(world_x) || !isfinite(world_y) || !isfinite(world_z)) return false;
+    if (!ogmd_map_floats_finite(vp, 16)) return false;
+    // Column-major: clip = col0*wx + col1*wy + col2*wz + col3.
+    const float cx = vp[0] * world_x + vp[4] * world_y + vp[8] * world_z + vp[12];
+    const float cy = vp[1] * world_x + vp[5] * world_y + vp[9] * world_z + vp[13];
+    const float cw = vp[3] * world_x + vp[7] * world_y + vp[11] * world_z + vp[15];
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(cw) || cw <= 1e-3f) return false;
+    const float nx = cx / cw;
+    const float ny = cy / cw;
+    if (nx < -8.0f || nx > 8.0f || ny < -8.0f || ny > 8.0f) return false;
+    *gx = (nx + 1.0f) * 0.5f;
+    *gy = (1.0f - ny) * 0.5f;
+    if (clip_w != NULL) *clip_w = cw;
     return true;
 }
