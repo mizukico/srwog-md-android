@@ -1988,13 +1988,11 @@ static int OGMDMapMoveSampleCaptureOn(void) {
     return v != NULL && strcmp(v, "1") == 0;
 }
 
-// W3244: the same exact-"1" gate as ogmd_direct_touch.c's map-direct resolver.
-// When ON, pure map taps bypass the colour classifier's MOVE/CONFIRM/PASS and
-// are deferred to the engine-state path.  Absent/other values keep the old
-// classifier-first behaviour byte-for-byte.
+// W3244/W3284: the same gate as ogmd_direct_touch.c's map-direct resolver.
+// Default ON (unset = on); only the exact value "0" keeps the old
+// classifier-first behaviour.  "1" (the r018 diagnostic file) stays ON.
 static int OGMDMapDirectOn(void) {
-    const char *v = getenv("PS4_GNM_TOUCH_MAP_DIRECT");
-    return v != NULL && strcmp(v, "1") == 0;
+    return ogmd_map_direct_enabled(getenv("PS4_GNM_TOUCH_MAP_DIRECT")) ? 1 : 0;
 }
 
 // W3153/W3164/W3169: attack-target screens can hide the top-right radar, so
@@ -2272,11 +2270,12 @@ static int OGMDNoRadarMapFallbackOn(void) {
         [self deferAction:-2];
         return;
     }
-    // W3244/W3245: sample-result routing priority.  With
-    // PS4_GNM_TOUCH_MAP_DIRECT=1 in the map scene a pure map tap (map_tap
-    // MOVE/CONFIRM, radar-less or probe-miss PASS, or a cursor-miss BLOCK) is
-    // deferred straight to the engine-state resolver; the classifier action
-    // is suppressed, so one tap has exactly one path.  Non-map menus/dialogue/
+    // W3244/W3245/W3284: sample-result routing priority.  With map direct on
+    // (default; only PS4_GNM_TOUCH_MAP_DIRECT=0 disables it) a pure map tap in
+    // the map scene (map_tap MOVE/CONFIRM, radar-less or probe-miss PASS, or a
+    // cursor-miss BLOCK) is deferred straight to the engine-state resolver; the
+    // classifier action is suppressed, so one tap has exactly one path.
+    // Non-map menus/dialogue/
     // back/details and genuine card-panel taps (map_tap_on_ui) stay on the old
     // code below.  W3245: an unaccepted probe (no cursor) on a genuine card
     // keeps map_tap_on_ui, returns DROP here and is forgotten: no direct
@@ -2358,6 +2357,12 @@ static int OGMDNoRadarMapFallbackOn(void) {
     if (!pair && _pendingAction != -2) [self commitSingle];
     [self stopQueue];
     [self forgetTactical];
+    // W3284: a new contact supersedes any map-direct tap or auto-confirm that
+    // is still pending.  Without this a single already at its 260 ms deadline
+    // could move and confirm while the new tap is still inside its own defer
+    // window, producing two actions from two quick taps.  The tap sequence's
+    // double-tap pair path above cancels the pending single action itself.
+    ogmd_direct_touch_cancel_pending();
     _fingerPoint = p;
     _retryMenu = OGMD_MENU_NONE;
     _attempts = 0;
@@ -2468,6 +2473,10 @@ static int OGMDNoRadarMapFallbackOn(void) {
 
 - (void)beginForwarding {
     [self stopKeys];
+    // W3284: a second finger (two-finger tap cancel, pinch or swipe) turns the
+    // contact into the forwarded multi-touch group; a queued map tap or an
+    // armed auto-confirm must not fire from the middle of that gesture.
+    ogmd_direct_touch_cancel_pending();
     _forwarding = YES;
     [self resetForwardGroup];
     const double nowMs = OGMDNowMs();

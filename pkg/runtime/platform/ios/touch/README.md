@@ -9,8 +9,8 @@ device acceptance list.
 Layout:
 
 - `Core/` — portable C11: `ogmd_direct_touch.c` (guest-memory direct touch:
-  0x01047090 view-proj, 0x1037b320/b324/b328 cursor, 0x19a3d690 intermission
-  menu, 0x19a87838 tactical menus), `ogmd_ios_input.c` (the one ScePad backend:
+  P->Rm->C camera VP since W3272, engine map-state cursor, 0x19a3d690
+  intermission menu, 0x19a87838 tactical menus), `ogmd_ios_input.c` (the one ScePad backend:
   defines `scePad*`, `shim_scePadReadState/Read` and the guest-visible keyboard
   stubs; the shims drain one queued direct touch first, then read the pad),
   `ogmd_viewport.c` (published drawable-pixel game rect + revision),
@@ -2050,3 +2050,112 @@ C  = *(u64*)(Rm + 0x20)                 // camera state object
   near/far, vp_diff/snapshot_match.  `ground_y/hits`, `cursor_proj` and
   `MAP_DIRECT landed ...` from W3260 are retained.  These are verification
   logs; the functional change is the new VP source and validation.
+
+## W3284 - automatic Circle after arrival; map direct default ON
+
+R018 showed the normalized direct move itself working (plan -> SetCursor ->
+landed) but no follow-up confirm: a tap moved the cursor and stopped there.
+W3284 adds the missing second half and makes the feature the default.
+
+### Default-on gate
+
+`ogmd_map_direct_enabled()` is now true for `NULL` (unset) and for every value
+other than the exact ASCII string `"0"`.  The overlay's `OGMDMapDirectOn()` no
+longer reads the environment itself; it calls that same predicate, so both
+layers can never disagree.  Consequences:
+
+- no `diag.env` file is needed (and the r018 `16-...diag.env` with
+  `PS4_GNM_TOUCH_MAP_DIRECT=1` stays fully valid);
+- `PS4_GNM_TOUCH_MAP_DIRECT=0` is the explicit troubleshooting switch that
+  restores the old pixel/D-pad path; `docs`/delivery can ship
+  `diag.env.map-direct-off` from this directory as that file;
+- the flag-OFF legacy cursor/CAS path, colour classifier, non-map menus and
+  the `engine_ready == false` startup fallback are unchanged.  The first map
+  entry still lets the W3251 fallback run when readiness has not been observed
+  yet: it never queues a direct tap and never adds a second action.
+
+### Automatic confirm state machine
+
+A direct tap still only stages a `SetCursor` move (`TAP_RESOLVE_MAP_DIRECT`).
+The confirm is a separate, later step driven by `ogmd_direct_touch_consume()`,
+which the root `scePadRead*` shim calls on every pad poll (about 60 Hz), with or
+without a new tap.  Timing lives in `ogmd_direct_touch.h`:
+
+| constant | value | meaning |
+| --- | --- | --- |
+| `OGMD_MAP_CONFIRM_PULSE_MS` | 110 | `ogmd_ios_input_pulse_buttons(CIRCLE, 110)`, same pulse as the legacy map confirm |
+| `OGMD_MAP_CONFIRM_SETTLE_MS` | 100 | minimum time from SetCursor to Circle; the same consume call can never pulse |
+| `OGMD_MAP_CONFIRM_STABLE_MS` | 50 | the planned cell must stay landed this long after it was first observed |
+| `OGMD_MAP_CONFIRM_DEADLINE_MS` | 650 | give up (no Circle, `reason=timeout`) if the cursor never lands/stays |
+
+After a successful commit the state is armed with the planned cell and the map
+identity snapshot (`P`, `B`, `MLR`, `H`, geometry) from the plan.  Every later
+root pad poll:
+
+1. drops the state without a pulse when a newer tap is queued (last tap wins),
+   the touch layer is suppressed, the app is in the background, the surface is
+   stale, the host scene is no longer gameplay map, or a command/intermission
+   menu is open;
+2. calls `ogmd_map_direct_landing()`.  This is a **camera-free** read: it
+   validates the same `P -> B -> W -> Q -> R/V/H` chain, geometry and cursor
+   through `guest_read_map_state()` but does not read the VP, projection or
+   near/far.  r018 contains `MAP_STATE ... vp_snapshot_mismatch` while the
+   cursor is already at the planned cell (the camera is still moving); that
+   must not cancel the arrival wait.  A read failure is retried until the
+   deadline and never pulses;
+3. requires the cursor world x/z to be the planned cell's exact centre
+   (`origin_x + x + 0.5`, `origin_z + y - height + 0.5`, tolerance 0.05) and
+   the map identity/geometry to be unchanged.  "Elsewhere" before first
+   arrival keeps waiting for the game to process SetCursor; "elsewhere" after
+   arrival cancel matching (`moved_away`); a changed map cancels
+   (`map_changed`);
+4. once the cell has been observed (`arrival_polls >= 1`) and both
+   SETTLE and STABLE have elapsed, emits exactly one 110 ms CIRCLE pulse.  The
+   state is deactivated before the pulse is armed (still under the queue
+   mutex), so one commit can never emit a second Circle.
+
+A failed SetCursor commit (`commit ok=0`) arm nothing and logs
+`MAP_DIRECT confirm not armed ... reason=commit_failed`; a plan miss is still
+rejected without a queue.  The initial landed read in the commit call is
+diagnostic and may already be `match=1` (W3260); it only seeds the first
+arrival observation - the pulse is always a later pad poll.
+
+The state is guarded by `g_taps_mutex` (the same lock as the tap queue, which
+also protects the epoch used to detect a cancel racing the guest commit).
+`ogmd_direct_touch_cancel_pending()` now drops a pending confirm too and is
+called on every new touch-down from `tacticalBeginAtPoint` so a second quick
+tap supersedes the first tap's queued move/confirm before its own 260 ms
+defer window completes.  `set_suppressed(true)` and `configure()` do the same.
+Starting the forwarded multi-touch group (`beginForwarding`, i.e. a second
+finger for two-finger cancel/pinch/swipe) also calls it, so a pending confirm
+can never fire from the middle of that gesture.
+The double-tap pair path and its `OGMD_PAD_CIRCLE` behaviour are untouched:
+a pair is decided at the second down before any direct tap reaches the root
+queue, and a direct confirm fires after the 260 ms pair window.  The legacy
+classifier guard (`_confirmTile` + arrival recheck) is not used by this path.
+
+Logs (all through `host.diag`, default on): `MAP_DIRECT landed ... match=..`
+on the commit poll, `MAP_DIRECT confirm armed cell=.. settle_ms=.. stable_ms=..
+deadline_ms=.. pulse_ms=.. initial_landed=..`, `MAP_DIRECT arrival ...`
+when a cell that was not landed at commit arrives, `MAP_DIRECT confirm cancel
+reason=... elapsed_ms=...` on every abort, and `MAP_DIRECT confirm pulse
+cell=.. elapsed_ms=.. stable_ms=.. pulse_ms=110 arrival_polls=.. world=(..)`.
+The old `MAP_DIRECT plan/commit` and `MAP_DIRECT landed` lines are retained.
+
+Host tests (W3284) add 143 checks: successful order
+commit -> landed -> armed -> later pulse, exactly-once and exact 110 ms
+duration, commit fail, never-lands timeout at 650 ms, delayed arrival
+(stability window), cursor moved away, VP snapshot mismatch survival, scene
+leave, suppression/cancel, command menu open, map change, queued A+B where
+only B pulses, a second tap replacing an already-armed first confirm, and a
+second tap that fails to plan still cancelling the first tap's pending pulse.
+The old legacy tests now set `PS4_GNM_TOUCH_MAP_DIRECT=0` explicitly; the
+default-on, `=0` and `=1` gate cases are pinned.
+
+Residual on-device questions: the pulse is emitted from the root pad poll
+~100-150 ms after the synchronous SetCursor; whether the game has finished
+any internal cursor transition by then can only be confirmed in r019 (logs
+show whether a command menu opened after the pulse).  A dialogue overlay that
+does not change host `scene_state` and is not a resolver menu cannot be seen
+by the C core; it would consume the Circle as an ordinary dialogue advance.
+The new timing is not yet run on a device.

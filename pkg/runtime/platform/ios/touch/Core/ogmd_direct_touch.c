@@ -54,6 +54,10 @@ static bool g_host_installed = false;
 static OgmdMapCell g_map_direct_cell;
 static uint64_t g_map_direct_mlr = 0;
 static bool g_map_direct_pending = false;
+// W3284: the validated plan snapshot is kept until consume() has committed the
+// cell; the auto-confirm then compares later landing reads against this map
+// identity/geometry.  Root-thread only, like the pending target above.
+static OgmdMapDirectState g_map_direct_plan_state;
 
 // W3251: snapshot of the last root-thread read_state() result, published for
 // the UIKit sample callback.  The overlay checks this before suppressing the
@@ -96,6 +100,37 @@ static void touch_diag(const char *fmt, ...) {
     g_host.diag(g_host.user, line);
 }
 
+// W3284: pending automatic Circle after a committed map-direct move.  All
+// fields are guarded by g_taps_mutex; the plan snapshot is large but the state
+// changes only on the root pad-read thread (plus cancellation from the main
+// thread).  g_map_confirm_epoch detects a cancellation that races the guest
+// SetCursor call: consume() only arms the wait if no cancel happened since it
+// popped the tap.
+typedef struct MapDirectConfirm {
+    bool active;
+    OgmdMapCell cell;
+    uint64_t commit_us;
+    uint64_t first_arrival_us;
+    uint32_t arrival_polls; // >= 1 once the planned cell centre was observed
+    OgmdMapDirectState expected;
+} MapDirectConfirm;
+
+static MapDirectConfirm g_map_confirm;
+static uint64_t g_map_confirm_epoch = 0;
+
+static void map_confirm_cancel_locked(const char *reason, uint64_t now_us) {
+    g_map_confirm_epoch++;
+    if (!g_map_confirm.active) return;
+    const uint64_t commit_us = g_map_confirm.commit_us;
+    g_map_confirm.active = false;
+    g_map_confirm.arrival_polls = 0;
+    if (reason != NULL) {
+        const double elapsed_ms =
+            now_us >= commit_us ? (double)(now_us - commit_us) * 0.001 : 0.0;
+        touch_diag("MAP_DIRECT confirm cancel reason=%s elapsed_ms=%.2f", reason, elapsed_ms);
+    }
+}
+
 void ogmd_direct_touch_configure(const OgmdTouchHost *host) {
     pthread_mutex_lock(&g_taps_mutex);
     if (host) {
@@ -109,6 +144,9 @@ void ogmd_direct_touch_configure(const OgmdTouchHost *host) {
     g_tap_count = 0;
     g_map_direct_pending = false;
     g_map_direct_mlr = 0;
+    memset(&g_map_direct_plan_state, 0, sizeof(g_map_direct_plan_state));
+    memset(&g_map_confirm, 0, sizeof(g_map_confirm));
+    g_map_confirm_epoch++;
     atomic_store_explicit(&g_map_engine_ready, 0, memory_order_relaxed);
     atomic_store_explicit(&g_map_engine_reason, "unobserved", memory_order_relaxed);
     atomic_store_explicit(&g_has_tap, false, memory_order_release);
@@ -140,6 +178,7 @@ void ogmd_direct_touch_cancel_pending(void) {
     g_tap_first = 0;
     g_tap_count = 0;
     atomic_store_explicit(&g_has_tap, false, memory_order_release);
+    map_confirm_cancel_locked("cancel_pending", host_now_us());
     pthread_mutex_unlock(&g_taps_mutex);
 }
 
@@ -325,11 +364,13 @@ static bool guest_write(const GuestAccess *guest, uint64_t addr, const void *val
 }
 
 // ---------------------------------------------------------------------------
-// W3227: engine-state map direct touch (default off).
+// W3227/W3284: engine-state map direct touch (default on).
 // ---------------------------------------------------------------------------
 
 bool ogmd_map_direct_enabled(const char *env_value) {
-    return env_value != NULL && strcmp(env_value, "1") == 0;
+    // W3284: default ON; only the exact value "0" restores the old pixel path.
+    // "1" (the r018 diagnostic file) and every other value stay enabled.
+    return env_value == NULL || strcmp(env_value, "0") != 0;
 }
 
 static bool map_direct_feature_on(void) {
@@ -436,64 +477,61 @@ static bool map_state_fail_read(OgmdMapDirectState *out, const char *error, cons
     return false;
 }
 
-bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) {
-    if (out == NULL) return false;
-    memset(out, 0, sizeof(*out));
-    out->error = "null_context";
-    out->reason = "null_context";
-    if (context == NULL || context->mem_base == NULL)
-        return map_state_fail(out, "null_context", context == NULL ? "null_context" : "no_mem_base");
-    GuestAccess guest = {context, &out->writeonly_direct_read};
+// W3284: read and validate the map logic/geometry/cursor chain.  This is the
+// first phase of ogmd_map_direct_read_state() and is shared with the
+// post-SetCursor arrival check, which must keep working while the camera is
+// updating and the VP snapshot is transiently inconsistent (r018 logs).
+static bool map_direct_read_anchor(GuestAccess *guest, OgmdMapDirectState *out) {
     uint64_t p = 0, b = 0, w = 0, q = 0, mlr = 0, r = 0;
-    if (!guest_read_map_state(&guest, OGMD_ADDR_MAP_ROOT_HOLDER, &p, sizeof(p))) {
+    if (!guest_read_map_state(guest, OGMD_ADDR_MAP_ROOT_HOLDER, &p, sizeof(p))) {
         return map_state_fail_read(out, "p", "p_read_fail", OGMD_ADDR_MAP_ROOT_HOLDER);
     }
     out->p = p;
     if (p == 0) return map_state_fail(out, "p", "p_zero");
     const uint64_t b_addr = p + 0x8038ULL;
     out->p_b_addr = b_addr;
-    if (!guest_read_map_state(&guest, b_addr, &b, sizeof(b))) {
+    if (!guest_read_map_state(guest, b_addr, &b, sizeof(b))) {
         return map_state_fail_read(out, "b", "b_read_fail", b_addr);
     }
     out->b = b;
     if (b == 0) return map_state_fail(out, "b", "b_zero");
-    if (!guest_read_map_state(&guest, b + 0x678ULL, &w, sizeof(w))) {
+    if (!guest_read_map_state(guest, b + 0x678ULL, &w, sizeof(w))) {
         return map_state_fail_read(out, "w", "w_read_fail", b + 0x678ULL);
     }
     out->w = w;
     if (w == 0) return map_state_fail(out, "w", "w_zero");
-    if (!guest_read_map_state(&guest, w + 0x10ULL, &q, sizeof(q))) {
+    if (!guest_read_map_state(guest, w + 0x10ULL, &q, sizeof(q))) {
         return map_state_fail_read(out, "q", "q_read_fail", w + 0x10ULL);
     }
     out->q = q;
     if (q == 0) return map_state_fail(out, "q", "q_zero");
     mlr = q + 0x1700ULL;
     out->mlr = mlr;
-    if (!guest_read_map_state(&guest, mlr, &r, sizeof(r))) {
+    if (!guest_read_map_state(guest, mlr, &r, sizeof(r))) {
         return map_state_fail_read(out, "r", "r_read_fail", mlr);
     }
     out->r = r;
     if (r == 0) return map_state_fail(out, "r", "r_zero");
     if (r != b + 0x5e0ULL) return map_state_fail(out, "r_mismatch", "r_mismatch");
     uint32_t vtable = 0;
-    if (!guest_read_map_state(&guest, r, &vtable, sizeof(vtable))) {
+    if (!guest_read_map_state(guest, r, &vtable, sizeof(vtable))) {
         return map_state_fail_read(out, "r_vtable_read", "r_vtable_read", r);
     }
     out->r_vtable = vtable;
     if (vtable != (uint32_t)OGMD_MAP_R_VTABLE)
         return map_state_fail(out, "r_vtable", "r_vtable");
     uint64_t backlink = 0;
-    if (!guest_read_map_state(&guest, r + 8ULL, &backlink, sizeof(backlink))) {
+    if (!guest_read_map_state(guest, r + 8ULL, &backlink, sizeof(backlink))) {
         return map_state_fail_read(out, "r_backlink", "r_backlink_read", r + 8ULL);
     }
     if (backlink != b) return map_state_fail(out, "r_backlink", "r_backlink");
     uint64_t visual = 0, h = 0;
-    if (!guest_read_map_state(&guest, b + 0x8b50ULL, &visual, sizeof(visual))) {
+    if (!guest_read_map_state(guest, b + 0x8b50ULL, &visual, sizeof(visual))) {
         return map_state_fail_read(out, "visual", "visual_read", b + 0x8b50ULL);
     }
     out->visual = visual;
     if (visual == 0) return map_state_fail(out, "visual", "visual_zero");
-    if (!guest_read_map_state(&guest, visual + 0x1e0ULL, &h, sizeof(h))) {
+    if (!guest_read_map_state(guest, visual + 0x1e0ULL, &h, sizeof(h))) {
         return map_state_fail_read(out, "h", "h_read", visual + 0x1e0ULL);
     }
     out->geometry_obj = h;
@@ -501,14 +539,14 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
 
     OgmdMapGeometry g;
     memset(&g, 0, sizeof(g));
-    if (!guest_read_map_state(&guest, h + 0xe8ULL, &g.width, sizeof(g.width)) ||
-        !guest_read_map_state(&guest, h + 0xecULL, &g.height, sizeof(g.height)) ||
-        !guest_read_map_state(&guest, h + 0x310ULL, &g.min_x, sizeof(g.min_x)) ||
-        !guest_read_map_state(&guest, h + 0x314ULL, &g.min_y, sizeof(g.min_y)) ||
-        !guest_read_map_state(&guest, h + 0x318ULL, &g.max_x, sizeof(g.max_x)) ||
-        !guest_read_map_state(&guest, h + 0x31cULL, &g.max_y, sizeof(g.max_y)) ||
-        !guest_read_map_state(&guest, h + 0x320ULL, &g.origin_x, sizeof(g.origin_x)) ||
-        !guest_read_map_state(&guest, h + 0x324ULL, &g.origin_z, sizeof(g.origin_z))) {
+    if (!guest_read_map_state(guest, h + 0xe8ULL, &g.width, sizeof(g.width)) ||
+        !guest_read_map_state(guest, h + 0xecULL, &g.height, sizeof(g.height)) ||
+        !guest_read_map_state(guest, h + 0x310ULL, &g.min_x, sizeof(g.min_x)) ||
+        !guest_read_map_state(guest, h + 0x314ULL, &g.min_y, sizeof(g.min_y)) ||
+        !guest_read_map_state(guest, h + 0x318ULL, &g.max_x, sizeof(g.max_x)) ||
+        !guest_read_map_state(guest, h + 0x31cULL, &g.max_y, sizeof(g.max_y)) ||
+        !guest_read_map_state(guest, h + 0x320ULL, &g.origin_x, sizeof(g.origin_x)) ||
+        !guest_read_map_state(guest, h + 0x324ULL, &g.origin_z, sizeof(g.origin_z))) {
         return map_state_fail_read(out, "geometry_read", "geometry_read", h);
     }
     out->geometry = g;
@@ -519,20 +557,35 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     // 0x10.  This is the grid->world elevation source (R+0x68 / _fn_0x35c500),
     // unlike B+0x385c4 which is only the last cursor's elevation.
     uint64_t cell_table = 0;
-    if (!guest_read_map_state(&guest, h + 0x300ULL, &cell_table, sizeof(cell_table))) {
+    if (!guest_read_map_state(guest, h + 0x300ULL, &cell_table, sizeof(cell_table))) {
         return map_state_fail_read(out, "cell_table_read", "cell_table_read", h + 0x300ULL);
     }
     out->cell_table = cell_table;
 
     float plane_y = 0.0f, cursor_x = 0.0f, cursor_z = 0.0f;
-    if (!guest_read_map_state(&guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
+    if (!guest_read_map_state(guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
         return map_state_fail_read(out, "plane_read", "plane_read", b + 0x385c4ULL);
     }
     out->plane_y = plane_y;
     if (!isfinite(plane_y) || fabsf(plane_y) > 128.0f)
         return map_state_fail(out, "plane_invalid", "plane_invalid");
-    (void)guest_read_map_state(&guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
-    (void)guest_read_map_state(&guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
+    (void)guest_read_map_state(guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
+    (void)guest_read_map_state(guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
+    out->cursor_x = cursor_x;
+    out->cursor_z = cursor_z;
+    return true;
+}
+
+bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) {
+    if (out == NULL) return false;
+    memset(out, 0, sizeof(*out));
+    out->error = "null_context";
+    out->reason = "null_context";
+    if (context == NULL || context->mem_base == NULL)
+        return map_state_fail(out, "null_context", context == NULL ? "null_context" : "no_mem_base");
+    GuestAccess guest = {context, &out->writeonly_direct_read};
+    if (!map_direct_read_anchor(&guest, out)) return false;
+    const uint64_t p = out->p;
 
     // W3272: the real camera chain (W3267): P -> Rm=*(P+0x8030) ->
     // C=*(Rm+0x20); source VP= C+0x1d0, PCamera snapshot C+0x2b0 (the
@@ -644,20 +697,65 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     out->valid = true;
     out->error = "ok";
     out->reason = "ok";
-    out->p = p;
-    out->b = b;
-    out->w = w;
-    out->q = q;
-    out->mlr = mlr;
-    out->r = r;
-    out->r_vtable = vtable;
-    out->visual = visual;
-    out->geometry_obj = h;
-    out->geometry = g;
-    out->plane_y = plane_y;
-    out->cursor_x = cursor_x;
-    out->cursor_z = cursor_z;
     return true;
+}
+
+static bool map_geometry_same(const OgmdMapGeometry *a, const OgmdMapGeometry *b) {
+    return a->width == b->width && a->height == b->height && a->min_x == b->min_x &&
+           a->min_y == b->min_y && a->max_x == b->max_x && a->max_y == b->max_y &&
+           a->origin_x == b->origin_x && a->origin_z == b->origin_z;
+}
+
+// W3284: post-SetCursor arrival check.  It shares the map-state read helper
+// and the logic/geometry/cursor validation with read_state() but deliberately
+// does not touch the camera or VP: r018's log contains vp_snapshot_mismatch
+// while the cursor is already at the planned cell because the camera is still
+// moving.  Identity and the exact cell centre are required so a cursor that
+// was moved elsewhere (or a different map) can never be confirmed.
+OgmdMapLanding ogmd_map_direct_landing(GuestContext *context,
+                                       const OgmdMapDirectState *expected,
+                                       const OgmdMapCell *planned, OgmdMapCell *landed_cell,
+                                       float *world_x, float *world_y, float *world_z,
+                                       const char **reason) {
+    if (reason) *reason = "null";
+    if (landed_cell) landed_cell->x = landed_cell->y = 0;
+    if (world_x) *world_x = 0.0f;
+    if (world_y) *world_y = 0.0f;
+    if (world_z) *world_z = 0.0f;
+    if (context == NULL || context->mem_base == NULL || expected == NULL || planned == NULL)
+        return OGMD_MAP_LANDING_UNREADABLE;
+    OgmdMapDirectState s;
+    memset(&s, 0, sizeof(s));
+    GuestAccess guest = {context, &s.writeonly_direct_read};
+    if (!map_direct_read_anchor(&guest, &s)) {
+        if (reason) *reason = s.reason ? s.reason : "read_state";
+        return OGMD_MAP_LANDING_UNREADABLE;
+    }
+    if (world_x) *world_x = s.cursor_x;
+    if (world_y) *world_y = s.plane_y;
+    if (world_z) *world_z = s.cursor_z;
+    if (s.p != expected->p || s.b != expected->b || s.mlr != expected->mlr ||
+        s.geometry_obj != expected->geometry_obj ||
+        !map_geometry_same(&s.geometry, &expected->geometry)) {
+        if (reason) *reason = "map_changed";
+        return OGMD_MAP_LANDING_CHANGED;
+    }
+    OgmdMapCell got = {0, 0};
+    if (!ogmd_map_raw_cell_from_world(&s.geometry, s.cursor_x, s.cursor_z, &got)) {
+        if (reason) *reason = "cursor_invalid";
+        return OGMD_MAP_LANDING_UNREADABLE;
+    }
+    if (landed_cell) *landed_cell = got;
+    float ex = 0.0f, ez = 0.0f;
+    ogmd_map_cell_centre_xz(&s.geometry, planned->x, planned->y, &ex, &ez);
+    if (!ogmd_map_cell_in_grid(&s.geometry, planned->x, planned->y) || got.x != planned->x ||
+        got.y != planned->y || fabsf(s.cursor_x - ex) > 0.05f ||
+        fabsf(s.cursor_z - ez) > 0.05f) {
+        if (reason) *reason = "elsewhere";
+        return OGMD_MAP_LANDING_ELSEWHERE;
+    }
+    if (reason) *reason = "arrived";
+    return OGMD_MAP_LANDING_ARRIVED;
 }
 
 static void map_log_matrix16(const char *tag, const float m[16]) {
@@ -816,11 +914,22 @@ static bool map_direct_commit_guest(GuestContext *ctx, uint64_t mlr, const OgmdM
     return true;
 }
 #else
+// Host tests cannot execute lifted guest code.  They may install a callback
+// that writes the same cursor world point the guest SetCursor does (W3284),
+// so the auto-confirm state machine can be exercised end to end.  There is no
+// such hook in production builds.
+static OgmdMapDirectTestCommitFn g_test_commit_fn = NULL;
+static void *g_test_commit_user = NULL;
+
+void ogmd_map_direct_test_set_commit(OgmdMapDirectTestCommitFn fn, void *user) {
+    g_test_commit_fn = fn;
+    g_test_commit_user = user;
+}
+
 static bool map_direct_commit_guest(GuestContext *ctx, uint64_t mlr, const OgmdMapCell *cell) {
     (void)ctx;
-    (void)mlr;
-    (void)cell;
-    return false; // host tests cannot execute lifted guest code
+    if (g_test_commit_fn == NULL) return false;
+    return g_test_commit_fn(g_test_commit_user, mlr, cell);
 }
 #endif
 
@@ -1040,12 +1149,12 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         return TAP_RESOLVE_PASS_CIRCLE;
     }
 
-    // W3227: engine-state normalized map direct touch (default OFF).  The
-    // legacy path below reads the GPU-only 0x1037b320 cursor (prot=0x2) and can
-    // never commit on retail; when PS4_GNM_TOUCH_MAP_DIRECT=1 we instead
-    // resolve the tap through the PS4 map geometry / view-projection and stage
-    // an absolute grid cell.  The guest SetCursor call happens in consume()
-    // after vm_mutex is released.
+    // W3227/W3284: engine-state normalized map direct touch (default ON; only
+    // PS4_GNM_TOUCH_MAP_DIRECT=0 disables it).  The legacy path below reads the
+    // GPU-only 0x1037b320 cursor (prot=0x2) and can never commit on retail;
+    // when enabled we instead resolve the tap through the PS4 map geometry /
+    // view-projection and stage an absolute grid cell.  The guest SetCursor
+    // call happens in consume() after vm_mutex is released.
     g_map_direct_pending = false;
     if (map_direct_feature_on()) {
         OgmdMapDirectState state;
@@ -1059,6 +1168,7 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
                                                     &ground_y, &ground_hits)) {
             g_map_direct_cell = cell;
             g_map_direct_mlr = state.mlr;
+            g_map_direct_plan_state = state; // W3284: expected map identity/geometry
             g_map_direct_pending = true;
             touch_diag("MAP_DIRECT plan gx=%.4f gy=%.4f cell=(%d,%d) size=%dx%d view=[%d..%d,%d..%d] "
                        "origin=(%.4f,%.4f) plane_y=%.4f ground_y=%.4f hits=%d P=0x%llx B=0x%llx "
@@ -1314,26 +1424,13 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
     pthread_mutex_unlock(&context->vm_mutex);
 }
 
-void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
-    // The root process owns gameplay; worker pad polls must not mutate the cursor.
-    if (!context || context->process_ctx != context) {
-        if (atomic_load_explicit(&g_has_tap, memory_order_acquire))
-            touch_diag("consume reject=not_root");
-        return;
-    }
-    if (!atomic_load_explicit(&g_has_tap, memory_order_acquire)) return;
-
-    pthread_mutex_lock(&g_taps_mutex);
-    if (g_tap_count == 0) {
-        pthread_mutex_unlock(&g_taps_mutex);
-        return;
-    }
-    const PendingTap tap = g_taps[g_tap_first];
-    g_tap_first = (g_tap_first + 1) % OGMD_TAP_QUEUE;
-    --g_tap_count;
-    atomic_store_explicit(&g_has_tap, g_tap_count != 0, memory_order_release);
-    pthread_mutex_unlock(&g_taps_mutex);
-
+// W3284: apply one tap popped from the queue.  The old body of consume(); a
+// new tap already superseded any pending auto-confirm before this runs and
+// `confirm_epoch` is the resulting epoch so a cancel during the guest commit
+// prevents the wait from being armed again.
+static void consume_tap(GuestContext *context, const PendingTap *tap_in, uint64_t now_us,
+                        uint64_t confirm_epoch) {
+    const PendingTap tap = *tap_in;
     const double age_ms = (double)(now_us - tap.at_us) * 0.001;
     if (atomic_load_explicit(&g_suppressed, memory_order_acquire)) {
         touch_diag("consume reject=suppressed gx=%.4f gy=%.4f age=%.2fms", tap.gx, tap.gy, age_ms);
@@ -1395,32 +1492,67 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
         const bool committed = ogmd_map_direct_commit(context, &g_map_direct_cell);
         touch_diag("MAP_DIRECT commit cell=(%d,%d) ok=%d", g_map_direct_cell.x, g_map_direct_cell.y,
                    committed ? 1 : 0);
-        if (committed && pthread_mutex_lock(&context->vm_mutex) == 0) {
-            // W3260: read the actual post-SetCursor world point (B+0x385c0/c4/c8)
-            // and convert it with the same H formula.  This separates a wrong
-            // plan (landed==planned) from a wrong MapPoint/SetCursor payload
-            // (landed!=planned).
-            OgmdMapDirectState landed_state;
-            if (ogmd_map_direct_read_state(context, &landed_state) && landed_state.valid) {
-                OgmdMapCell landed_cell = {0, 0};
-                if (ogmd_map_raw_cell_from_world(&landed_state.geometry, landed_state.cursor_x,
-                                                 landed_state.cursor_z, &landed_cell)) {
-                    const bool match = landed_cell.x == g_map_direct_cell.x &&
-                                       landed_cell.y == g_map_direct_cell.y;
-                    touch_diag("MAP_DIRECT landed cell=(%d,%d) planned=(%d,%d) match=%d "
-                               "world=(%.4f,%.4f,%.4f)",
-                               landed_cell.x, landed_cell.y, g_map_direct_cell.x,
-                               g_map_direct_cell.y, match ? 1 : 0, landed_state.cursor_x,
-                               landed_state.plane_y, landed_state.cursor_z);
-                } else {
-                    touch_diag("MAP_DIRECT landed FAILED world=(%.4f,%.4f,%.4f)",
-                               landed_state.cursor_x, landed_state.plane_y, landed_state.cursor_z);
-                }
-            } else {
-                touch_diag("MAP_DIRECT landed read_state failed reason=%s",
-                           landed_state.reason ? landed_state.reason : "?");
+        const OgmdMapCell planned = g_map_direct_cell;
+        const bool committed_ok = committed;
+        if (committed_ok) {
+            // W3260/W3284: read the actual post-SetCursor world point
+            // (B+0x385c0/c4/c8) with the same H formula.  This first read is
+            // diagnostic and the first arrival observation only: the Circle
+            // pulse never happens in this consume() call.  The landing read
+            // deliberately ignores the camera/VP because r018 shows
+            // vp_snapshot_mismatch while the camera catches up with the move.
+            OgmdMapCell landed = {0, 0};
+            float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+            const char *why = "unread";
+            OgmdMapLanding landing = OGMD_MAP_LANDING_UNREADABLE;
+            if (pthread_mutex_lock(&context->vm_mutex) == 0) {
+                landing = ogmd_map_direct_landing(context, &g_map_direct_plan_state, &planned,
+                                                  &landed, &wx, &wy, &wz, &why);
+                pthread_mutex_unlock(&context->vm_mutex);
             }
-            pthread_mutex_unlock(&context->vm_mutex);
+            if (landing == OGMD_MAP_LANDING_ARRIVED) {
+                touch_diag("MAP_DIRECT landed cell=(%d,%d) planned=(%d,%d) match=1 "
+                           "world=(%.4f,%.4f,%.4f)",
+                           landed.x, landed.y, planned.x, planned.y, wx, wy, wz);
+            } else if (landing == OGMD_MAP_LANDING_ELSEWHERE) {
+                touch_diag("MAP_DIRECT landed cell=(%d,%d) planned=(%d,%d) match=0 "
+                           "world=(%.4f,%.4f,%.4f) reason=elsewhere",
+                           landed.x, landed.y, planned.x, planned.y, wx, wy, wz);
+            } else if (landing == OGMD_MAP_LANDING_CHANGED) {
+                touch_diag("MAP_DIRECT landed map_changed planned=(%d,%d) world=(%.4f,%.4f,%.4f) "
+                           "reason=map_changed",
+                           planned.x, planned.y, wx, wy, wz);
+            } else {
+                touch_diag("MAP_DIRECT landed unreadable planned=(%d,%d) reason=%s", planned.x,
+                           planned.y, why);
+            }
+            const bool arrived = landing == OGMD_MAP_LANDING_ARRIVED;
+            // Arm the one-shot auto-confirm.  It can only pulse from a later
+            // pad read after SETTLE/STABLE time; a cancel that raced the guest
+            // call (epoch changed) leaves it disarmed.
+            pthread_mutex_lock(&g_taps_mutex);
+            if (g_map_confirm_epoch == confirm_epoch) {
+                memset(&g_map_confirm, 0, sizeof(g_map_confirm));
+                g_map_confirm.active = true;
+                g_map_confirm.cell = planned;
+                g_map_confirm.commit_us = now_us;
+                g_map_confirm.expected = g_map_direct_plan_state;
+                g_map_confirm.arrival_polls = arrived ? 1u : 0u;
+                g_map_confirm.first_arrival_us = arrived ? now_us : 0ULL;
+                touch_diag("MAP_DIRECT confirm armed cell=(%d,%d) settle_ms=%d stable_ms=%d "
+                           "deadline_ms=%d pulse_ms=%d initial_landed=%d",
+                           planned.x, planned.y, OGMD_MAP_CONFIRM_SETTLE_MS,
+                           OGMD_MAP_CONFIRM_STABLE_MS, OGMD_MAP_CONFIRM_DEADLINE_MS,
+                           OGMD_MAP_CONFIRM_PULSE_MS, arrived ? 1 : 0);
+            } else {
+                touch_diag("MAP_DIRECT confirm not armed cell=(%d,%d) reason=cancelled_during_commit",
+                           planned.x, planned.y);
+            }
+            pthread_mutex_unlock(&g_taps_mutex);
+        } else {
+            // A failed SetCursor commit must never produce a Circle.
+            touch_diag("MAP_DIRECT confirm not armed cell=(%d,%d) reason=commit_failed", planned.x,
+                       planned.y);
         }
         g_map_direct_pending = false;
     }
@@ -1429,6 +1561,203 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
                           : resolution == TAP_RESOLVE_PASS_CIRCLE ? "fallback CIRCLE(110ms)"
                                                                   : "reject(no Circle)";
     touch_diag("consume %s gx=%.4f gy=%.4f age=%.2fms", outcome, tap.gx, tap.gy, age_ms);
+}
+
+// W3284: the resolver's branch B/C (tactical command/unit menu) and the
+// intermission root menu are open.  Read-only with the same fields/validation
+// styles the resolver uses.  A menu that appeared after SetCursor was queued
+// means the pending auto-confirm is stale and must not fire into it.
+static bool map_direct_game_menu_open(const GuestAccess *guest) {
+    uint64_t interm_vt = 0;
+    uint32_t interm_sub = 0;
+    int32_t interm_row = -1;
+    if (guest_read(guest, OGMD_ADDR_INTERM_VTABLE, &interm_vt, sizeof(interm_vt)) &&
+        interm_vt == OGMD_INTERM_VTABLE_SIG &&
+        guest_read(guest, OGMD_ADDR_INTERM_SUBSTATE, &interm_sub, sizeof(interm_sub)) &&
+        interm_sub == 0u &&
+        guest_read(guest, OGMD_ADDR_INTERM_ROW, &interm_row, sizeof(interm_row)) &&
+        interm_row >= 0 && interm_row <= 6)
+        return true;
+    uint64_t menu_obj = 0;
+    if (guest_read(guest, OGMD_ADDR_TACT_MENU_ROOT, &menu_obj, sizeof(menu_obj)) &&
+        menu_obj >= 0x20000000ULL && menu_obj < 0x80000000ULL && (menu_obj & 7ULL) == 0ULL) {
+        uint64_t obj_head = 0;
+        if (guest_read(guest, menu_obj, &obj_head, sizeof(obj_head))) {
+            if (obj_head == 0ULL) {
+                uint32_t f120 = 0, f128 = 0;
+                int32_t cur7 = -1;
+                if (guest_read(guest, menu_obj + 0x128ULL, &f128, sizeof(f128)) && f128 == 1u &&
+                    guest_read(guest, menu_obj + 0x120ULL, &f120, sizeof(f120)) &&
+                    (f120 & 0xffu) == 1u &&
+                    guest_read(guest, menu_obj + 0x124ULL, &cur7, sizeof(cur7)) && cur7 >= 0 &&
+                    cur7 <= 6)
+                    return true;
+            } else if (obj_head == OGMD_UNIT_MENU_VTABLE_SIG) {
+                int32_t cur_u = -1;
+                if (guest_read(guest, menu_obj + 0x6c28ULL, &cur_u, sizeof(cur_u)) &&
+                    cur_u >= 0 && cur_u <= 5)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+// W3284: one auto-confirm tick, called from consume() on every root pad read
+// (with or without a new tap).  It takes g_taps_mutex around state updates;
+// guest reads happen under context->vm_mutex with the queue mutex released so
+// the main thread can always cancel/supersede promptly.  A one-shot Circle is
+// armed while still holding g_taps_mutex, so a tap that arrives after the
+// empty-queue check is ordered after this pulse (it is a new input, and it
+// supersedes any later pending state).
+static void map_confirm_service(GuestContext *context, uint64_t now_us) {
+    pthread_mutex_lock(&g_taps_mutex);
+    if (!g_map_confirm.active) {
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    if (g_tap_count > 0) {
+        map_confirm_cancel_locked("superseded_by_tap", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    if (atomic_load_explicit(&g_suppressed, memory_order_acquire) || host_background() ||
+        !host_surface_fresh() || host_scene_state() != 1) {
+        map_confirm_cancel_locked("state", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    const uint64_t epoch = g_map_confirm_epoch;
+    const uint64_t commit_us = g_map_confirm.commit_us;
+    if (now_us < commit_us) {
+        map_confirm_cancel_locked("time_went_back", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    const uint64_t elapsed_us = now_us - commit_us;
+    if (elapsed_us > (uint64_t)OGMD_MAP_CONFIRM_DEADLINE_MS * 1000ULL) {
+        map_confirm_cancel_locked("timeout", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    const MapDirectConfirm local = g_map_confirm;
+    pthread_mutex_unlock(&g_taps_mutex);
+
+    bool menu_open = false;
+    OgmdMapCell landed = {0, 0};
+    float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+    const char *why = "vm_mutex";
+    OgmdMapLanding landing = OGMD_MAP_LANDING_UNREADABLE;
+    if (pthread_mutex_lock(&context->vm_mutex) == 0) {
+        const GuestAccess guest = {context, NULL};
+        menu_open = map_direct_game_menu_open(&guest);
+        if (!menu_open) {
+            why = "unread";
+            landing = ogmd_map_direct_landing(context, &local.expected, &local.cell, &landed, &wx,
+                                              &wy, &wz, &why);
+        }
+        pthread_mutex_unlock(&context->vm_mutex);
+    }
+
+    pthread_mutex_lock(&g_taps_mutex);
+    // A cancel/supersede/new commit while the guest was being read wins.
+    if (!g_map_confirm.active || g_map_confirm_epoch != epoch ||
+        g_map_confirm.commit_us != commit_us) {
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    if (g_tap_count > 0) {
+        map_confirm_cancel_locked("superseded_by_tap", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    if (menu_open) {
+        map_confirm_cancel_locked("menu_open", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    switch (landing) {
+    case OGMD_MAP_LANDING_CHANGED:
+        map_confirm_cancel_locked("map_changed", now_us);
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    case OGMD_MAP_LANDING_UNREADABLE:
+        // Transient read failure: retry on the next pad read until the
+        // deadline.  It is never a confirmation and never cancels a move that
+        // may already have landed (e.g. a VP snapshot race).
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    case OGMD_MAP_LANDING_ELSEWHERE:
+        if (g_map_confirm.arrival_polls > 0) {
+            // The cursor was already at the target and has since been moved by
+            // someone else: confirming now would hit an unrelated selection.
+            map_confirm_cancel_locked("moved_away", now_us);
+        }
+        // Otherwise the game may not have processed SetCursor yet: keep
+        // waiting (bounded by the deadline).
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    case OGMD_MAP_LANDING_ARRIVED:
+        if (now_us < g_map_confirm.first_arrival_us) {
+            map_confirm_cancel_locked("time_went_back", now_us);
+            pthread_mutex_unlock(&g_taps_mutex);
+            return;
+        }
+        if (g_map_confirm.arrival_polls == 0) {
+            g_map_confirm.first_arrival_us = now_us;
+            g_map_confirm.arrival_polls = 1;
+            touch_diag("MAP_DIRECT arrival cell=(%d,%d) after_ms=%.2f world=(%.4f,%.4f,%.4f)",
+                       landed.x, landed.y, (double)elapsed_us * 0.001, wx, wy, wz);
+        } else {
+            g_map_confirm.arrival_polls++;
+        }
+        if (elapsed_us >= (uint64_t)OGMD_MAP_CONFIRM_SETTLE_MS * 1000ULL &&
+            now_us - g_map_confirm.first_arrival_us >=
+                (uint64_t)OGMD_MAP_CONFIRM_STABLE_MS * 1000ULL) {
+            // The only Circle pulse of this move.  Deactivate first so nothing
+            // after the pulse can emit a second one for the same commit.
+            ogmd_ios_input_pulse_buttons(OGMD_PAD_CIRCLE, OGMD_MAP_CONFIRM_PULSE_MS);
+            touch_diag("MAP_DIRECT confirm pulse cell=(%d,%d) elapsed_ms=%.2f stable_ms=%.2f "
+                       "pulse_ms=%d arrival_polls=%u world=(%.4f,%.4f,%.4f)",
+                       landed.x, landed.y, (double)elapsed_us * 0.001,
+                       (double)(now_us - g_map_confirm.first_arrival_us) * 0.001,
+                       OGMD_MAP_CONFIRM_PULSE_MS, g_map_confirm.arrival_polls, wx, wy, wz);
+            g_map_confirm.active = false;
+            g_map_confirm.arrival_polls = 0;
+            g_map_confirm_epoch++;
+        }
+        pthread_mutex_unlock(&g_taps_mutex);
+        return;
+    }
+    pthread_mutex_unlock(&g_taps_mutex);
+}
+
+void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
+    // The root process owns gameplay; worker pad polls must not mutate the cursor.
+    if (!context || context->process_ctx != context) {
+        if (atomic_load_explicit(&g_has_tap, memory_order_acquire))
+            touch_diag("consume reject=not_root");
+        return;
+    }
+    if (atomic_load_explicit(&g_has_tap, memory_order_acquire)) {
+        pthread_mutex_lock(&g_taps_mutex);
+        if (g_tap_count == 0) {
+            pthread_mutex_unlock(&g_taps_mutex);
+        } else {
+            const PendingTap tap = g_taps[g_tap_first];
+            g_tap_first = (g_tap_first + 1) % OGMD_TAP_QUEUE;
+            --g_tap_count;
+            atomic_store_explicit(&g_has_tap, g_tap_count != 0, memory_order_release);
+            // W3284: a new tap supersedes the previous tap's pending
+            // auto-confirm; only the newest tap may ever be confirmed.
+            map_confirm_cancel_locked("new_tap", now_us);
+            const uint64_t confirm_epoch = g_map_confirm_epoch;
+            pthread_mutex_unlock(&g_taps_mutex);
+            consume_tap(context, &tap, now_us, confirm_epoch);
+        }
+    }
+    // No tap needed: every root pad read is a tick for the pending confirm.
+    map_confirm_service(context, now_us);
 }
 
 bool ogmd_direct_touch_on_tap(float norm_x, float norm_y, int win_w, int win_h) {

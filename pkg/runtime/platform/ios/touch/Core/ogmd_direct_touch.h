@@ -101,7 +101,7 @@ int ogmd_direct_touch_scene_hint(void);
 void ogmd_direct_touch_observe_scene(struct GuestContext *context);
 
 // ---------------------------------------------------------------------------
-// W3227: engine-state "normalized" map direct touch (default OFF)
+// W3227/W3284: engine-state "normalized" map direct touch (default ON)
 // ---------------------------------------------------------------------------
 //
 // PS4 01.01 has no Android pointer(0) table.  The reusable pieces found by the
@@ -117,13 +117,14 @@ void ogmd_direct_touch_observe_scene(struct GuestContext *context);
 //   C+0x1d0                  real map view-projection (row-major, row-vector)
 //   C+0x2b0                  same-frame PCamera snapshot of C+0x1d0
 //
-// The feature gate is the exact environment value "1"
-// (PS4_GNM_TOUCH_MAP_DIRECT=1); any other value keeps the old pixel/D-pad
-// behaviour.  Everything below is read-only except the feature-gated
-// SetCursor call made by ogmd_direct_touch_consume after it releases the VM
-// mutex.
+// W3284: the feature is ON when PS4_GNM_TOUCH_MAP_DIRECT is unset.  Only the
+// exact value "0" restores the old pixel/D-pad behaviour; "1" and every other
+// value stay ON, so existing diagnostic files written for r018 keep working.
+// Everything below is read-only except the feature-gated SetCursor call made
+// by ogmd_direct_touch_consume after it releases the VM mutex.
 
-// Pure predicate so the gate itself is covered by host tests.
+// Pure predicate so the gate itself is covered by host tests.  NULL (unset)
+// and every value other than the exact ASCII string "0" are enabled.
 bool ogmd_map_direct_enabled(const char *env_value);
 
 // Read-only PS4 map-state snapshot.  The caller MUST hold context->vm_mutex.
@@ -192,6 +193,56 @@ bool ogmd_map_direct_plan(const OgmdMapDirectState *state, float gx, float gy, O
 bool ogmd_map_direct_plan_ground(struct GuestContext *context, const OgmdMapDirectState *state,
                                  float gx, float gy, OgmdMapCell *cell, float *ground_y,
                                  int *hit_count);
+
+// ---------------------------------------------------------------------------
+// W3284: one automatic Circle confirm after a map-direct move has landed
+// ---------------------------------------------------------------------------
+//
+// A tap only stages a SetCursor move.  The confirm is a separate later step:
+// after the commit, consume() waits for a later root pad read, re-reads the
+// map cursor without requiring the camera VP, and pulses Circle exactly once
+// only after the planned cell centre has been observed unchanged for the
+// stability window.  A new tap, cancellation, suppression, scene change, an
+// open command menu, a moved cursor or a map change drops the pending confirm
+// without a pulse.  The timing is deterministic (all in microseconds via the
+// now_us argument of consume()) and is covered by host tests.
+enum {
+    OGMD_MAP_CONFIRM_PULSE_MS    = 110, // same pulse as a plain map confirm
+    OGMD_MAP_CONFIRM_SETTLE_MS   = 100, // SetCursor -> Circle minimum gap
+    OGMD_MAP_CONFIRM_STABLE_MS   = 50,  // planned cell must stay landed this long
+    OGMD_MAP_CONFIRM_DEADLINE_MS = 650, // never confirm later than this after SetCursor
+};
+
+// W3284: read-only post-SetCursor landing check.  Unlike
+// ogmd_map_direct_read_state() it deliberately does NOT read or validate the
+// camera/VP.  During a cursor move the camera updates and C+0x1d0/C+0x2b0 are
+// momentarily inconsistent (r018 logs contain vp_snapshot_mismatch while the
+// cursor is already at the planned cell); that must not cancel the arrival
+// wait.  The P->B->...->H identity, geometry and cursor world are still read
+// through guest_read_map_state() and must match `expected` and the planned
+// cell centre.  `reason` (optional) receives a static literal.
+typedef enum OgmdMapLanding {
+    OGMD_MAP_LANDING_UNREADABLE = 0, // chain/geometry/cursor not readable this poll
+    OGMD_MAP_LANDING_ELSEWHERE  = 1, // readable, cursor is not at the planned cell centre
+    OGMD_MAP_LANDING_ARRIVED    = 2, // cursor world x/z is the planned cell centre
+    OGMD_MAP_LANDING_CHANGED    = 3, // another map/geometry (P/B/MLR/H/geometry differ)
+} OgmdMapLanding;
+
+OgmdMapLanding ogmd_map_direct_landing(struct GuestContext *context,
+                                       const OgmdMapDirectState *expected,
+                                       const OgmdMapCell *planned, OgmdMapCell *landed_cell,
+                                       float *world_x, float *world_y, float *world_z,
+                                       const char **reason);
+
+#ifdef OGMD_TOUCH_HOST_TEST
+// Host builds cannot execute the lifted guest SetCursor.  Tests replace the
+// commit with a deterministic callback that performs the same cursor write
+// the guest path does (or returns false to model a failed call).  Production
+// builds have no hook: map_direct_commit_guest() calls the real guest code.
+typedef bool (*OgmdMapDirectTestCommitFn)(void *user, uint64_t mlr,
+                                         const OgmdMapCell *cell);
+void ogmd_map_direct_test_set_commit(OgmdMapDirectTestCommitFn fn, void *user);
+#endif
 
 #ifdef __cplusplus
 }
