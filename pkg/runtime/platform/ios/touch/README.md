@@ -1701,3 +1701,85 @@ Residual W3245 risk: DROP depends on the probe's card evidence itself, so a
 card the existing detector misses still cannot be blocked; accepted-cursor
 card taps intentionally remain on the old classifier path (retry/drop), not
 DROP; no new UI detector or threshold was added.
+
+## W3251 - map-state diagnostics and colour fallback (r016 source candidate)
+
+The first r015 device log (user-r015-diag-20261228-1010) showed the
+`PS4_GNM_TOUCH_MAP_DIRECT=1` resolver queued map taps but every one failed in
+`ogmd_map_direct_read_state()` with the old coarse `error="b"`.  The two
+`MAP_STATE ok=0 reason=b P=0x0` lines in that log were emitted during startup
+before `touch scene=0` / `scene 0 -> 1`; they do not prove the tap-time P.
+The old `b` label conflated P==0, a failed read of `*(P+0x8038)`, and a zero
+B.  W3251 keeps the map-direct path (still default OFF) and adds:
+
+- **Fine-grained read_state diagnostics** (`ogmd_direct_touch.h/.c`):
+  `OgmdMapDirectState` now carries `reason`, `failed_addr`, `p_b_addr`
+  (p+0x8038), and a copy of the guest_range text in `range_detail`.  The
+  legacy `error` field keeps its old coarse values (`p`, `b`, `w`, ...); the
+  new `reason` separates `p_read_fail`, `p_zero`, `b_read_fail`, `b_zero`
+  (and analogous `w_*`, `q_*`, `r_*`, `visual_*`, `h_*`, geometry/plane/vp
+  reasons).  `p_zero` now reports error=`p`/reason=`p_zero`; it no longer
+  looks like a B failure.
+- **`MAP_STATE` signature logging**: `observe_scene()` logs whenever the state
+  signature changes, not only when valid/invalid flips.  An invalid detail
+  change (p_zero -> b_read_fail -> ...) logs a new `MAP_STATE ... error=...
+  reason=... P=... p_b_addr=... failed_addr=...` line; for a failed
+  guest_range read it also logs `MAP_STATE range: <guest_range text>`.  A
+  valid map change with a different geometry logs too (`size=`, `view=`).
+  Startup `P=0` remains visible but is labelled `reason=p_zero`.
+- **`MAP_DIRECT miss` detail**: logs fine `reason`, coarse `error`, `P`,
+  `p_b_addr`, `B`, `failed_addr`, and `range="..."` (140 chars) when
+  read_state fails; a state-valid/plan-failed tap logs `reason=plan_failed`
+  with P/B/size/view.  No guest write is added.
+- **Colour fallback without double action** (overlay + atomics): the root
+  pad observe/resolve publishes `ogmd_direct_touch_map_engine_ready()` and
+  `..._reason()` (`_Atomic`).  `configure()` resets them to
+  `false`/`unobserved`.  In the sample-result routing block, `DROP` (W3245)
+  still wins; for `DIRECT` the overlay now suppresses the classifier only
+  when `ogmd_direct_touch_map_engine_ready()` is true.  If it is false
+  (e.g. r015 `b_read_fail`/`p_zero`), it logs
+  `tap map-direct unavailable reason=... -> keep classifier action=...
+  (W3251 color fallback; no direct queue)`, does **not** queue/defer a
+  direct tap, and falls through to the original classifier branch:
+  MOVE/CONFIRM run through the r014 `finishAction` path, a cursor-miss
+  BLOCK retries/drops as before, and PASS goes through its existing old
+  PASS path.  With ready=true the direct-only W3244 behaviour is unchanged
+  (no colour action).  One tap therefore has at most one action; there is
+  no Circle on a failed direct attempt.
+- **Readiness is refreshed** by `observe_scene()` (about 15 Hz) and by every
+  `resolve_tap()` attempt.  A successful direct hit publishes `ok`; a miss
+  publishes its fine reason.  A transient true->false flip between sample
+  and consume still drops that one tap (as W3244); subsequent taps fall
+  back.  A state-valid but plan-failing tap keeps the W3244/W3227 drop path
+  (not a colour fallback); the fallback is for explicit state-chain failure
+  such as the r015 `b` stage.
+
+### W3251 verification (local)
+
+- Host: **PASS 4060 checks, 0 failures** (W3245 3984 + 76 new).  New section
+  `map-direct/w3251-diagnostics` uses a nonresident page to force
+  `p_read_fail` and `b_read_fail` (guest_range text contains `nonresident`,
+  failed_addr 0xfa4130 / 0x308038), plus `p_zero` and `b_zero`; expanded
+  `map-direct/state-observation` covers readiness `unobserved -> ok ->
+  vp_implausible -> p_zero -> b_read_fail -> ok`, valid map-geometry
+  signature changes, invalid->invalid detail logging, and the `MAP_STATE
+  range:` line; `map-direct/flag-on-authoritative` now also checks
+  `MAP_DIRECT miss` prints `reason=p_zero` / `reason=b_read_fail` with the
+  matching P/p_b_addr/failed_addr/range and readiness reason.  All W3227/
+  W3244/W3245 checks remain green.
+- Real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2`, 3 changed units:
+  `ogmd_touch_target.c.o` 85,336 B sha256
+  `04AB5495B0307A9307FA9642DABDC13EA721FE83A3E1BCDB2A701C924931633A` (unchanged);
+  `ogmd_direct_touch.c.o` 32,816 B sha256
+  `A4F4528BEB0D33DEC3194313929C6EAA72CD1D7AAAADB118F6C14A92A6EAF8B3`;
+  `OGMDTouchOverlayView.m.o` 269,936 B sha256
+  `E6E63C556998908474DFDF43D67441421E315841C428B72A9058744B910D47FF`;
+  compiled=3 fails=0 warnings=0.  `go build ./...` / `go vet ./...` pass.
+- Not device-run.  Root cause of the r015 `b` failure is NOT yet fixed: the
+  existing log cannot tell P==0 vs b_read_fail/b_zero at tap time (the only
+  MAP_STATE lines are pre-map).  r016 with this diagnostic should settle it;
+  the same build still lets the user play via the colour fallback if the
+  chain remains unavailable.  The fallback cannot rescue a read_state-valid
+  but plan-failing tap, nor a one-tap gap when readiness flips between sample
+  and consume.  W3227's view-projection/plane_y/H/in-shim SetCursor risks
+  remain; flag still defaults OFF.

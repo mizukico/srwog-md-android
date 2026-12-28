@@ -55,6 +55,14 @@ static OgmdMapCell g_map_direct_cell;
 static uint64_t g_map_direct_mlr = 0;
 static bool g_map_direct_pending = false;
 
+// W3251: snapshot of the last root-thread read_state() result, published for
+// the UIKit sample callback.  The overlay checks this before suppressing the
+// colour classifier: only a ready engine-state chain may turn MAP_DIRECT taps
+// into direct-only.  When the chain is unavailable (e.g. reason=b_*) the
+// classifier's already-computed MOVE/CONFIRM is allowed to run unchanged.
+static _Atomic int g_map_engine_ready = 0;
+static _Atomic(const char *) g_map_engine_reason = NULL;
+
 static uint64_t host_now_us(void) {
     if (g_host_installed && g_host.now_us) return g_host.now_us(g_host.user);
     return ogmd_now_us();
@@ -101,6 +109,8 @@ void ogmd_direct_touch_configure(const OgmdTouchHost *host) {
     g_tap_count = 0;
     g_map_direct_pending = false;
     g_map_direct_mlr = 0;
+    atomic_store_explicit(&g_map_engine_ready, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_map_engine_reason, "unobserved", memory_order_relaxed);
     atomic_store_explicit(&g_has_tap, false, memory_order_release);
     atomic_store_explicit(&g_suppressed, false, memory_order_release);
     atomic_store_explicit(&g_scene_hint, 0, memory_order_relaxed);
@@ -109,6 +119,20 @@ void ogmd_direct_touch_configure(const OgmdTouchHost *host) {
 
 int ogmd_direct_touch_scene_hint(void) {
     return atomic_load_explicit(&g_scene_hint, memory_order_relaxed);
+}
+
+static void map_engine_publish(bool ok, const char *reason) {
+    atomic_store_explicit(&g_map_engine_ready, ok ? 1 : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_map_engine_reason, reason ? reason : "unknown", memory_order_relaxed);
+}
+
+bool ogmd_direct_touch_map_engine_ready(void) {
+    return atomic_load_explicit(&g_map_engine_ready, memory_order_relaxed) != 0;
+}
+
+const char *ogmd_direct_touch_map_engine_reason(void) {
+    const char *reason = atomic_load_explicit(&g_map_engine_reason, memory_order_relaxed);
+    return reason ? reason : "unobserved";
 }
 
 void ogmd_direct_touch_cancel_pending(void) {
@@ -286,70 +310,87 @@ enum {
     OGMD_ADDR_MAP_CURSOR_FIELDS = 0x01037b320, // legacy Android cursor (kept, unused below)
 };
 
+// W3251: record a read failure with the guest_range explanation.  The two
+// helpers keep the legacy coarse `error` strings (so old call sites and tests
+// remain meaningful) while `reason` now separates the cases that used to
+// collapse into error="b": p_read_fail / p_zero / b_read_fail / b_zero.
+static bool map_state_fail(OgmdMapDirectState *out, const char *error, const char *reason) {
+    out->error = error;
+    out->reason = reason;
+    return false;
+}
+
+static bool map_state_fail_read(OgmdMapDirectState *out, const char *error, const char *reason,
+                                uint64_t addr) {
+    out->error = error;
+    out->reason = reason;
+    out->failed_addr = addr;
+    snprintf(out->range_detail, sizeof(out->range_detail), "%s", g_gr_detail);
+    return false;
+}
+
 bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) {
     if (out == NULL) return false;
     memset(out, 0, sizeof(*out));
     out->error = "null_context";
-    if (context == NULL || context->mem_base == NULL) return false;
+    out->reason = "null_context";
+    if (context == NULL || context->mem_base == NULL)
+        return map_state_fail(out, "null_context", context == NULL ? "null_context" : "no_mem_base");
     const GuestAccess guest = {context};
     uint64_t p = 0, b = 0, w = 0, q = 0, mlr = 0, r = 0;
     if (!guest_read(&guest, OGMD_ADDR_MAP_ROOT_HOLDER, &p, sizeof(p))) {
-        out->error = "p";
-        return false;
+        return map_state_fail_read(out, "p", "p_read_fail", OGMD_ADDR_MAP_ROOT_HOLDER);
     }
     out->p = p;
-    if (!guest_read(&guest, p + 0x8038ULL, &b, sizeof(b)) || b == 0) {
-        out->error = "b";
-        return false;
+    if (p == 0) return map_state_fail(out, "p", "p_zero");
+    const uint64_t b_addr = p + 0x8038ULL;
+    out->p_b_addr = b_addr;
+    if (!guest_read(&guest, b_addr, &b, sizeof(b))) {
+        return map_state_fail_read(out, "b", "b_read_fail", b_addr);
     }
     out->b = b;
-    if (!guest_read(&guest, b + 0x678ULL, &w, sizeof(w)) || w == 0) {
-        out->error = "w";
-        return false;
+    if (b == 0) return map_state_fail(out, "b", "b_zero");
+    if (!guest_read(&guest, b + 0x678ULL, &w, sizeof(w))) {
+        return map_state_fail_read(out, "w", "w_read_fail", b + 0x678ULL);
     }
     out->w = w;
-    if (!guest_read(&guest, w + 0x10ULL, &q, sizeof(q)) || q == 0) {
-        out->error = "q";
-        return false;
+    if (w == 0) return map_state_fail(out, "w", "w_zero");
+    if (!guest_read(&guest, w + 0x10ULL, &q, sizeof(q))) {
+        return map_state_fail_read(out, "q", "q_read_fail", w + 0x10ULL);
     }
     out->q = q;
+    if (q == 0) return map_state_fail(out, "q", "q_zero");
     mlr = q + 0x1700ULL;
     out->mlr = mlr;
-    if (!guest_read(&guest, mlr, &r, sizeof(r)) || r == 0) {
-        out->error = "r";
-        return false;
+    if (!guest_read(&guest, mlr, &r, sizeof(r))) {
+        return map_state_fail_read(out, "r", "r_read_fail", mlr);
     }
     out->r = r;
-    if (r != b + 0x5e0ULL) {
-        out->error = "r_mismatch";
-        return false;
-    }
+    if (r == 0) return map_state_fail(out, "r", "r_zero");
+    if (r != b + 0x5e0ULL) return map_state_fail(out, "r_mismatch", "r_mismatch");
     uint32_t vtable = 0;
     if (!guest_read(&guest, r, &vtable, sizeof(vtable))) {
-        out->error = "r_vtable_read";
-        return false;
+        return map_state_fail_read(out, "r_vtable_read", "r_vtable_read", r);
     }
     out->r_vtable = vtable;
-    if (vtable != (uint32_t)OGMD_MAP_R_VTABLE) {
-        out->error = "r_vtable";
-        return false;
-    }
+    if (vtable != (uint32_t)OGMD_MAP_R_VTABLE)
+        return map_state_fail(out, "r_vtable", "r_vtable");
     uint64_t backlink = 0;
-    if (!guest_read(&guest, r + 8ULL, &backlink, sizeof(backlink)) || backlink != b) {
-        out->error = "r_backlink";
-        return false;
+    if (!guest_read(&guest, r + 8ULL, &backlink, sizeof(backlink))) {
+        return map_state_fail_read(out, "r_backlink", "r_backlink_read", r + 8ULL);
     }
+    if (backlink != b) return map_state_fail(out, "r_backlink", "r_backlink");
     uint64_t visual = 0, h = 0;
-    if (!guest_read(&guest, b + 0x8b50ULL, &visual, sizeof(visual)) || visual == 0) {
-        out->error = "visual";
-        return false;
+    if (!guest_read(&guest, b + 0x8b50ULL, &visual, sizeof(visual))) {
+        return map_state_fail_read(out, "visual", "visual_read", b + 0x8b50ULL);
     }
     out->visual = visual;
-    if (!guest_read(&guest, visual + 0x1e0ULL, &h, sizeof(h)) || h == 0) {
-        out->error = "h";
-        return false;
+    if (visual == 0) return map_state_fail(out, "visual", "visual_zero");
+    if (!guest_read(&guest, visual + 0x1e0ULL, &h, sizeof(h))) {
+        return map_state_fail_read(out, "h", "h_read", visual + 0x1e0ULL);
     }
     out->geometry_obj = h;
+    if (h == 0) return map_state_fail(out, "h", "h_zero");
 
     OgmdMapGeometry g;
     memset(&g, 0, sizeof(g));
@@ -361,44 +402,31 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
         !guest_read(&guest, h + 0x31cULL, &g.max_y, sizeof(g.max_y)) ||
         !guest_read(&guest, h + 0x320ULL, &g.origin_x, sizeof(g.origin_x)) ||
         !guest_read(&guest, h + 0x324ULL, &g.origin_z, sizeof(g.origin_z))) {
-        out->error = "geometry_read";
-        return false;
+        return map_state_fail_read(out, "geometry_read", "geometry_read", h);
     }
     out->geometry = g;
-    if (!ogmd_map_geometry_valid(&g)) {
-        out->error = "geometry_invalid";
-        return false;
-    }
+    if (!ogmd_map_geometry_valid(&g)) return map_state_fail(out, "geometry_invalid", "geometry_invalid");
 
     float plane_y = 0.0f, cursor_x = 0.0f, cursor_z = 0.0f;
     if (!guest_read(&guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
-        out->error = "plane_read";
-        return false;
+        return map_state_fail_read(out, "plane_read", "plane_read", b + 0x385c4ULL);
     }
     out->plane_y = plane_y;
-    if (!isfinite(plane_y) || fabsf(plane_y) > 128.0f) {
-        out->error = "plane_invalid";
-        return false;
-    }
+    if (!isfinite(plane_y) || fabsf(plane_y) > 128.0f)
+        return map_state_fail(out, "plane_invalid", "plane_invalid");
     (void)guest_read(&guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
     (void)guest_read(&guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
 
     float vp[16];
     if (!guest_read(&guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
-        out->error = "vp_read";
-        return false;
+        return map_state_fail_read(out, "vp_read", "vp_read", OGMD_ADDR_VIEW_PROJ);
     }
-    if (!ogmd_map_floats_finite(vp, 16)) {
-        out->error = "vp_nonfinite";
-        return false;
-    }
-    if (!ogmd_map_view_proj_plausible(vp)) {
-        out->error = "vp_implausible";
-        return false;
-    }
+    if (!ogmd_map_floats_finite(vp, 16)) return map_state_fail(out, "vp_nonfinite", "vp_nonfinite");
+    if (!ogmd_map_view_proj_plausible(vp)) return map_state_fail(out, "vp_implausible", "vp_implausible");
 
     out->valid = true;
     out->error = "ok";
+    out->reason = "ok";
     out->p = p;
     out->b = b;
     out->w = w;
@@ -682,6 +710,7 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         OgmdMapDirectState state;
         OgmdMapCell cell;
         const bool state_ok = ogmd_map_direct_read_state(guest->context, &state);
+        map_engine_publish(state_ok, state.reason ? state.reason : "unknown");
         if (state_ok && ogmd_map_direct_plan(&state, gx, gy, &cell)) {
             g_map_direct_cell = cell;
             g_map_direct_mlr = state.mlr;
@@ -695,8 +724,21 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
                        (unsigned long long)state.r, (unsigned long long)state.geometry_obj);
             return TAP_RESOLVE_MAP_DIRECT;
         }
-        touch_diag("MAP_DIRECT miss gx=%.4f gy=%.4f reason=%s", gx, gy,
-                   state_ok ? "raycast_or_cell" : state.error);
+        if (state_ok) {
+            touch_diag("MAP_DIRECT miss gx=%.4f gy=%.4f reason=plan_failed P=0x%llx B=0x%llx "
+                       "p_b_addr=0x%llx size=%dx%d view=[%d..%d,%d..%d] plane_y=%.4f",
+                       gx, gy, (unsigned long long)state.p, (unsigned long long)state.b,
+                       (unsigned long long)state.p_b_addr, state.geometry.width,
+                       state.geometry.height, state.geometry.min_x, state.geometry.max_x,
+                       state.geometry.min_y, state.geometry.max_y, state.plane_y);
+        } else {
+            touch_diag("MAP_DIRECT miss gx=%.4f gy=%.4f reason=%s error=%s P=0x%llx p_b_addr=0x%llx "
+                       "B=0x%llx failed_addr=0x%llx range=\"%.140s\"",
+                       gx, gy, state.reason ? state.reason : "?", state.error ? state.error : "?",
+                       (unsigned long long)state.p, (unsigned long long)state.p_b_addr,
+                       (unsigned long long)state.b, (unsigned long long)state.failed_addr,
+                       state.range_detail);
+        }
         // W3244: with the flag on the engine-state path is the only map
         // path.  Never fall through to the legacy GPU-cursor read/teleport
         // (a second path) and never turn the miss into a blind Circle.
@@ -812,29 +854,53 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
     const GuestAccess guest = {context};
     int hint = 0;
 
-    // W3227: default-on, read-only map-state observation.  It runs from the
-    // root pad-read path (about 15 Hz) and logs only when the validity of the
-    // PS4 map geometry/pointer chain changes, so a normal play session brings
-    // back the real H dimensions/origin/view-projection without any special
-    // test procedure.  It never writes guest memory.
+    // W3227/W3251: default-on, read-only map-state observation.  It runs from
+    // the root pad-read path (about 15 Hz) and logs whenever the state
+    // signature changes: validity, the fine-grained failure reason (p_read_fail
+    // / p_zero / b_read_fail / b_zero ...), P/B/R/H, or the map geometry (so a
+    // new map is logged even while validity stayed true).  It never writes guest
+    // memory.  The same result publishes the atomic readiness checked by the
+    // overlay's colour-fallback decision.
     {
-        static int s_map_state_last = -1;
+        static char s_map_state_sig[512];
+        static bool s_map_state_logged = false;
         OgmdMapDirectState st;
         const int ok = ogmd_map_direct_read_state(context, &st) ? 1 : 0;
-        if (ok != s_map_state_last) {
-            s_map_state_last = ok;
-            touch_diag("MAP_STATE ok=%d reason=%s P=0x%llx B=0x%llx W=0x%llx Q=0x%llx MLR=0x%llx "
-                       "R=0x%llx vtable=0x%x V=0x%llx H=0x%llx size=%dx%d view=[%d..%d,%d..%d] "
-                       "origin=(%.4f,%.4f) plane_y=%.4f cursor=(%.4f,%.4f) vp0=(%.6g,%.6g,%.6g,%.6g)",
-                       ok, st.error ? st.error : "?", (unsigned long long)st.p,
-                       (unsigned long long)st.b, (unsigned long long)st.w,
-                       (unsigned long long)st.q, (unsigned long long)st.mlr,
-                       (unsigned long long)st.r, (unsigned)st.r_vtable,
-                       (unsigned long long)st.visual, (unsigned long long)st.geometry_obj,
-                       st.geometry.width, st.geometry.height, st.geometry.min_x, st.geometry.max_x,
-                       st.geometry.min_y, st.geometry.max_y, st.geometry.origin_x,
-                       st.geometry.origin_z, st.plane_y, st.cursor_x, st.cursor_z, st.view_proj[0],
-                       st.view_proj[1], st.view_proj[2], st.view_proj[3]);
+        map_engine_publish(ok != 0, st.reason ? st.reason : "unknown");
+        char sig[512];
+        if (ok) {
+            snprintf(sig, sizeof sig, "1|%s|%llx|%llx|%llx|%llx|%d|%d|%d|%d|%d|%d|%.6g|%.6g|%x",
+                     st.reason ? st.reason : "?", (unsigned long long)st.p, (unsigned long long)st.b,
+                     (unsigned long long)st.r, (unsigned long long)st.geometry_obj,
+                     st.geometry.width, st.geometry.height, st.geometry.min_x, st.geometry.min_y,
+                     st.geometry.max_x, st.geometry.max_y, (double)st.geometry.origin_x,
+                     (double)st.geometry.origin_z, (unsigned)st.r_vtable);
+        } else {
+            snprintf(sig, sizeof sig, "0|%s|%s|%llx|%llx|%llx|%llx|%llx|%s",
+                     st.error ? st.error : "?", st.reason ? st.reason : "?",
+                     (unsigned long long)st.p, (unsigned long long)st.p_b_addr,
+                     (unsigned long long)st.b, (unsigned long long)st.failed_addr,
+                     (unsigned long long)st.w, st.range_detail);
+        }
+        if (!s_map_state_logged || strcmp(sig, s_map_state_sig) != 0) {
+            s_map_state_logged = true;
+            snprintf(s_map_state_sig, sizeof s_map_state_sig, "%s", sig);
+            touch_diag("MAP_STATE ok=%d reason=%s error=%s P=0x%llx B=0x%llx W=0x%llx Q=0x%llx "
+                       "MLR=0x%llx R=0x%llx vtable=0x%x V=0x%llx H=0x%llx p_b_addr=0x%llx "
+                       "failed_addr=0x%llx size=%dx%d view=[%d..%d,%d..%d] origin=(%.4f,%.4f) "
+                       "plane_y=%.4f cursor=(%.4f,%.4f) vp0=(%.6g,%.6g,%.6g,%.6g)",
+                       ok, st.reason ? st.reason : "?", st.error ? st.error : "?",
+                       (unsigned long long)st.p, (unsigned long long)st.b,
+                       (unsigned long long)st.w, (unsigned long long)st.q,
+                       (unsigned long long)st.mlr, (unsigned long long)st.r,
+                       (unsigned)st.r_vtable, (unsigned long long)st.visual,
+                       (unsigned long long)st.geometry_obj, (unsigned long long)st.p_b_addr,
+                       (unsigned long long)st.failed_addr, st.geometry.width, st.geometry.height,
+                       st.geometry.min_x, st.geometry.max_x, st.geometry.min_y, st.geometry.max_y,
+                       st.geometry.origin_x, st.geometry.origin_z, st.plane_y, st.cursor_x,
+                       st.cursor_z, st.view_proj[0], st.view_proj[1], st.view_proj[2],
+                       st.view_proj[3]);
+            if (st.range_detail[0]) touch_diag("MAP_STATE range: %s", st.range_detail);
         }
     }
 

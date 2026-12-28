@@ -126,15 +126,23 @@ void ogmd_direct_touch_observe_scene(struct GuestContext *context);
 bool ogmd_map_direct_enabled(const char *env_value);
 
 // Read-only PS4 map-state snapshot.  The caller MUST hold context->vm_mutex.
-// `error` always points at a static string ("ok" on success, otherwise the
-// first failed check).  On failure the remaining fields are zero.
+// `error` is the legacy coarse stage ("p", "b", "w", "r_mismatch", ...).
+// W3251 adds `reason`, a fine-grained code that separates the cases which
+// used to collapse into error="b": "p_read_fail", "p_zero", "b_read_fail"
+// (with the guest_range text in range_detail and failed_addr=p+0x8038) and
+// "b_zero".  "ok" on success.  On failure the fields read before the failure
+// stay populated; failed_addr is non-zero only when a guest_range read failed.
 typedef struct OgmdMapDirectState {
     bool valid;
     const char *error;
+    const char *reason;       // W3251 fine-grained reason (static literal)
     uint64_t p, b, w, q, mlr, r;
     uint32_t r_vtable;
     uint64_t visual;       // *(u64*)(B+0x8b50)
     uint64_t geometry_obj; // H = *(u64*)(visual+0x1e0)
+    uint64_t p_b_addr;     // p+0x8038 when p != 0 (where B is read)
+    uint64_t failed_addr;  // address of the guest_range read that failed
+    char range_detail[192]; // copy of the guest_range diagnostic for failed_addr
     OgmdMapGeometry geometry;
     float view_proj[16];   // OGMD_ADDR_VIEW_PROJ
     float plane_y;         // B+0x385c4 (current cursor world elevation)
@@ -143,6 +151,14 @@ typedef struct OgmdMapDirectState {
 } OgmdMapDirectState;
 
 bool ogmd_map_direct_read_state(struct GuestContext *context, OgmdMapDirectState *out);
+
+// W3251: last observed health of the PS4 map-state chain, updated from the
+// root pad shim by observe_scene()/resolve_tap().  The overlay uses this to
+// decide whether MAP_DIRECT=1 may suppress the colour classifier or must fall
+// back to the already-computed colour MOVE/CONFIRM (no direct queue in that
+// case).  Thread-safe atomics; "unobserved" before the first root observation.
+bool ogmd_direct_touch_map_engine_ready(void);
+const char *ogmd_direct_touch_map_engine_reason(void);
 
 // Pure plan step: ray cast the content-normalised tap (gx, gy) onto plane_y,
 // convert world x/z through _fn_0x35c430's formula, and require the resulting

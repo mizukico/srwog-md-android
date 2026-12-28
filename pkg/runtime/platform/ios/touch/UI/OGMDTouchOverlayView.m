@@ -2292,13 +2292,27 @@ static int OGMDNoRadarMapFallbackOn(void) {
             return;
         }
         if (route == OGMD_MAP_TAP_ROUTE_DIRECT) {
-            fprintf(stderr,
-                    "[ios-touch] tap map-direct route action=%s menu=%s on_map=%d ui=%d uv=(%d,%d) "
-                    "-> defer engine-state direct (W3244 classifier action suppressed)\n",
-                    OGMDActionName(action), OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
-                    _target->map_tap_on_ui ? 1 : 0, _target->dx, _target->dy);
-            [self deferAction:OGMD_PENDING_MAP_DIRECT];
-            return;
+            // W3251: do not suppress the classifier when the engine-state
+            // chain is known to be unavailable (r015: read_state failed at
+            // b).  Falling through lets the already-computed colour
+            // MOVE/CONFIRM run exactly as before; no direct tap is queued,
+            // so one tap still has one action.  When ready, direct stays the
+            // sole path as in W3244.
+            if (!ogmd_direct_touch_map_engine_ready()) {
+                fprintf(stderr,
+                        "[ios-touch] tap map-direct unavailable reason=%s -> keep classifier "
+                        "action=%s menu=%s on_map=%d (W3251 color fallback; no direct queue)\n",
+                        ogmd_direct_touch_map_engine_reason(), OGMDActionName(action),
+                        OGMDMenuName(_target->menu), _target->on_map ? 1 : 0);
+            } else {
+                fprintf(stderr,
+                        "[ios-touch] tap map-direct route action=%s menu=%s on_map=%d ui=%d uv=(%d,%d) "
+                        "-> defer engine-state direct (W3244 classifier action suppressed)\n",
+                        OGMDActionName(action), OGMDMenuName(_target->menu), _target->on_map ? 1 : 0,
+                        _target->map_tap_on_ui ? 1 : 0, _target->dx, _target->dy);
+                [self deferAction:OGMD_PENDING_MAP_DIRECT];
+                return;
+            }
         }
     }
     if (action == OGMD_HIT_BLOCK && (_target->on_map || _target->retry_highlight) &&
