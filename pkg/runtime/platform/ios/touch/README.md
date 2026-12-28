@@ -2295,7 +2295,8 @@ and the eight-field CUSA04712 `sce_sys/param.sfo` must validate, with the
 same `資金：N` text in `param.sfo` and `param.bin`.  It updates the two
 ints and both DETAIL copies.  Before writing, the three changed files are
 saved as a one-level backup under the user directory's
-`.moon-funds-backup/<slot>/`; the amount prompt can restore it later.
+`.moon-funds-backup/<slot>/`; the amount prompt can later restore only the
+funds fields from that backup (W3310) while keeping newer progress.
 
 Host tests: `go test ./pkg/hosttest -run TestSaveFunds`.  They cover a valid
 1234->99,999,999 write, shorter replacement, wrong expected amount, unchanged
@@ -2318,7 +2319,8 @@ Integration changes on top of the two branches:
 - The funds UI (`OGMDFundsUI.m/.h` plus the overlay chip label) is now natural
   Simplified Chinese, matching the user's zh-Hans-CN environment and the
   W3301 manual/editor strings: e.g. `资金修改器`, `备份并修改资金？`,
-  `还原上次备份`.  No function or workflow changed; only display strings.
+  and the W3303-era restore label (renamed to `恢复备份资金` by W3310).  At
+  W3303 no function or workflow changed; only display strings.
 - `ogmd_funds_saves_root(savedata_dir, data_dir, documents_dir, ...)` is a new
   pure C helper in `ogmd_save_funds.c/.h`; the UI calls it after reading
   `PS4_SAVEDATA_DIR` and `PS4RECOMP_DATA_DIR` and the app's Documents path.
@@ -2343,3 +2345,103 @@ exit 0; iPhoneOS 27.1 SDK compile of every changed unit is in the W3303
 report/evidence.  The normalized map files (`ogmd_direct_touch.*`,
 `ogmd_map_grid.*`, `ogmd_touch_target.*`) remain byte-identical to
 `06c21c0`.
+
+## W3310 - acceptance blockers (UI presenter, funds-only restore)
+
+W3304's independent review found two blockers in the W3303 candidate: the
+alert helper could present a new alert on an old controller that was still
+dismissing, and "restore backup" overwrote the whole SYSDATA.SAV/PSF snapshot
+instead of only restoring funds.  Both are fixed on the W3303 integration
+branch without touching the normalized-input core or the touch gestures.
+
+### Serialized funds UI
+
+- `OGMDFundsPresenter` in `UI/OGMDFundsUI.m` owns one weak root controller,
+  one queue (bounded at 16), `currentAlert`, and a main-thread-only state
+  machine.  The root is always `host.window.rootViewController`; the code no
+  longer descends through `presentedViewController` to present on a
+  dismissing alert.
+- Every `UIAlertAction` goes through `-finishAlert:continuation:`.  The action
+  marks the state DISMISSING, waits (waking every 20 ms) until the shared root
+  reports `presentedViewController == nil`, then runs the next step on the
+  main thread.  Nothing is presented on a fixed 0.15 s guess.  Presentation at
+  flow start also refuses if any controller is already presented; it never
+  stacks the sheet on top of another controller.
+- A root change (scene switch) or presentation failure aborts the flow,
+  clears the queue, bumps a generation, and invalidates every pending
+  continuation.  Stale action blocks are ignored because they no longer match
+  `currentAlert`; duplicate selections are rejected by the state phase.
+  Flow steps run synchronously in the post-dismissal continuation, so a
+  second tap cannot open another flow between an edit and its result alert.
+- The pure policy lives in `ogmd_funds_ui_state_*` (`Core/ogmd_save_funds.c`,
+  declared in `ogmd_save_funds.h`) and is covered by
+  `funds/ui-presentation-state` in the external host suite: queue ordering,
+  16-item bound, duplicate begin-dismiss, enqueue during dismissal, root
+  changes/generation, abort and detach.
+- Not verified here: UIKit on a real device (ActionSheet on iPhone landscape,
+  number pad, sheet/alert transitions, scene switching) still needs r021
+  device acceptance.  No private UIKit API is used.
+
+### Funds-only restore (not a snapshot rollback)
+
+- `ogmd_funds_restore()` now loads and validates the backup and the current
+  slot, starts from the **current** bytes, and calls the same `apply_funds()`
+  helper as the editor.  That changes only SYSDATA offsets 640/644 and the two
+  DETAIL copies (plus the SFO DETAIL length).  Progress written after the
+  edit is kept.  If current funds already equal the backup value, it returns
+  `OGMD_FUNDS_OK` without writing.
+- The UI no longer says "restore SYSDATA/PSF snapshot".  Buttons are
+  `恢复备份资金`; the confirmation says only the funds fields and both PSF
+  displays are restored and newer progress stays.  Manual chapter 4 was
+  updated to the same wording (`恢复备份资金`).
+- A valid backup whose funds fields are used as the target is still fully
+  validated by `load_slot` (format, slot name, PSF, 0..99999999, DETAIL
+  consistency) before any write.  A corrupt or missing backup never changes
+  the current slot.
+
+### Transaction and backup hardening
+
+- `begin_backup()` stages the three files and the two 1-byte markers under
+  `.moon-funds-backup/.staging/<slot>/`, reads all three back byte-for-byte,
+  and runs the normal slot loader before touching the published backup.
+  Only then is the old current backup moved to `.previous/<slot>/` and the
+  verified stage renamed to `<slot>/`.  A failed stage/verification leaves
+  both the original save and the old backup untouched.
+- `finalize_backup()` removes `.previous` only after the edit itself was
+  written and re-read.  If the edit fails and rollback succeeds,
+  `abort_backup()` removes the aborted pre-edit copy and puts the prior backup
+  back.  If rollback itself fails, the verified pre-edit snapshot remains as
+  `<slot>/` and `.previous` remains as a fallback; the operation returns
+  `OGMD_FUNDS_ERR_IO`, never success.  `load_backup()` validates `<slot>/`
+  first and falls back to `.previous/<slot>/` when an interrupted rotation
+  left the current path missing.
+- Every original write is compared byte-for-byte with the intended buffer and
+  re-read through `load_slot`; failures roll back all three files.  Restore
+  has the same read-back and rollback path.  Rollback results are checked
+  before choosing the backup abort/retain branch (no ignored rollback).
+- Host-only `OGMD_FUNDS_TEST_FAILPOINTS` (compiled only by the Go fixture)
+  injects deterministic failures after the first rename at backup, edit and
+  restore stages, plus before backup verification and before rollback
+  writes.  Production and iOS SDK objects do not define the macro.
+- Remaining risk: the atomic flag only serializes this module, not the game's
+  own save writes.  Do not edit while the game is writing/loading the slot;
+  the UI error text asks the user to return to the game and verify.  A
+  two-fault scenario (write fails and rollback also fails) can leave a mixed
+  save; it returns an error and keeps the pre-edit backup for recovery.
+
+### Verification (W3310)
+
+- Full external host suite (including the new
+  `funds/ui-presentation-state` section): **5282 checks, 0 failures**
+  (`_i1_selftest\w3310_fix\host_run.txt`).
+- Expanded `TestSaveFunds` fixture: **PASS**, now covering funds-only restore
+  preserving a newer title/DETAIL/SYSDATA byte, idempotent restore, backup
+  rotation recovery from `.previous`, failed backup before/after verification
+  leaving the original and old backup unchanged, staging obstruction,
+  edit/restore partial-write rollback, two-fault IO paths, and corrupt backup
+  rejection (`_i1_selftest\w3310_fix\go_savefunds.txt`).
+- Real iPhoneOS 27.1 SDK / clang 23.1.4 compile of the changed units:
+  **compiled=3 fails=0 warnings=0** (funds C, manual C, funds UI).
+- Go `build ./...`/`vet ./...`, the targeted `TestSaveFunds`, CLI
+  source-selection tests and `gofmt` checks are recorded in the W3310 report
+  and evidence directory.

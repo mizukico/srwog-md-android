@@ -140,6 +140,60 @@ static void slot_path(char *out, size_t n, const char *root, const char *name) {
     snprintf(out, n, "%s/%s", root, name);
 }
 
+typedef struct SlotBytes {
+    uint8_t sys[SYS_SIZE];
+    uint8_t sfo[SFO_SIZE];
+    uint8_t bin[BIN_SIZE];
+} SlotBytes;
+
+static int read_slot_bytes(const char *slot, SlotBytes *out) {
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/SYSDATA.SAV", slot);
+    if (!read_file(path, out->sys, sizeof(out->sys))) return 0;
+    snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", slot);
+    if (!read_file(path, out->sfo, sizeof(out->sfo))) return 0;
+    snprintf(path, sizeof(path), "%s/sce_sys/param.bin", slot);
+    return read_file(path, out->bin, sizeof(out->bin));
+}
+
+static int write_slot_bytes(const char *slot, const SlotBytes *in) {
+    char path[1400];
+    snprintf(path, sizeof(path), "%s/SYSDATA.SAV", slot);
+    if (!write_file(path, in->sys, sizeof(in->sys))) return 0;
+    snprintf(path, sizeof(path), "%s/sce_sys/param.sfo", slot);
+    if (!write_file(path, in->sfo, sizeof(in->sfo))) return 0;
+    snprintf(path, sizeof(path), "%s/sce_sys/param.bin", slot);
+    return write_file(path, in->bin, sizeof(in->bin));
+}
+
+static int same_slot_bytes(const SlotBytes *a, const SlotBytes *b) {
+    return memcmp(a->sys, b->sys, sizeof(a->sys)) == 0 &&
+           memcmp(a->sfo, b->sfo, sizeof(a->sfo)) == 0 &&
+           memcmp(a->bin, b->bin, sizeof(a->bin)) == 0;
+}
+
+static int replace_same_len(uint8_t *buf, size_t n, const char *old, const char *new_text) {
+    const size_t olen = strlen(old);
+    if (olen == 0 || olen != strlen(new_text)) return 0;
+    int count = 0;
+    for (size_t i = 0; i + olen <= n; ++i) {
+        if (memcmp(buf + i, old, olen) == 0) {
+            memcpy(buf + i, new_text, olen);
+            ++count;
+            i += olen - 1;
+        }
+    }
+    return count;
+}
+
+static void backup_paths_for_test(const char *root, const char *slot_name, char *budget,
+                                  size_t budget_size, char *stage, size_t stage_size,
+                                  char *old, size_t old_size) {
+    snprintf(budget, budget_size, "%s/.moon-funds-backup", root);
+    snprintf(stage, stage_size, "%s/.staging/%s", budget, slot_name);
+    snprintf(old, old_size, "%s/.previous/%s", budget, slot_name);
+}
+
 static void test_valid_and_edit(const char *root) {
     const char *detail = "●資金：1234\n●總回合數：12\n";
     make_slot(root, SLOT_A, 1234, detail);
@@ -313,20 +367,253 @@ static void test_saves_root(void) {
     CHECK(!ogmd_funds_saves_root("/explicit/sd", "/data", "/docs", NULL, 0), "null output");
 }
 
+// W3310 B2: restore must change only the funds fields and PSF copies.  Progress
+// written by the game after the edit (here an unrelated SYSDATA byte, a DETAIL
+// progress line, and the title) must survive; the edit value is longer than
+// the backup value so this also exercises the length/zero-fill update.
+static void test_restore_preserves_new_progress(const char *root) {
+    const char *slot_name = "SAVEDATA-OMI-SCN26122720590601";
+    const char *detail0 = "●路線：地上\n●資金：1234\n●總回合數：12\n";
+    make_slot(root, slot_name, 1234, detail0);
+    char slot[1200];
+    slot_path(slot, sizeof(slot), root, slot_name);
+
+    CHECK(ogmd_funds_write(slot, 1234, OGMD_FUNDS_MAX) == OGMD_FUNDS_OK, "restore fixture edit");
+    SlotBytes progress;
+    CHECK(read_slot_bytes(slot, &progress), "read edited slot");
+    progress.sys[1000] = 0x7b;
+    CHECK(replace_same_len(progress.sfo, SFO_SIZE, "●總回合數：12", "●總回合數：77") == 1,
+          "progress line in sfo");
+    CHECK(replace_same_len(progress.bin, BIN_SIZE, "●總回合數：12", "●總回合數：77") == 1,
+          "progress line in bin");
+    memcpy(progress.bin + 128, "OGMD Next Title", 15);
+    CHECK(write_slot_bytes(slot, &progress), "write simulated newer progress");
+    int funds = -1;
+    CHECK(ogmd_funds_read(slot, &funds) == OGMD_FUNDS_OK && funds == OGMD_FUNDS_MAX,
+          "newer progress still valid");
+
+    SlotBytes expected = progress;
+    const char *detail_after = "●路線：地上\n●資金：1234\n●總回合數：77\n";
+    const uint32_t detail_len = (uint32_t)strlen(detail_after);
+    wr32be(expected.sys + 640, 1234);
+    wr32be(expected.sys + 644, 1234);
+    memset(expected.sfo + 260, 0, 1024);
+    memcpy(expected.sfo + 260, detail_after, detail_len);
+    wr32le(expected.sfo + 40, detail_len + 1);
+    memset(expected.bin + 256, 0, 1024);
+    memcpy(expected.bin + 256, detail_after, detail_len);
+
+    int restored = -1;
+    CHECK(ogmd_funds_restore(slot, &restored) == OGMD_FUNDS_OK && restored == 1234,
+          "field-level restore returns old funds");
+    SlotBytes after;
+    CHECK(read_slot_bytes(slot, &after), "read restored slot");
+    CHECK(same_slot_bytes(&after, &expected),
+          "restore changed only funds/DETAIL fields; unrelated progress kept");
+    CHECK(after.sys[1000] == 0x7b, "unrelated SYSDATA progress byte kept");
+    CHECK(memcmp(after.bin + 128, "OGMD Next Title", 15) == 0, "new title kept");
+    CHECK(ogmd_funds_read(slot, &funds) == OGMD_FUNDS_OK && funds == 1234,
+          "restored funds readable");
+    int backup = -1;
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 1234,
+          "restore keeps the backup value");
+
+    // Idempotence after another progress-only change: current funds already
+    // equal the backup, so restore must not write or drop progress.
+    after.sys[1001] = 0x5a;
+    CHECK(write_slot_bytes(slot, &after), "write second progress change");
+    SlotBytes before_idempotent = after;
+    CHECK(ogmd_funds_restore(slot, &restored) == OGMD_FUNDS_OK && restored == 1234,
+          "already-restored funds still report OK");
+    SlotBytes after_idempotent;
+    CHECK(read_slot_bytes(slot, &after_idempotent) &&
+              same_slot_bytes(&after_idempotent, &before_idempotent),
+          "idempotent restore leaves newer progress untouched");
+}
+
+static void test_backup_rotation_recovery(const char *root) {
+    const char *slot_name = "SAVEDATA-OMI-SCN26122720590602";
+    make_slot(root, slot_name, 100, "●資金：100\n");
+    char slot[1200], budget[1200], stage[1300], old[1400], base[1400];
+    slot_path(slot, sizeof(slot), root, slot_name);
+    backup_paths_for_test(root, slot_name, budget, sizeof(budget), stage, sizeof(stage),
+                          old, sizeof(old));
+    snprintf(base, sizeof(base), "%s/%s", budget, slot_name);
+    CHECK(ogmd_funds_write(slot, 100, 200) == OGMD_FUNDS_OK, "rotation setup edit");
+    int funds = -1;
+    CHECK(ogmd_funds_read_backup(slot, &funds) == OGMD_FUNDS_OK && funds == 100,
+          "rotation initial backup");
+    // Simulate the crash window after the old backup was moved to .previous
+    // but before the verified stage was renamed into place.
+    CHECK(rename(base, old) == 0, "simulate interrupted backup rotation");
+    CHECK(ogmd_funds_read_backup(slot, &funds) == OGMD_FUNDS_OK && funds == 100,
+          "read_backup falls back to validated .previous");
+    CHECK(ogmd_funds_write(slot, 200, 300) == OGMD_FUNDS_OK, "edit after interrupted rotation");
+    CHECK(ogmd_funds_read(slot, &funds) == OGMD_FUNDS_OK && funds == 300, "post-recovery edit");
+    CHECK(ogmd_funds_read_backup(slot, &funds) == OGMD_FUNDS_OK && funds == 200,
+          "recovery publishes the new backup and keeps the fallback source");
+    (void)stage;
+}
+
+static void test_backup_failure_preserves_original_and_old(const char *root) {
+    const char *slot_name = "SAVEDATA-OMI-SCN26122720590603";
+    make_slot(root, slot_name, 100, "●資金：100\n");
+    char slot[1200], budget[1200], stage[1300], old[1400];
+    slot_path(slot, sizeof(slot), root, slot_name);
+    backup_paths_for_test(root, slot_name, budget, sizeof(budget), stage, sizeof(stage),
+                          old, sizeof(old));
+    (void)old;
+    CHECK(ogmd_funds_write(slot, 100, 200) == OGMD_FUNDS_OK, "backup failure setup");
+    SlotBytes before;
+    CHECK(read_slot_bytes(slot, &before), "read backup failure base");
+    int backup = -1;
+
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_BACKUP_AFTER_SYS);
+    CHECK(ogmd_funds_write(slot, 200, 300) == OGMD_FUNDS_ERR_IO, "stage write failure is IO");
+    ogmd_funds_test_clear_failures();
+    SlotBytes after;
+    CHECK(read_slot_bytes(slot, &after) && same_slot_bytes(&after, &before),
+          "stage write failure leaves original byte-identical");
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 100,
+          "stage write failure keeps previous backup");
+
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_BACKUP_BEFORE_VERIFY);
+    CHECK(ogmd_funds_write(slot, 200, 300) == OGMD_FUNDS_ERR_IO, "stage verify failure is IO");
+    ogmd_funds_test_clear_failures();
+    CHECK(read_slot_bytes(slot, &after) && same_slot_bytes(&after, &before),
+          "stage verify failure leaves original byte-identical");
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 100,
+          "stage verify failure keeps previous backup");
+
+    // A non-directory obstruction at the staging leaf is the real-filesystem
+    // version of "cannot stage": it must fail before touching base/.previous.
+    char staging_root[1200];
+    snprintf(staging_root, sizeof(staging_root), "%s/.staging", budget);
+    CHECK(mkdir_one(staging_root), "mkdir staging parent");
+    CHECK(write_file(stage, "x", 1), "create staging obstruction");
+    CHECK(ogmd_funds_write(slot, 200, 300) == OGMD_FUNDS_ERR_IO, "stage obstruction is IO");
+    CHECK(read_slot_bytes(slot, &after) && same_slot_bytes(&after, &before),
+          "stage obstruction leaves original byte-identical");
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 100,
+          "stage obstruction keeps previous backup");
+    remove(stage);
+}
+
+static void test_edit_rollback_paths(const char *root) {
+    const char *slot_name = "SAVEDATA-OMI-SCN26122720590604";
+    make_slot(root, slot_name, 100, "●資金：100\n");
+    char slot[1200];
+    slot_path(slot, sizeof(slot), root, slot_name);
+    CHECK(ogmd_funds_write(slot, 100, 200) == OGMD_FUNDS_OK, "edit rollback setup");
+    SlotBytes before;
+    CHECK(read_slot_bytes(slot, &before), "read edit rollback base");
+    int backup = -1;
+
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_EDIT_AFTER_SYS);
+    CHECK(ogmd_funds_write(slot, 200, 300) == OGMD_FUNDS_ERR_IO, "partial edit is IO");
+    ogmd_funds_test_clear_failures();
+    SlotBytes after;
+    CHECK(read_slot_bytes(slot, &after) && same_slot_bytes(&after, &before),
+          "partial edit is rolled back byte-for-byte");
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 100,
+          "failed edit keeps the prior backup, not the aborted pre-edit copy");
+
+    // Double fault: the edit fails after SYSDATA and the rollback fails before
+    // writing.  The operation reports IO (never success); the verified
+    // pre-edit snapshot stays as the newest recovery source, while .previous
+    // still holds the older one.  The test restores its fixture afterwards.
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_EDIT_AFTER_SYS);
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_EDIT_ROLLBACK_BEFORE_SYS);
+    CHECK(ogmd_funds_write(slot, 200, 300) == OGMD_FUNDS_ERR_IO,
+          "edit plus rollback failure is reported as IO");
+    ogmd_funds_test_clear_failures();
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 200,
+          "rollback failure keeps the verified pre-edit snapshot for recovery");
+    CHECK(write_slot_bytes(slot, &before), "restore edit rollback fixture");
+    int funds = -1;
+    CHECK(ogmd_funds_read(slot, &funds) == OGMD_FUNDS_OK && funds == 200,
+          "fixture valid after edit rollback failure test");
+}
+
+static void test_restore_rollback_paths(const char *root) {
+    const char *slot_name = "SAVEDATA-OMI-SCN26122720590605";
+    make_slot(root, slot_name, 100, "●資金：100\n");
+    char slot[1200];
+    slot_path(slot, sizeof(slot), root, slot_name);
+    CHECK(ogmd_funds_write(slot, 100, 200) == OGMD_FUNDS_OK, "restore rollback setup");
+    SlotBytes before;
+    CHECK(read_slot_bytes(slot, &before), "read restore rollback base");
+    int backup = -1;
+
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_RESTORE_AFTER_SYS);
+    CHECK(ogmd_funds_restore(slot, NULL) == OGMD_FUNDS_ERR_IO, "partial restore is IO");
+    ogmd_funds_test_clear_failures();
+    SlotBytes after;
+    CHECK(read_slot_bytes(slot, &after) && same_slot_bytes(&after, &before),
+          "partial restore is rolled back byte-for-byte");
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 100,
+          "restore rollback leaves the backup untouched");
+
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_RESTORE_AFTER_SYS);
+    ogmd_funds_test_arm_failure(OGMD_FUNDS_TEST_FAIL_RESTORE_ROLLBACK_BEFORE_SYS);
+    CHECK(ogmd_funds_restore(slot, NULL) == OGMD_FUNDS_ERR_IO,
+          "restore plus rollback failure is reported as IO");
+    ogmd_funds_test_clear_failures();
+    CHECK(ogmd_funds_read_backup(slot, &backup) == OGMD_FUNDS_OK && backup == 100,
+          "restore rollback failure still keeps the backup");
+    CHECK(write_slot_bytes(slot, &before), "restore restore rollback fixture");
+    int funds = -1;
+    CHECK(ogmd_funds_read(slot, &funds) == OGMD_FUNDS_OK && funds == 200,
+          "fixture valid after restore rollback failure test");
+}
+
+static void test_bad_backup_never_writes(const char *root) {
+    const char *slot_name = "SAVEDATA-OMI-SCN26122720590606";
+    make_slot(root, slot_name, 100, "●資金：100\n");
+    char slot[1200], budget[1200], stage[1300], old[1400], backup_sys[1500];
+    slot_path(slot, sizeof(slot), root, slot_name);
+    backup_paths_for_test(root, slot_name, budget, sizeof(budget), stage, sizeof(stage),
+                          old, sizeof(old));
+    (void)stage; (void)old;
+    CHECK(ogmd_funds_write(slot, 100, 200) == OGMD_FUNDS_OK, "bad backup setup");
+    SlotBytes before;
+    CHECK(read_slot_bytes(slot, &before), "read bad backup base");
+    snprintf(backup_sys, sizeof(backup_sys), "%s/%s/SYSDATA.SAV", budget, slot_name);
+    uint8_t backup_bytes[SYS_SIZE];
+    CHECK(read_file(backup_sys, backup_bytes, sizeof(backup_bytes)), "read backup sys");
+    backup_bytes[0] = 0;
+    CHECK(write_file(backup_sys, backup_bytes, sizeof(backup_bytes)), "corrupt backup magic");
+    int funds = -1;
+    CHECK(ogmd_funds_restore(slot, &funds) == OGMD_FUNDS_ERR_UNSUPPORTED,
+          "corrupt backup is rejected");
+    SlotBytes after;
+    CHECK(read_slot_bytes(slot, &after) && same_slot_bytes(&after, &before),
+          "rejected restore leaves the current slot byte-identical");
+    CHECK(ogmd_funds_read(slot, &funds) == OGMD_FUNDS_OK && funds == 200,
+          "current slot remains readable after rejected restore");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: save_funds <temp-root>\n");
         return 2;
     }
-    char a[1200], b[1200], c[1200];
+    char a[1200], b[1200], c[1200], t[1200];
     snprintf(a, sizeof(a), "%s/valid", argv[1]);
     snprintf(b, sizeof(b), "%s/bad", argv[1]);
     snprintf(c, sizeof(c), "%s/unwritable", argv[1]);
-    mkdir_one(a); mkdir_one(b); mkdir_one(c);
+    snprintf(t, sizeof(t), "%s/transactions", argv[1]);
+    mkdir_one(a); mkdir_one(b); mkdir_one(c); mkdir_one(t);
     test_valid_and_edit(a);
     test_rejects(b);
     test_unwritable(c);
     test_saves_root();
+    test_restore_preserves_new_progress(t);
+    test_backup_rotation_recovery(t);
+    test_backup_failure_preserves_original_and_old(t);
+    test_edit_rollback_paths(t);
+    test_restore_rollback_paths(t);
+    test_bad_backup_never_writes(t);
     if (fails) {
         printf("FAILED %d\n", fails);
         return 1;

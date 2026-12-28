@@ -50,6 +50,40 @@ typedef struct OgmdLoadedSlot {
 
 static atomic_flag g_ogmd_funds_lock = ATOMIC_FLAG_INIT;
 
+#ifdef OGMD_FUNDS_TEST_FAILPOINTS
+static uint32_t g_ogmd_test_fail_mask;
+
+void ogmd_funds_test_arm_failure(int point) {
+    if (point > 0 && point < 32) g_ogmd_test_fail_mask |= (1u << point);
+}
+
+void ogmd_funds_test_clear_failures(void) {
+    g_ogmd_test_fail_mask = 0;
+}
+
+static bool ogmd_test_take_failure(int point) {
+    if (point <= 0 || point >= 32) return false;
+    const uint32_t bit = 1u << point;
+    if ((g_ogmd_test_fail_mask & bit) == 0) return false;
+    g_ogmd_test_fail_mask &= ~bit;
+    return true;
+}
+#define OGMD_TEST_FAIL_BACKUP_AFTER_SYS OGMD_FUNDS_TEST_FAIL_BACKUP_AFTER_SYS
+#define OGMD_TEST_FAIL_BACKUP_BEFORE_VERIFY OGMD_FUNDS_TEST_FAIL_BACKUP_BEFORE_VERIFY
+#define OGMD_TEST_FAIL_EDIT_AFTER_SYS OGMD_FUNDS_TEST_FAIL_EDIT_AFTER_SYS
+#define OGMD_TEST_FAIL_EDIT_ROLLBACK_BEFORE_SYS OGMD_FUNDS_TEST_FAIL_EDIT_ROLLBACK_BEFORE_SYS
+#define OGMD_TEST_FAIL_RESTORE_AFTER_SYS OGMD_FUNDS_TEST_FAIL_RESTORE_AFTER_SYS
+#define OGMD_TEST_FAIL_RESTORE_ROLLBACK_BEFORE_SYS OGMD_FUNDS_TEST_FAIL_RESTORE_ROLLBACK_BEFORE_SYS
+#else
+#define ogmd_test_take_failure(point) (false)
+#define OGMD_TEST_FAIL_BACKUP_AFTER_SYS 0
+#define OGMD_TEST_FAIL_BACKUP_BEFORE_VERIFY 0
+#define OGMD_TEST_FAIL_EDIT_AFTER_SYS 0
+#define OGMD_TEST_FAIL_EDIT_ROLLBACK_BEFORE_SYS 0
+#define OGMD_TEST_FAIL_RESTORE_AFTER_SYS 0
+#define OGMD_TEST_FAIL_RESTORE_ROLLBACK_BEFORE_SYS 0
+#endif
+
 static void ogmd_funds_lock(void) {
     while (atomic_flag_test_and_set_explicit(&g_ogmd_funds_lock, memory_order_acquire)) {
 #ifdef _WIN32
@@ -125,6 +159,36 @@ static bool path_is_symlink(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return false;
     return S_ISLNK(st.st_mode) != 0;
+#endif
+}
+
+static bool path_exists(const char *path) {
+#ifdef _WIN32
+    struct _stat st;
+    return _stat(path, &st) == 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0;
+#endif
+}
+
+static bool path_is_directory(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    return (st.st_mode & S_IFDIR) != 0;
+}
+
+static bool remove_file_if_exists(const char *path) {
+    if (!path_exists(path)) return true;
+    return remove(path) == 0;
+}
+
+static bool remove_dir_if_exists(const char *path) {
+    if (!path_exists(path)) return true;
+#ifdef _WIN32
+    return _rmdir(path) == 0;
+#else
+    return rmdir(path) == 0;
 #endif
 }
 
@@ -267,6 +331,53 @@ static bool backup_paths(const char *norm, const char *name, char *budget, size_
     if (!join_path(budget, budget_size, parent, ".moon-funds-backup")) return false;
     if (!join_path(backup_dir, backup_dir_size, budget, name)) return false;
     return true;
+}
+
+typedef struct OgmdBackupPaths {
+    char budget[OGMD_PATH_MAX];
+    char base[OGMD_PATH_MAX];
+    char stage[OGMD_PATH_MAX];
+    char old[OGMD_PATH_MAX];
+} OgmdBackupPaths;
+
+typedef struct OgmdBuyBackupTxn {
+    OgmdBackupPaths paths;
+    bool had_previous;
+    bool published;
+} OgmdBuyBackupTxn;
+
+static bool backup_layout(const char *norm, const char *name, OgmdBackupPaths *out) {
+    if (!out) return false;
+    if (!backup_paths(norm, name, out->budget, sizeof(out->budget),
+                      out->base, sizeof(out->base)))
+        return false;
+    // Keep the leaf name equal to the slot name so the normal slot loader
+    // (including its SFO directory field check) can validate each backup.
+    const int ns = snprintf(out->stage, sizeof(out->stage), "%s/.staging/%s",
+                            out->budget, name);
+    const int no = snprintf(out->old, sizeof(out->old), "%s/.previous/%s",
+                            out->budget, name);
+    return ns > 0 && (size_t)ns < sizeof(out->stage) &&
+           no > 0 && (size_t)no < sizeof(out->old);
+}
+
+// Remove only the five files and two directories owned by a backup tree.
+// Unexpected extra entries make the final rmdir fail, which keeps the
+// caller fail-closed instead of recursively deleting unknown data.
+static bool remove_known_backup_tree(const char *base) {
+    if (!path_exists(base)) return true;
+    if (path_is_symlink(base)) return remove(base) == 0;
+    if (!path_is_directory(base)) return false;
+    char sce[OGMD_PATH_MAX], path[OGMD_PATH_MAX];
+    if (!join_path(sce, sizeof(sce), base, "sce_sys")) return false;
+    if (path_is_symlink(sce)) return false;
+    if (!join_path(path, sizeof(path), base, "SYSDATA.SAV") || !remove_file_if_exists(path)) return false;
+    if (!join_path(path, sizeof(path), base, "PARMDAT.SAV") || !remove_file_if_exists(path)) return false;
+    if (!join_path(path, sizeof(path), base, "SYSFLAG.SAV") || !remove_file_if_exists(path)) return false;
+    if (!join_path(path, sizeof(path), sce, "param.sfo") || !remove_file_if_exists(path)) return false;
+    if (!join_path(path, sizeof(path), sce, "param.bin") || !remove_file_if_exists(path)) return false;
+    if (path_exists(sce) && !remove_dir_if_exists(sce)) return false;
+    return remove_dir_if_exists(base);
 }
 
 // Java SaveFunds.text(): a NUL terminated UTF-8 string inside a fixed field.
@@ -438,7 +549,67 @@ static OgmdFundsError load_slot(const char *slot_dir, OgmdLoadedSlot *out) {
     return OGMD_FUNDS_OK;
 }
 
-static OgmdFundsError write_slot_files(const char *slot_dir, const OgmdLoadedSlot *src) {
+static OgmdFundsError apply_funds(OgmdLoadedSlot *slot, int amount) {
+    if (!slot || amount < 0 || amount > OGMD_FUNDS_MAX) return OGMD_FUNDS_ERR_RANGE;
+    char number[16];
+    const int nw = snprintf(number, sizeof(number), "%d", amount);
+    if (nw <= 0 || (size_t)nw >= sizeof(number)) return OGMD_FUNDS_ERR_INVALID;
+    const uint32_t encoded_len = rd32le(slot->sfo + 40);
+    if (encoded_len == 0) return OGMD_FUNDS_ERR_UNSUPPORTED;
+    const size_t old_detail_len = encoded_len - 1;
+    if (old_detail_len >= OGMD_DETAIL_CAP || slot->digit_end > old_detail_len ||
+        slot->digit_start > slot->digit_end)
+        return OGMD_FUNDS_ERR_UNSUPPORTED;
+    const size_t new_len = (size_t)nw;
+    const size_t prefix = slot->digit_start;
+    const size_t suffix = old_detail_len - slot->digit_end;
+    const size_t updated_len = prefix + new_len + suffix;
+    if (updated_len >= OGMD_DETAIL_CAP) return OGMD_FUNDS_ERR_UNSUPPORTED;
+    uint8_t new_detail[OGMD_DETAIL_CAP];
+    memset(new_detail, 0, sizeof(new_detail));
+    memcpy(new_detail, slot->sfo + OGMD_SFO_DETAIL, prefix);
+    memcpy(new_detail + prefix, number, new_len);
+    memcpy(new_detail + prefix + new_len,
+           slot->sfo + OGMD_SFO_DETAIL + slot->digit_end, suffix);
+    memset(slot->sfo + OGMD_SFO_DETAIL, 0, OGMD_DETAIL_CAP);
+    memset(slot->bin + OGMD_BIN_DETAIL, 0, OGMD_DETAIL_CAP);
+    memcpy(slot->sfo + OGMD_SFO_DETAIL, new_detail, updated_len);
+    memcpy(slot->bin + OGMD_BIN_DETAIL, new_detail, updated_len);
+    wr32le(slot->sfo + 40, (uint32_t)(updated_len + 1));
+    wr32be(slot->sys + OGMD_SYS_FUNDS_A, (uint32_t)amount);
+    wr32be(slot->sys + OGMD_SYS_FUNDS_B, (uint32_t)amount);
+    slot->funds = amount;
+    return OGMD_FUNDS_OK;
+}
+
+static bool slot_matches_bytes(const char *slot_dir, const OgmdLoadedSlot *src) {
+    char norm[OGMD_PATH_MAX], sce_sys[OGMD_PATH_MAX];
+    const char *name = NULL;
+    if (!src || !slot_parts(slot_dir, norm, sizeof(norm), &name, sce_sys, sizeof(sce_sys)))
+        return false;
+    char path[OGMD_PATH_MAX];
+    uint8_t buf[OGMD_SYS_SIZE];
+    if (!join_path(path, sizeof(path), norm, "SYSDATA.SAV") ||
+        !read_exact_file(path, buf, OGMD_SYS_SIZE) ||
+        memcmp(buf, src->sys, OGMD_SYS_SIZE) != 0)
+        return false;
+    if (!join_path(path, sizeof(path), sce_sys, "param.sfo") ||
+        !read_exact_file(path, buf, OGMD_SFO_SIZE) ||
+        memcmp(buf, src->sfo, OGMD_SFO_SIZE) != 0)
+        return false;
+    if (!join_path(path, sizeof(path), sce_sys, "param.bin") ||
+        !read_exact_file(path, buf, OGMD_BIN_SIZE) ||
+        memcmp(buf, src->bin, OGMD_BIN_SIZE) != 0)
+        return false;
+    return true;
+}
+
+// after_sys_failpoint is non-zero only in host fault-injection builds.  It
+// simulates a failure after the first of the three renames has landed, which
+// is the case where the in-memory rollback is essential.
+static OgmdFundsError write_slot_files(const char *slot_dir, const OgmdLoadedSlot *src,
+                                       int after_sys_failpoint) {
+    (void)after_sys_failpoint;
     char norm[OGMD_PATH_MAX], sce_sys[OGMD_PATH_MAX];
     const char *name = NULL;
     if (!slot_parts(slot_dir, norm, sizeof(norm), &name, sce_sys, sizeof(sce_sys)))
@@ -449,47 +620,140 @@ static OgmdFundsError write_slot_files(const char *slot_dir, const OgmdLoadedSlo
         !join_path(bin, sizeof(bin), sce_sys, "param.bin"))
         return OGMD_FUNDS_ERR_IO;
     if (!write_file_atomic(sys, src->sys, OGMD_SYS_SIZE)) return OGMD_FUNDS_ERR_IO;
+    if (ogmd_test_take_failure(after_sys_failpoint)) return OGMD_FUNDS_ERR_IO;
     if (!write_file_atomic(sfo, src->sfo, OGMD_SFO_SIZE)) return OGMD_FUNDS_ERR_IO;
     if (!write_file_atomic(bin, src->bin, OGMD_BIN_SIZE)) return OGMD_FUNDS_ERR_IO;
     return OGMD_FUNDS_OK;
 }
 
-static OgmdFundsError save_backup(const char *slot_dir, const OgmdLoadedSlot *orig) {
-    char norm[OGMD_PATH_MAX], parent[OGMD_PATH_MAX], base[OGMD_PATH_MAX];
-    const char *name = NULL;
-    if (!path_slice(slot_dir, norm, sizeof(norm), &name)) return OGMD_FUNDS_ERR_INVALID;
-    if (!backup_paths(norm, name, parent, sizeof(parent), base, sizeof(base))) return OGMD_FUNDS_ERR_IO;
-    char backup_sce[OGMD_PATH_MAX];
-    if (!join_path(backup_sce, sizeof(backup_sce), base, "sce_sys")) return OGMD_FUNDS_ERR_IO;
-    if (!make_path_dirs(backup_sce)) return OGMD_FUNDS_ERR_IO;
+// Stage and verify a complete three-file backup, then rotate it into place.
+// The previous backup is only moved to .previous after the new stage has
+// passed an exact byte comparison and the normal slot loader.  A failure in
+// any earlier step leaves both the current save and the old backup untouched.
+static OgmdFundsError begin_backup(const char *slot_dir, const OgmdLoadedSlot *orig,
+                                   OgmdBuyBackupTxn *txn) {
+    if (!txn || !orig) return OGMD_FUNDS_ERR_INVALID;
+    memset(txn, 0, sizeof(*txn));
+    char norm[OGMD_PATH_MAX], sce_sys[OGMD_PATH_MAX], stage_sce[OGMD_PATH_MAX];
+    char stage_root[OGMD_PATH_MAX], previous_root[OGMD_PATH_MAX];
     char sys[OGMD_PATH_MAX], sfo[OGMD_PATH_MAX], bin[OGMD_PATH_MAX];
-    if (!join_path(sys, sizeof(sys), base, "SYSDATA.SAV") ||
-        !join_path(sfo, sizeof(sfo), backup_sce, "param.sfo") ||
-        !join_path(bin, sizeof(bin), backup_sce, "param.bin"))
-        return OGMD_FUNDS_ERR_IO;
-    if (!write_file_atomic(sys, orig->sys, OGMD_SYS_SIZE)) return OGMD_FUNDS_ERR_IO;
-    if (!write_file_atomic(sfo, orig->sfo, OGMD_SFO_SIZE)) return OGMD_FUNDS_ERR_IO;
-    if (!write_file_atomic(bin, orig->bin, OGMD_BIN_SIZE)) return OGMD_FUNDS_ERR_IO;
-    // The backup is validated by the same loader as a real slot, so it needs
-    // non-empty PARMDAT/SYSFLAG markers.  Restore never overwrites these two.
     char marker[OGMD_PATH_MAX];
     const uint8_t marker_byte = 1u;
-    if (!join_path(marker, sizeof(marker), base, "PARMDAT.SAV") ||
-        !write_file_atomic(marker, &marker_byte, 1)) return OGMD_FUNDS_ERR_IO;
-    if (!join_path(marker, sizeof(marker), base, "SYSFLAG.SAV") ||
-        !write_file_atomic(marker, &marker_byte, 1)) return OGMD_FUNDS_ERR_IO;
+    OgmdLoadedSlot check;
+    const char *name = NULL;
+    if (!slot_parts(slot_dir, norm, sizeof(norm), &name, sce_sys, sizeof(sce_sys)))
+        return OGMD_FUNDS_ERR_UNSUPPORTED;
+    if (!backup_layout(norm, name, &txn->paths)) return OGMD_FUNDS_ERR_IO;
+    OgmdBackupPaths *bp = &txn->paths;
+    if (!make_path_dirs(bp->budget)) return OGMD_FUNDS_ERR_IO;
+    const int nsr = snprintf(stage_root, sizeof(stage_root), "%s/.staging", bp->budget);
+    const int npr = snprintf(previous_root, sizeof(previous_root), "%s/.previous", bp->budget);
+    if (nsr <= 0 || (size_t)nsr >= sizeof(stage_root) ||
+        npr <= 0 || (size_t)npr >= sizeof(previous_root) ||
+        !make_path_dirs(stage_root) || !make_path_dirs(previous_root))
+        return OGMD_FUNDS_ERR_IO;
+    if (path_is_symlink(bp->budget) || !path_is_directory(bp->budget) ||
+        path_is_symlink(stage_root) || !path_is_directory(stage_root) ||
+        path_is_symlink(previous_root) || !path_is_directory(previous_root) ||
+        path_is_symlink(bp->base) || path_is_symlink(bp->stage) || path_is_symlink(bp->old))
+        return OGMD_FUNDS_ERR_IO;
+    if (path_exists(bp->stage)) {
+        if (!path_is_directory(bp->stage) || !remove_known_backup_tree(bp->stage))
+            return OGMD_FUNDS_ERR_IO;
+    }
+    if (!join_path(stage_sce, sizeof(stage_sce), bp->stage, "sce_sys") ||
+        !make_path_dirs(stage_sce))
+        return OGMD_FUNDS_ERR_IO;
+    if (path_is_symlink(stage_sce) || !path_is_directory(stage_sce)) {
+        (void)remove_known_backup_tree(bp->stage);
+        return OGMD_FUNDS_ERR_IO;
+    }
+    if (!join_path(sys, sizeof(sys), bp->stage, "SYSDATA.SAV") ||
+        !join_path(sfo, sizeof(sfo), stage_sce, "param.sfo") ||
+        !join_path(bin, sizeof(bin), stage_sce, "param.bin"))
+        goto fail;
+    if (!write_file_atomic(sys, orig->sys, OGMD_SYS_SIZE)) goto fail;
+    if (ogmd_test_take_failure(OGMD_TEST_FAIL_BACKUP_AFTER_SYS)) goto fail;
+    if (!write_file_atomic(sfo, orig->sfo, OGMD_SFO_SIZE)) goto fail;
+    if (!write_file_atomic(bin, orig->bin, OGMD_BIN_SIZE)) goto fail;
+    // The backup is validated by the same loader as a real slot, so it needs
+    // non-empty PARMDAT/SYSFLAG markers.  Restore never overwrites these two.
+    if (!join_path(marker, sizeof(marker), bp->stage, "PARMDAT.SAV") ||
+        !write_file_atomic(marker, &marker_byte, 1)) goto fail;
+    if (!join_path(marker, sizeof(marker), bp->stage, "SYSFLAG.SAV") ||
+        !write_file_atomic(marker, &marker_byte, 1)) goto fail;
+    if (ogmd_test_take_failure(OGMD_TEST_FAIL_BACKUP_BEFORE_VERIFY)) goto fail;
+    if (!slot_matches_bytes(bp->stage, orig) || load_slot(bp->stage, &check) != OGMD_FUNDS_OK ||
+        check.funds != orig->funds)
+        goto fail;
+    // Recover an interrupted previous rotation before creating another one.
+    if (!path_exists(bp->base) && path_exists(bp->old)) {
+        if (path_is_symlink(bp->old) || !path_is_directory(bp->old) ||
+            rename(bp->old, bp->base) != 0)
+            goto fail;
+    }
+    if (path_exists(bp->old)) {
+        if (!path_is_directory(bp->old) || !remove_known_backup_tree(bp->old))
+            goto fail;
+    }
+    if (path_exists(bp->base)) {
+        if (!path_is_directory(bp->base) || rename(bp->base, bp->old) != 0)
+            goto fail;
+        txn->had_previous = true;
+    }
+    if (rename(bp->stage, bp->base) != 0) {
+        if (txn->had_previous) (void)rename(bp->old, bp->base);
+        goto fail;
+    }
+    txn->published = true;
     return OGMD_FUNDS_OK;
+
+fail:
+    (void)remove_known_backup_tree(bp->stage);
+    return OGMD_FUNDS_ERR_IO;
+}
+
+static void finalize_backup(OgmdBuyBackupTxn *txn) {
+    if (!txn || !txn->published) return;
+    if (txn->had_previous) (void)remove_known_backup_tree(txn->paths.old);
+    txn->published = false;
+}
+
+// Undo a just-published backup if the original write failed.  The previous
+// valid backup is kept in .previous until the edit has been verified, so a
+// failed edit can put it back instead of replacing it with an identical copy.
+static bool abort_backup(OgmdBuyBackupTxn *txn) {
+    if (!txn || !txn->published) return true;
+    const OgmdBackupPaths *bp = &txn->paths;
+    bool ok = true;
+    if (path_exists(bp->base) && !remove_known_backup_tree(bp->base)) ok = false;
+    if (txn->had_previous) {
+        if (!ok) return false;
+        if (!path_exists(bp->old) || rename(bp->old, bp->base) != 0) ok = false;
+    } else if (path_exists(bp->base)) {
+        ok = false;
+    }
+    txn->published = false;
+    return ok;
 }
 
 static OgmdFundsError load_backup(const char *slot_dir, OgmdLoadedSlot *out) {
-    char norm[OGMD_PATH_MAX], budget[OGMD_PATH_MAX], base[OGMD_PATH_MAX];
+    char norm[OGMD_PATH_MAX];
     const char *name = NULL;
     if (!path_slice(slot_dir, norm, sizeof(norm), &name)) return OGMD_FUNDS_ERR_INVALID;
-    if (!backup_paths(norm, name, budget, sizeof(budget), base, sizeof(base))) return OGMD_FUNDS_ERR_NO_BACKUP;
-    char sys[OGMD_PATH_MAX];
-    if (!join_path(sys, sizeof(sys), base, "SYSDATA.SAV") || !file_nonempty(sys))
-        return OGMD_FUNDS_ERR_NO_BACKUP;
-    return load_slot(base, out);
+    OgmdBackupPaths bp;
+    if (!backup_layout(norm, name, &bp)) return OGMD_FUNDS_ERR_NO_BACKUP;
+    OgmdFundsError first = OGMD_FUNDS_ERR_NO_BACKUP;
+    if (path_exists(bp.base)) {
+        first = load_slot(bp.base, out);
+        if (first == OGMD_FUNDS_OK) return OGMD_FUNDS_OK;
+    }
+    if (path_exists(bp.old)) {
+        const OgmdFundsError fallback = load_slot(bp.old, out);
+        if (fallback == OGMD_FUNDS_OK) return OGMD_FUNDS_OK;
+        if (first == OGMD_FUNDS_ERR_NO_BACKUP) first = fallback;
+    }
+    return first;
 }
 
 OgmdFundsError ogmd_funds_read(const char *slot_dir, int *out_funds) {
@@ -521,53 +785,49 @@ OgmdFundsError ogmd_funds_write(const char *slot_dir, int expected, int amount) 
         return OGMD_FUNDS_ERR_UNCHANGED;
     }
     OgmdLoadedSlot next = orig;
-    char number[16];
-    const int nw = snprintf(number, sizeof(number), "%d", amount);
-    if (nw <= 0 || (size_t)nw >= sizeof(number)) {
-        ogmd_funds_unlock();
-        return OGMD_FUNDS_ERR_INVALID;
-    }
-    const size_t old_detail_len = rd32le(orig.sfo + 40) - 1;
-    if (old_detail_len >= OGMD_DETAIL_CAP || orig.digit_end > old_detail_len ||
-        orig.digit_start > orig.digit_end) {
-        ogmd_funds_unlock();
-        return OGMD_FUNDS_ERR_UNSUPPORTED;
-    }
-    const size_t new_len = (size_t)nw;
-    const size_t prefix = orig.digit_start;
-    const size_t suffix = old_detail_len - orig.digit_end;
-    const size_t updated_len = prefix + new_len + suffix;
-    if (updated_len >= OGMD_DETAIL_CAP) {
-        ogmd_funds_unlock();
-        return OGMD_FUNDS_ERR_UNSUPPORTED;
-    }
-    uint8_t new_detail[OGMD_DETAIL_CAP];
-    memset(new_detail, 0, sizeof(new_detail));
-    memcpy(new_detail, orig.sfo + OGMD_SFO_DETAIL, prefix);
-    memcpy(new_detail + prefix, number, new_len);
-    memcpy(new_detail + prefix + new_len, orig.sfo + OGMD_SFO_DETAIL + orig.digit_end, suffix);
-    memset(next.sfo + OGMD_SFO_DETAIL, 0, OGMD_DETAIL_CAP);
-    memset(next.bin + OGMD_BIN_DETAIL, 0, OGMD_DETAIL_CAP);
-    memcpy(next.sfo + OGMD_SFO_DETAIL, new_detail, updated_len);
-    memcpy(next.bin + OGMD_BIN_DETAIL, new_detail, updated_len);
-    wr32le(next.sfo + 40, (uint32_t)(updated_len + 1));
-    wr32be(next.sys + OGMD_SYS_FUNDS_A, (uint32_t)amount);
-    wr32be(next.sys + OGMD_SYS_FUNDS_B, (uint32_t)amount);
-    // The backup is the same three files before any change (source of restore).
-    err = save_backup(slot_dir, &orig);
+    err = apply_funds(&next, amount);
     if (err != OGMD_FUNDS_OK) {
         ogmd_funds_unlock();
         return err;
     }
-    err = write_slot_files(slot_dir, &next);
+    // The backup is the same three files before any change.  It is staged and
+    // byte-verified before the original slot is touched; the previous backup
+    // stays in .previous until this edit has also been verified.
+    OgmdBuyBackupTxn txn;
+    err = begin_backup(slot_dir, &orig, &txn);
+    if (err != OGMD_FUNDS_OK) {
+        ogmd_funds_unlock();
+        return err;
+    }
+    err = write_slot_files(slot_dir, &next, OGMD_TEST_FAIL_EDIT_AFTER_SYS);
     if (err == OGMD_FUNDS_OK) {
         OgmdLoadedSlot verify;
-        err = load_slot(slot_dir, &verify);
-        if (err != OGMD_FUNDS_OK || verify.funds != amount) err = OGMD_FUNDS_ERR_IO;
-        if (err == OGMD_FUNDS_ERR_IO) write_slot_files(slot_dir, &orig);
+        if (!slot_matches_bytes(slot_dir, &next) || load_slot(slot_dir, &verify) != OGMD_FUNDS_OK ||
+            verify.funds != amount)
+            err = OGMD_FUNDS_ERR_IO;
+    }
+    if (err != OGMD_FUNDS_OK) {
+        // Roll back any atomic per-file rename that already happened.  A
+        // failed rollback is still reported as IO; the restored .previous
+        // backup remains a recovery source if the filesystem allows reads.
+        bool rolled_back = true;
+        if (ogmd_test_take_failure(OGMD_TEST_FAIL_EDIT_ROLLBACK_BEFORE_SYS)) {
+            rolled_back = false;
+        } else {
+            rolled_back = write_slot_files(slot_dir, &orig, 0) == OGMD_FUNDS_OK &&
+                          slot_matches_bytes(slot_dir, &orig);
+        }
+        // Only rotate the old backup back after the original write rolled
+        // back.  If rollback itself failed, keep the just-verified pre-edit
+        // snapshot as the newest recovery source (and .previous as fallback).
+        if (rolled_back) {
+            const bool backup_aborted = abort_backup(&txn);
+            (void)backup_aborted;
+        }
+        (void)rolled_back;
+        err = OGMD_FUNDS_ERR_IO;
     } else {
-        // Roll back any atomic per-file rename that already happened.
-        write_slot_files(slot_dir, &orig);
+        finalize_backup(&txn);
     }
     ogmd_funds_unlock();
     return err;
@@ -586,31 +846,48 @@ OgmdFundsError ogmd_funds_read_backup(const char *slot_dir, int *out_funds) {
 OgmdFundsError ogmd_funds_restore(const char *slot_dir, int *out_funds) {
     if (!slot_dir) return OGMD_FUNDS_ERR_INVALID;
     ogmd_funds_lock();
-    char norm[OGMD_PATH_MAX], sce_sys[OGMD_PATH_MAX], budget[OGMD_PATH_MAX], base[OGMD_PATH_MAX];
-    const char *name = NULL;
-    if (!slot_parts(slot_dir, norm, sizeof(norm), &name, sce_sys, sizeof(sce_sys))) {
-        ogmd_funds_unlock();
-        return OGMD_FUNDS_ERR_UNSUPPORTED;
-    }
-    if (path_is_symlink(norm) || path_is_symlink(sce_sys)) {
-        ogmd_funds_unlock();
-        return OGMD_FUNDS_ERR_UNSUPPORTED;
-    }
-    if (!backup_paths(norm, name, budget, sizeof(budget), base, sizeof(base))) {
-        ogmd_funds_unlock();
-        return OGMD_FUNDS_ERR_NO_BACKUP;
-    }
     OgmdLoadedSlot backup;
-    OgmdFundsError err = load_slot(base, &backup);
+    OgmdFundsError err = load_backup(slot_dir, &backup);
     if (err != OGMD_FUNDS_OK) {
         ogmd_funds_unlock();
         return err;
     }
-    err = write_slot_files(slot_dir, &backup);
+    OgmdLoadedSlot current;
+    err = load_slot(slot_dir, &current);
+    if (err != OGMD_FUNDS_OK) {
+        ogmd_funds_unlock();
+        return err;
+    }
+    if (current.funds == backup.funds) {
+        if (out_funds) *out_funds = backup.funds;
+        ogmd_funds_unlock();
+        return OGMD_FUNDS_OK;
+    }
+    // Field-level restore: start from the current save (so newer progress is
+    // kept) and change only the two funds integers plus the two DETAIL copies.
+    OgmdLoadedSlot next = current;
+    err = apply_funds(&next, backup.funds);
+    if (err != OGMD_FUNDS_OK) {
+        ogmd_funds_unlock();
+        return err;
+    }
+    err = write_slot_files(slot_dir, &next, OGMD_TEST_FAIL_RESTORE_AFTER_SYS);
     if (err == OGMD_FUNDS_OK) {
         OgmdLoadedSlot verify;
-        if (load_slot(slot_dir, &verify) != OGMD_FUNDS_OK || verify.funds != backup.funds)
+        if (!slot_matches_bytes(slot_dir, &next) || load_slot(slot_dir, &verify) != OGMD_FUNDS_OK ||
+            verify.funds != backup.funds)
             err = OGMD_FUNDS_ERR_IO;
+    }
+    if (err != OGMD_FUNDS_OK) {
+        bool rolled_back = true;
+        if (ogmd_test_take_failure(OGMD_TEST_FAIL_RESTORE_ROLLBACK_BEFORE_SYS)) {
+            rolled_back = false;
+        } else {
+            rolled_back = write_slot_files(slot_dir, &current, 0) == OGMD_FUNDS_OK &&
+                          slot_matches_bytes(slot_dir, &current);
+        }
+        (void)rolled_back;
+        err = OGMD_FUNDS_ERR_IO;
     }
     if (err == OGMD_FUNDS_OK && out_funds) *out_funds = backup.funds;
     ogmd_funds_unlock();
@@ -647,6 +924,62 @@ void ogmd_funds_slot_title(const char *slot_dir, char *out, size_t out_size) {
             out[copy] = '\0';
         }
     }
+}
+
+void ogmd_funds_ui_state_init(OgmdFundsUiState *state) {
+    if (!state) return;
+    memset(state, 0, sizeof(*state));
+    state->phase = OGMD_FUNDS_UI_IDLE;
+}
+
+void ogmd_funds_ui_state_set_root(OgmdFundsUiState *state, uintptr_t root_token) {
+    if (!state || state->root_token == root_token) return;
+    state->root_token = root_token;
+    ++state->generation;
+    state->phase = OGMD_FUNDS_UI_IDLE;
+    state->pending = 0;
+}
+
+uint32_t ogmd_funds_ui_state_generation(const OgmdFundsUiState *state) {
+    return state ? state->generation : 0;
+}
+
+unsigned ogmd_funds_ui_state_pending(const OgmdFundsUiState *state) {
+    return state ? state->pending : 0;
+}
+
+bool ogmd_funds_ui_state_enqueue(OgmdFundsUiState *state) {
+    if (!state || state->root_token == 0 || state->pending >= OGMD_FUNDS_UI_QUEUE_MAX)
+        return false;
+    ++state->pending;
+    return true;
+}
+
+OgmdFundsUiStep ogmd_funds_ui_state_pump(OgmdFundsUiState *state) {
+    if (!state || state->root_token == 0 || state->phase != OGMD_FUNDS_UI_IDLE ||
+        state->pending == 0)
+        return OGMD_FUNDS_UI_STEP_NONE;
+    --state->pending;
+    state->phase = OGMD_FUNDS_UI_PRESENTING;
+    return OGMD_FUNDS_UI_STEP_PRESENT;
+}
+
+bool ogmd_funds_ui_state_begin_dismiss(OgmdFundsUiState *state) {
+    if (!state || state->phase != OGMD_FUNDS_UI_PRESENTING) return false;
+    state->phase = OGMD_FUNDS_UI_DISMISSING;
+    return true;
+}
+
+void ogmd_funds_ui_state_dismissed(OgmdFundsUiState *state) {
+    if (!state || state->phase != OGMD_FUNDS_UI_DISMISSING) return;
+    state->phase = OGMD_FUNDS_UI_IDLE;
+}
+
+void ogmd_funds_ui_state_abort(OgmdFundsUiState *state) {
+    if (!state) return;
+    state->pending = 0;
+    state->phase = OGMD_FUNDS_UI_IDLE;
+    ++state->generation;
 }
 
 const char *ogmd_funds_error_text(OgmdFundsError error) {

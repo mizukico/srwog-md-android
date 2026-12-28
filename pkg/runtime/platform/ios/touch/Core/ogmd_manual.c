@@ -5,7 +5,8 @@
 
 // iOS-only text.  Keep chapter/paragraph shapes alternating and avoid claims
 // that do not exist on iOS (no Android launcher, APK, Download folder,
-// funds editor or save backup/import feature in this build).
+// arbitrary-directory backup/import or launcher shortcut in this build; the
+// funds editor is restricted to validated CUSA04712 scenario saves).
 static const char *const kTouch[] = {
     "地图直点",
     "归一化直点默认开启。单指点机体、地格或菜单行：光标会先移动到目标，到位后自动按一次 ○。点当前高亮行、当前光标或同一格会直接确认，不需要用十字键对准。",
@@ -62,8 +63,8 @@ static const char *const kSave[] = {
     "看到保存提示时请留在游戏内，等待写入结束。不要在这一刻切到后台、强制关闭应用或重启设备；完成后再离开更安全。",
     "资金修改器（关卡存档）",
     "入口：轮盘 →「整備操作」→ 上方「资金修改器」。它只列出通过校验的关卡存档（SAVEDATA-OMI-SCN 加 14 位数字）；中途存档与系统存档不在列表中，也不能修改。",
-    "修改与还原",
-    "选中关卡存档，输入 0 至 99999999 的金额后确认：先自动备份三个将被改动的文件，再写入 SYSDATA.SAV 与 PSF 的资金字段。备份失败、存档已变化或格式不匹配时不会修改原档。修改后请回到游戏从 LOAD 读取该关卡；若之后在游戏内再存档，可能覆盖此修改。金额窗口的「还原上次备份」或成功提示里的同名按钮可恢复修改前的资金。",
+    "修改与恢复",
+    "选中关卡存档，输入 0 至 99999999 的金额后确认：先校验并备份三个将被改动的文件，再只写入 SYSDATA.SAV 与 PSF 的资金字段。备份失败、存档已变化或格式不匹配时不会修改原档。修改后请回到游戏从 LOAD 读取该关卡；若之后在游戏内再存档，可能覆盖此修改。金额窗口的「恢复备份资金」或成功提示里的同名按钮只把当前存档的资金与 PSF 显示恢复为备份值，保留修改后写入的其它游戏进度；格式不匹配或写入失败时不会完成恢复，并会尝试回滚当前档。",
 };
 
 static const char *const kDisplay[] = {
