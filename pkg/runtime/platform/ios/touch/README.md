@@ -1943,3 +1943,47 @@ the cursor landing on the wrong cell.  Two concrete faults remain.
   basis, but they cannot by themselves prove the matrix layout or the
   address.  The height lookup itself is proven against MTD data and the
   engine's `_fn_0x4be980`.
+
+## W3266 - PS3 alignment and the unresolved projection source
+
+The PS3 W3261 report (`PS3-R门面与屏幕到格静态取证-W3261-20261228.md`)
+closes the PS3 R facade:
+
+- `R = *(root)`, `M = *(R+4)`, `H = *(M+0x3970)`, `G = *(H+0x180)`;
+  `W=G+0x70`, `Hgt=G+0x74`, visible rect `G+0x298..0x2A4`,
+  originX/Z=`G+0x2A8/+0x2AC`, `cells=G+0x290`, stride 0x1c0.
+- `R.vt+0x34` (`4EE620` -> `5532A4`) is grid->world:
+  `wx=originX+gx+0.5`, `wz=originZ-Hgt+gy+0.5`, `wy` = 0 if
+  `(cell+0xa0 & 0x10)==0`, else `0.25*(f32[cell+0x14/24/34/44])`.
+- `R.vt+0x30` (`4EAA1C` -> `552EBC`) is the inverse: truncation of
+  `wx-originX` and `wz-originZ+Hgt`, then clamp to the rect; it ignores y.
+- PS3's `SetCursor`/MapPoint path only consumes an int2.  It does not contain
+  any screen-pixel-to-grid or camera code.
+
+W3260's PS4 x/z formulas, half-cell/axis signs and H+0x300 per-cell four-
+corner average already match those PS3 formulas line for line (PS3 has a
+different H/G/M layout; the formulas and record stride are identical).  The
+safe-zone fix and per-cell height lookup stay.  **The missing piece is the
+PS3-equivalent current map/cursor view-projection.**  The PS3 report has not
+found the PS3 camera/VP function; Android's `pointer(0)` table is a UI
+rectangle hit index, not a map-cell projection, so it is not used.
+
+PS4 `0x1047090` is still an unproven candidate.  r017 only logged its first
+four floats at map entry; r014 normal-map D-pad movement changed the adjacent
+16-float candidate at `0x1046fa0`, while the walk/attack runs changed
+`0x1047090` fields.  Without the full matrix at a plan and a projected
+current-cursor pixel to compare with `cand`, neither candidate can be
+declared the live cursor VP.  W3266 therefore adds read-only comparison
+data only:
+
+- `OgmdMapDirectState.alt_view_proj[16]` / `alt_vp_valid` from
+  `0x01046fa0`; `read_state()` uses the same guest_range/map-state path.
+- Per plan, after the existing `MAP_DIRECT vp16=[...]`, logs
+  `MAP_DIRECT vp16_alt=[...]`, and four candidate projections of the current
+  cursor world `(B+0x385c0/c4/c8)`: `cursor_proj` (primary column-major),
+  `cursor_proj_alt name=primary_transposed`, `name=alt`, and
+  `name=alt_transposed`.  Compare their `sample=(u,v)` with the same tap's
+  `cand`; they are diagnostics, not a new projector or a fitted camera.
+- No functional selection between the matrices is made in W3266.  The
+  ground-height plan and safe-zone fix from W3260 remain the only behavior
+  changes; the projection question is a declared blocker pending this data.

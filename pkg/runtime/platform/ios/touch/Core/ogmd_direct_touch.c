@@ -343,6 +343,7 @@ enum {
     OGMD_ADDR_MAP_ROOT_HOLDER = 0x00fa4130, // P = *(u64*)P, then B = *(u64*)(P+0x8038)
     OGMD_MAP_R_VTABLE = 0x00e5d690,
     OGMD_ADDR_MAP_CURSOR_FIELDS = 0x01037b320, // legacy Android cursor (kept, unused below)
+    OGMD_ADDR_MAP_ALT_MATRIX = 0x01046fa0,     // W3266: r014 normal-map matrix candidate
 };
 
 // W3251: record a read failure with the guest_range explanation.  The two
@@ -441,6 +442,14 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     }
     out->geometry = g;
     if (!ogmd_map_geometry_valid(&g)) return map_state_fail(out, "geometry_invalid", "geometry_invalid");
+    {
+        float alt[16];
+        if (guest_read_map_state(&guest, OGMD_ADDR_MAP_ALT_MATRIX, alt, sizeof(alt)) &&
+            ogmd_map_floats_finite(alt, 16)) {
+            memcpy(out->alt_view_proj, alt, sizeof(alt));
+            out->alt_vp_valid = true;
+        }
+    }
     // W3260: H+0x300 is the per-cell array.  _fn_0x32ef80 indexes it as
     // (row * width + col) * 0x1c0 and _fn_0x4be980 returns the average of the
     // four corner heights at +0x14/+0x24/+0x34/+0x44 when byte +0xa0 has bit
@@ -858,6 +867,47 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
             } else {
                 touch_diag("MAP_DIRECT cursor_proj FAILED world=(%.3f,%.3f,%.3f)",
                            state.cursor_x, state.plane_y, state.cursor_z);
+            }
+            // W3266: list both matrix candidates in both memory layouts so
+            // the next log can compare each predicted cursor pixel with the
+            // same tap's colour cand.  No candidate is selected here.
+            float vpt[16];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) vpt[r * 4 + c] = state.view_proj[c * 4 + r];
+            if (ogmd_map_project_content(vpt, state.cursor_x, state.plane_y, state.cursor_z,
+                                         &cgx, &cgy, &ccw)) {
+                touch_diag("MAP_DIRECT cursor_proj_alt name=primary_transposed gx=%.4f gy=%.4f "
+                           "sample=(%.1f,%.1f) cw=%.4f", cgx, cgy, cgx * 384.0f, cgy * 216.0f, ccw);
+            } else {
+                touch_diag("MAP_DIRECT cursor_proj_alt name=primary_transposed FAILED");
+            }
+            if (state.alt_vp_valid) {
+                touch_diag("MAP_DIRECT vp16_alt=[%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g | "
+                           "%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g]",
+                           state.alt_view_proj[0], state.alt_view_proj[1], state.alt_view_proj[2],
+                           state.alt_view_proj[3], state.alt_view_proj[4], state.alt_view_proj[5],
+                           state.alt_view_proj[6], state.alt_view_proj[7], state.alt_view_proj[8],
+                           state.alt_view_proj[9], state.alt_view_proj[10], state.alt_view_proj[11],
+                           state.alt_view_proj[12], state.alt_view_proj[13], state.alt_view_proj[14],
+                           state.alt_view_proj[15]);
+                if (ogmd_map_project_content(state.alt_view_proj, state.cursor_x, state.plane_y,
+                                             state.cursor_z, &cgx, &cgy, &ccw)) {
+                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt gx=%.4f gy=%.4f sample=(%.1f,%.1f) cw=%.4f",
+                               cgx, cgy, cgx * 384.0f, cgy * 216.0f, ccw);
+                } else {
+                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt FAILED");
+                }
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c) vpt[r * 4 + c] = state.alt_view_proj[c * 4 + r];
+                if (ogmd_map_project_content(vpt, state.cursor_x, state.plane_y, state.cursor_z,
+                                             &cgx, &cgy, &ccw)) {
+                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt_transposed gx=%.4f gy=%.4f "
+                               "sample=(%.1f,%.1f) cw=%.4f", cgx, cgy, cgx * 384.0f, cgy * 216.0f, ccw);
+                } else {
+                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt_transposed FAILED");
+                }
+            } else {
+                touch_diag("MAP_DIRECT vp16_alt=unavailable");
             }
         }
         float ground_y = state.plane_y;

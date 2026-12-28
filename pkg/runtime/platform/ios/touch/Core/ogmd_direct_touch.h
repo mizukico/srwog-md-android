@@ -140,6 +140,12 @@ typedef struct OgmdMapDirectState {
     uint32_t r_vtable;
     bool writeonly_direct_read; // W3256: a read crossed a write-only direct_mem extent
     uint64_t cell_table;   // W3260: *(u64*)(H+0x300), array of 0x1c0-byte cells
+    // W3266: the adjacent 16-float block at 0x01046fa0, which r014 state
+    // differencing saw changing during normal map-cursor movement.  It is
+    // read only for the next-log comparison; the functional plan still uses
+    // view_proj above until the real cursor projection is proven.
+    bool alt_vp_valid;
+    float alt_view_proj[16];
     uint64_t visual;       // *(u64*)(B+0x8b50)
     uint64_t geometry_obj; // H = *(u64*)(visual+0x1e0)
     uint64_t p_b_addr;     // p+0x8038 when p != 0 (where B is read)
