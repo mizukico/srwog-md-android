@@ -5,6 +5,7 @@
 // ../Core (host-tested with clang).
 #import "OGMDTouchOverlayView.h"
 #import "OGMDGamepadBridge.h"
+#import "OGMDFundsUI.h"
 #import "OGMDTouchStyle.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -916,8 +917,15 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
                       total, 48.0);
 }
 
+- (CGRect)fundsChipRect {
+    const CGRect dock = [self workshopRect];
+    const CGFloat w = 136.0, h = 36.0;
+    return CGRectMake(CGRectGetMidX(dock) - w * 0.5, dock.origin.y - 8.0 - h, w, h);
+}
+
 - (int)workshopHitAtPoint:(CGPoint)p {
     if (!_workshopVisible) return -1;
+    if (CGRectContainsPoint([self fundsChipRect], p)) return 7;
     const CGRect r = [self workshopRect];
     if (!CGRectContainsPoint(r, p)) return -1;
     CGFloat lefts[7], rights[7], divs[2];
@@ -2631,7 +2639,16 @@ static int OGMDNoRadarMapFallbackOn(void) {
 - (void)workshopFireCell:(int)index {
     static const int keys[7] = {OGMD_PAD_L1, OGMD_PAD_LEFT, OGMD_PAD_RIGHT, OGMD_PAD_R1,
                                 OGMD_PAD_CROSS, OGMD_PAD_CIRCLE, 0};
-    if (index < 0 || index > 6) return;
+    if (index < 0 || index > 7) return;
+    if (index == 7) {
+        _workshopVisible = NO;
+        _workshopTouch = nil;
+        _workshopPressed = -1;
+        [self updateCoachBar:NO];
+        [self redraw];
+        [OGMDFundsUI presentFromView:self];
+        return;
+    }
     if (index == 6) {
         _workshopVisible = NO;
         _workshopTouch = nil;
@@ -3386,6 +3403,11 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
             CGContextRestoreGState(ctx);
         }
     }
+    const CGRect chip = [self fundsChipRect];
+    OGMDDrawPlate(ctx, chip, 8.0, OGMD_PLATE_TOP, OGMD_PLATE_MID, OGMD_PLATE_BOTTOM, OGMD_CYAN, OGMD_ICE,
+                  _workshopPressed == 7 ? 0.65 : 0.0);
+    OGMDDrawCenteredText(@"資金修改器", CGRectGetMidX(chip), CGRectGetMidY(chip), 14.0,
+                         chip.size.width - 12.0, OGMDColor(OGMD_GOLD), YES);
 }
 
 - (void)drawPadTransparencyGauge:(CGContextRef)ctx {

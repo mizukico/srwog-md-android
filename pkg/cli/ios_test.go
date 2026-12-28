@@ -60,9 +60,11 @@ func TestRuntimeSourceSelectionByTarget(t *testing.T) {
 		"platform/ios/touch/Core/ogmd_ios_input.c",
 		"platform/ios/touch/Core/ogmd_direct_touch.c",
 		"platform/ios/touch/Core/ogmd_save_slots.c",
+		"platform/ios/touch/Core/ogmd_save_funds.c",
 		"platform/ios/touch/Core/ogmd_scene.c",
 		"platform/ios/touch/Core/ogmd_viewport.c",
 		"platform/ios/touch/UI/OGMDTouchOverlayView.m",
+		"platform/ios/touch/UI/OGMDFundsUI.m",
 		"platform/ios/touch/UI/OGMDGamepadBridge.m",
 		"platform/ios/touch/UI/OGMDTouchStyle.m",
 	} {
