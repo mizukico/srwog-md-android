@@ -1,0 +1,152 @@
+# Android launcher 1.9.0
+
+## Updating an existing local build
+
+Install a higher version code with the same package and signing certificate. Do not uninstall or clear storage. The installer keeps the existing app directories. The launcher checks for the existing game files before requesting an archive. A 1.2.0 user needs one manual upgrade to get the updater.
+
+On builds with a configured channel, use 下载运行环境 on the home screen, the game data import screen, the graphics recovery screen or the update panel. Launchers that support shortcuts also show it when the icon is long-pressed. A matching cached update opens directly. Otherwise the launcher checks the signed feed. Choose 离线导入清单 for offline use, then select the matching ZIP. The home screen appears by default. Direct start is opt-in. Recovery still takes priority after failed launches. A notification about a newer APK can be deferred. The automatic check runs before normal import, GPU probing and SDL initialization, at most once per six hours. It has a 1.6 second foreground budget. A slow response can be staged for the next launch. Automatic checking can be disabled. No report is sent by this check.
+
+## Independent backups in 1.9
+
+Upgrade in place first. The APK adds the folder picker, save monitor and recovery UI. The signed configuration can subsequently set `backupKeep` (2–10, default 5) and `backupDelaySec` (2–60, default 3) with `--backup-keep` and `--backup-delay-sec`. Older configurations use the defaults. Neither field grants access to a folder or enables backups.
+
+1. In **存档管理**, choose **选择目录并开启自动备份**. Create a separate folder under Download using the Android picker. Grant access to that folder. An empty folder gets a first backup if complete saves exist.
+2. During play the worker samples save metadata every two seconds. After a quiet interval it stages a ZIP, checks the extracted bytes against the live files and verifies the provider copy before renaming it. A final check after pause is best effort. Force-stopping the app can interrupt it. The destination must support persistent access, listing, reading, writing, renaming and deleting files.
+3. Use **立即备份** and check the timestamp and version list before uninstalling. The rotation applies only to this installation's files. Keep earlier installations' backups or remove them manually. Manual exports and the local undo copy are separate. The ZIP contains saves only. Keep game data separately.
+4. After a reinstall, select the original folder again. Choose a dated version in **查看与恢复备份**, review conflicts and confirm import. An unreadable or altered backup cannot be applied through the version list. Disabling automatic backup leaves existing files in place.
+
+**Saving in game.** In SAVE, tap a different row to select it. Tap the highlighted row, use the action button or press Circle to save immediately. Existing records are overwritten without an extra question. The map save notification follows a detected write to MAPDATA.SAV and accepts no input. Import conflicts, funds edits and Quick Load retain their own confirmations.
+
+**Isolated regression check.** On a disposable emulator, install the Java-only debug and test packages. In the debug app grant access to an empty Download/MoonTest19-7a92714 folder. Run `adb -s SERIAL shell am instrument -w -e phase backup19 dev.wie.ps4recomp.launchertest.test/dev.wie.ps4recomp.LauncherCheck`. Reinstall the debug app from scratch, reselect the folder and restore the latest entry. Check PARMDAT.SAV for byte 7 and MAPDATA.SAV for the MAPC header. This exercises synthetic saves and Android storage only.
+
+## Launcher and field manual in 1.8
+
+The home screen, recovery controls and offline manual reuse the command wheel's plate renderer. The launcher selects the import or launch action according to the local data check. The runtime download entry remains conditional on a configured update channel. The manual is available before importing data and from both the in-game wheel and pause screen. Its seven chapters cover touch, wheel commands, controller layouts, saving and loading, backups and funds, display tuning, and troubleshooting. These changes require an APK upgrade. The packaged native runtime remains at revision 6.
+
+## Presentation and troubleshooting in 1.7
+
+The default setting keeps the original SDL surface. The optional 30, 45 and 60 FPS modes use a SurfaceTexture to consume the latest frame and an EGL window on the original SDL view. A separate Choreographer schedules swaps at display refresh ticks. A 45 FPS cadence looks most even on a 90 Hz display. Missed frames are never replayed. The relay adds a composition pass and does not reduce the number of frames the game renders. It does not set the engine clock, change audio or change controller input. Compatibility mode uses direct output and suppresses tuning overrides. Initialization failure falls back to direct output.
+
+With the FPS overlay enabled, the render measurement comes from the native presentation log. The output measurement counts successful EGL swaps, not panel scans. The report records the active policy, scene, interval P95, speed multiplier and the largest measured average wait. The present duration includes GPU, queue and display waits. Shader and pipeline compilation durations are overlapping window totals. Do not add these to the per-frame waits or infer a GPU bottleneck from low FPS alone.
+
+For a map or workshop slowdown, compare the same save and camera with the cap off, keeping resolution constant. The map preset requests three queued frames, asynchronous presentation and disabled MSAA. It may increase input latency or aliasing. For portrait corruption try the conservative preset. It requests one queued frame, full barriers, synchronous shaders and disabled partial-height texture reuse. Manual asynchronous presentation wins over either preset. These are runtime requests, not guarantees of improved performance or correct textures on every driver. Devices missing BCn still require a compatible driver. Turnip is for supported Adreno GPUs only.
+
+## Controls and saves in 1.6
+
+Open the layout editor from input settings or the right-side wheel. Drag a key to move it, change its size from 60% to 160%, or hide it. Use the selector to recover hidden keys. Save publishes the layout; cancel discards changes. The wheel controls global opacity. Direct touch has an optional Cancel button. The wheel also opens help and a session menu that can resume the game without enabling save import while the runtime is active.
+
+Quick Load requires confirmation. It holds L1, R1 and OPTIONS for 250 ms and keeps OPTIONS pressed for the rest of a 4.5 second window. Back, suspension and the native save picker interrupt the sequence. This sends controller input only. Check the title transition and actual loaded turn on hardware. A mid-battle save notification requires a changed MAPDATA.SAV timestamp, stable across two samples, a MAPC header and a populated system slot. It does not guarantee that the game will accept the save.
+
+The funds tool supports matching CUSA04712 scenario slots only. Export all saves before editing. It checks both balance fields and the two metadata descriptions, edits a staged copy and rechecks the reviewed slot before swapping directories. A successful edit rotates the same single backup used for imports. Restore it from save management. PS3 conversion, live experience multipliers and item edits are outside this implementation.
+
+## GPU recovery after exit 23
+
+Revision 6 of the bundled standard library has two GPU assertion exits with code 23. A self-exit with this status after the driver watchdog starts is a recovery hint. It alone cannot identify the failed operation. On Android 11 or newer, export the report before retrying. When the previous process log is still available, only source locations and recognized Vulkan error names from its launch window are included.
+
+The first recovery attempt uses system Vulkan when it meets all requirements, or Turnip when required. It separates cache directories, disables MSAA and partial-height texture reuse, requests one frame ahead and uses the existing compatibility settings. It preserves the saved profile and resolution. After repeated failures the launcher waits for a manual choice. A second guarded attempt can select Turnip if the system driver failed in recovery. Only stable presentation promotes a recovery profile. The Android test simulates the GPU log and process exit, without loading game data or validating a particular driver.
+
+## Player settings
+
+Long-press the app icon and select 画质与存档. Graphics presets set scene resolution, anisotropic filtering and CAS. The FPS badge reads the current process's renderer presentation windows (120 frames). Missing or stale samples show no rate. Compatibility mode overrides the warmup and asynchronous presentation switches.
+
+Save management supports one slot or a complete ZIP exported from this Android build. Review conflicts before import. Merging preserves unmatched slots and keeps a local recovery copy. Export the ZIP off-device before uninstalling. The optional Android/media location uses a separate game data directory, selected explicitly. It does not move or erase the previous install. Saves stay under the original app directory.
+
+## Configuration and installer trust
+
+Updates default to **off**, including offline manifest import and previously cached native slots. The APK signing identity, runtime signing key and release feed belong to the distributor. Neither the standard app ID nor the Turnip suffix selects a contributor channel. Upstream feedback goes to Audrey-cn by default. Players can preview, edit, copy or share before choosing to open a public issue.
+
+For an independent build, set the following Gradle properties explicitly. Only public information belongs in the APK. Keep the APK signing keystore and the separate runtime signing key outside the checkout. Use an RSA public key in base64 DER SubjectPublicKeyInfo format. Supply a canonical HTTPS manifest URL without credentials, query or fragment.
+
+```sh
+# Use the actual package selected for this build.
+PACKAGE=dev.wie.ps4recomp
+CHANNEL=https://example.org/android/update.json
+PUBLIC_KEY=$(openssl pkey -pubin -in "$UPDATE_PUBLIC_PEM" -outform DER | openssl base64 -A)
+(cd android && bash gradlew "-PsrwUpdateUrl=$CHANNEL" "-PsrwUpdatePublicKey=$PUBLIC_KEY" :app:assembleRelease)
+```
+
+Forks may also pass `-PsrwIssuesUrl=https://github.com/OWNER/REPO/issues/new`. A partial URL/key pair fails the build. The signed payload binds the exact channel, package, schema, version bounds and revision. Earlier manifests without a channel are rejected by this launcher. Sign a new revision for the configured channel before rollout. The signed APK and native library ZIP each have independent lengths and SHA-256 digests. Each OS installer request gets its own read-only file and URI. After a permission prompt the same file is verified again.
+
+Supported settings are tap radius (16–60 dp), tap gap (160–450 ms), and comma-separated exact Android model names for compatibility mode and supported system Vulkan selection. Driver capability checks still apply. The next normal start uses the new settings. Until stable presentation is recorded, a detected startup crash restores the previous settings and blocks that revision. A new revision is required to retry. Configuration and native trial states are tracked separately. An APK is never automatically downgraded.
+
+The optional APK URL must use HTTPS. Omitting it creates a local-only manifest. The updater checks byte length, SHA-256, package name, higher version code, version name and signing certificate before granting the Android installer read access to one private file. Only the system installer can install the update after user confirmation. Do not publish translated game code, game archives, keys or local APKs here.
+
+Generate a local manifest with the private key corresponding to the pinned public key. Increase the revision for every distinct payload, including changed release notes.
+
+```sh
+python3 android/scripts/sign_launcher_update.py "$APK" "$OUT/update.json" \
+  --channel "$CHANNEL" --public-key "$PUBLIC_KEY" --package "$PACKAGE" \
+  --tools "$ANDROID_HOME/build-tools/35.0.0" --key "$UPDATE_KEY" \
+  --revision 1 --min-code 10 --notes 'Launcher update' --radius 28 --gap 260
+```
+
+## Signed native snapshots
+
+1.8.0 (code 18), 1.7.0 (code 17), 1.6.0 (code 16) and 1.5.0 (code 15) bundle runtime revision 6, including the ARM64 alignment fix. 1.4.0 (code 13) originally bundled revision 1. A signed manifest can include a native snapshot for exactly that launcher version and arm64-v8a. Set NativeUpdates.BASELINE to the revision packaged with that launcher. An identical baseline is never downloaded automatically. Older launchers ignore the extra manifest field and can still offer the newer APK.
+
+For a compatible fix, keep the base APK and its version code, package a complete set of the three ARM64 libraries, and increment both revision counters. For a settings-only change, increment only the manifest revision and retain the same snapshot metadata so users who missed it can still update. Use immutable HTTPS asset URLs. Example for a future release, using a fresh output directory and a verified matching launcher:
+
+```sh
+python3 android/scripts/sign_launcher_update.py "$APK" "$OUT/update.json" \
+  --channel "$CHANNEL" --public-key "$PUBLIC_KEY" --package "$PACKAGE" \
+  --tools "$ANDROID_HOME/build-tools/35.0.0" --key "$UPDATE_KEY" \
+  --revision "$FEED_REV" --min-code 16 --max-code 16 --notes "$NOTES" \
+  --url "$BASE_APK_URL" --native-dir "$ABI" --bundle "$OUT/native.zip" \
+  --bundle-revision "$NATIVE_REV" --bundle-url "$NATIVE_URL"
+```
+
+Optional --mirror and --bundle-mirror values are HTTPS fallback URLs for byte-identical files. The updater reuses partial transfers by SHA-256 and checks the full result. The manifest itself still comes from the configured channel or local import.
+
+The --frame-limit-v1 flag is reserved for snapshots implementing PS4RT_PRESENT_LIMIT (30, 45 or 60, unset for default). This contract limits presentation only and must preserve guest time and audio. Do not set it on revision 6. Version 1.7 routes the cap to the signed snapshot only if that capability is present. Otherwise it uses the Android presentation path described above. Earlier versions hide these controls without a capable runtime.
+
+Omit --native-dir to extract the snapshot directly from the signed APK. The ZIP contains only libmain.so, libmain_compat.so and libvulkan_freedreno.so. Keep the SDL/JNI ABI, the app-private driver discovery paths and all packaged dependencies compatible. A launcher UI, permission, SDL, Java or ABI change requires a new APK and a new version code. Only distribute artifacts for which you have redistribution rights.
+
+Upload verified assets before making the signed update.json the latest release. The app uses the same verification path for a selected local manifest and ZIP. Download requires player confirmation. The launcher limits compressed bundles to 256 MiB and each library to 128 MiB. It checks the signed length and SHA-256 of the ZIP and each file, the closed filename list and ELF header, then promotes a read-only directory in private storage. Before launch it verifies the signed metadata again and checks all three files. A manual Turnip source is preserved. Never modify executable files in a running session.
+
+The first launch is provisional until the existing presentation watchdog reports stability. A detected startup crash or explicit Vulkan failure restores the previous proven slot, or the bundled libraries. A failed or manually removed revision will not be offered again. Issue a higher revision to retry. A driver staged on a device does not establish that its GPU can run Turnip. System Vulkan capability checks remain in force.
+
+Run NativeBundleTest with the signed manifest and ZIP on the host alongside UpdateTest. Check the actual R8 APK on Android, including local import, rejection of an incorrect payload, activation and rollback. Check both renderer paths on suitable devices before claiming model support.
+
+## CPU compatibility
+
+The CPU probe reads Android's ARM64 hardware capabilities. The legacy runtime needs LSE, RCpc, RCpc2, FlagM and FlagM2. The separate compatibility library uses LDAR instead of LDAPR, unscaled memory operations with barriers, and equivalent NZCV operations. LSE is still required. Fast-path devices retain the original runtime. These changes do not emulate BC textures or remove Vulkan requirements.
+
+The optional local conversion is pinned to one audited prebuilt runtime by SHA-256. It does not operate on arbitrary builds. The ELF layout, instruction counts and register assumptions must be reviewed again for any other binary. Compile cpu_caps.c for arm64 alongside the other prebuilt libraries. With Python 3.10+, numpy, pyelftools and Unicorn installed, use the NDK LLVM bin directory for NDK_BIN.
+
+```sh
+python3 android/scripts/build_compat_runtime.py "$ABI/libmain.so" "$ABI/libmain_compat.so" "$NDK_BIN"
+python3 android/scripts/test_compat_runtime.py "$ABI/libmain.so" "$NDK_BIN"
+```
+
+## Feedback and privacy
+
+The feedback preview is editable. The GitHub button sends the form text in a browser URL and opens a prefilled issue. It can appear in browser history. Review the text and remove private information before opening it. GitHub sign-in and a final submission are required for a public post. Copy and Android sharing work without GitHub. No access token is embedded.
+
+Reports include device model, Android version, CPU flags, available GPU results, startup stages and recorded exit information. On Android 12 or later, if a matching native tombstone is available, the launcher extracts a limited list of module basenames and relative instruction offsets from the crashing thread. The raw trace, full paths, save files and game files are excluded. OS retention and vendor behavior may limit availability.
+
+## Reproducing the launcher checks
+
+Use JDK 17+, Android SDK platform 35 and NDK 28.2.13676358. From the repository root:
+
+```sh
+bash android/scripts/test_launcher_host.sh
+bash android/scripts/test_launcher_native.sh
+python3 -B -m unittest discover -s android/scripts -p 'test_release_apk.py'
+```
+
+The host runner checks the SHA-256 of JSON-java 20240303. Set `JSON_JAR` to a cached copy to run offline. It generates an ephemeral test key and synthetic metadata, APK bytes and module fixtures. The native runner exercises the production configuration reader and dense range manager, then cross-compiles both ARM64 Vulkan tests. Its intentional oversized request must fail. The gradual 32 MiB case must succeed within 63 MiB including retired buffers.
+
+For a disposable Android emulator, set `SDL3_SRC` to the pinned SDL 3.2.24 checkout. The runner refuses an existing test package, installs only the asset-free debug package and its instrumentation, and removes both on completion. The tests use synthetic data and never load a fixture library.
+
+- Stage an image and a title tree through the debug installer helper. Read both the default and media locations through the app UID.
+- Exercise direct Activity restoration with a cached GPU plan and missing or mismatched title metadata. The Gradle task stages a copy of SDL Java glue with an early return after Android's base onCreate when the activity is already finishing. Neither the SDL checkout nor its native library changes. The test checks that the launcher opens before SDL initialization.
+- Exercise Cancel and Back while idle or busy, plus destruction with an outstanding save preview. Verify cleanup and preservation of live saves.
+- Enter through the settings shortcut with absent and previous-version update state. Activate a signed trial and check both module paths in the next process. Exercise save export, import, restore, watchdog confirmation, failure, rollback and abandoned staging cleanup.
+- Submit two-color frames to a real SurfaceTexture, check orientation and count output buffers at each cap. Exercise pinch input and the FPS badge with synthetic samples.
+
+```sh
+bash android/scripts/test_launcher_emulator.sh emulator-5554
+bash android/scripts/test_launcher_native.sh "$ARM64_DEVICE_SERIAL"
+```
+
+The Vulkan checks use real device allocations and synchronous test copies. Exit 77 indicates a missing capability. A successful isolated KHR buffer-address test on a pre-1.3 GPU does not establish game compatibility. Before publishing a runtime, test real presentation, FPS readings, pinch gestures, recovery and normal relaunch on supported hardware with local game data.

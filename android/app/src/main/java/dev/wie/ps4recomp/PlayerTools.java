@@ -1,0 +1,434 @@
+package dev.wie.ps4recomp;
+
+import android.app.*;
+import android.content.*;
+import android.graphics.Color;
+import android.net.Uri;
+import android.widget.*;
+import java.io.*;
+import java.util.*;
+
+final class PlayerTools {
+    private static final int EXPORT = 621, IMPORT = 622, TREE = 623;
+    private static final int LIGHT = 0xffd8eeff, GOLD = 0xffffcf81;
+    private static final String[] ROWS = {"内部分辨率", "各向异性过滤", "画面锐化", "着色器预热", "异步呈现"};
+    private static final String[][] LABELS = {{"自动","720p","900p","1080p"},
+            {"自动","关闭","2×","4×","8×","16×"}, {"自动","关闭","标准","增强"},
+            {"自动","开启","关闭"}, {"自动","开启","关闭"}};
+    private final StartupActivity a;
+    private final SharedPreferences prefs;
+    private final File root;
+    private final SaveBackups backups;
+    private String exportSlot;
+    private int frameLimit, renderMode;
+    private boolean choosingExport;
+    private final SavePreview pending = new SavePreview();
+
+    void close() { pending.close(a.worker); }
+
+    boolean back() {
+        SaveArchive candidate = pending.get();
+        if (candidate == null || !a.canUpdate()) return false;
+        cancel(candidate);
+        return true;
+    }
+
+    private void cancel(SaveArchive candidate) {
+        if (a.canUpdate() && pending.take(candidate))
+            task("正在取消…", () -> { candidate.discard(); return "已取消导入"; });
+    }
+    private static volatile boolean transferring;
+
+    PlayerTools(StartupActivity activity, SharedPreferences settings) {
+        a = activity;
+        backups = new SaveBackups(a);
+        prefs = settings;
+        root = a.getExternalFilesDir(null);
+    }
+
+    static boolean busy() { return transferring; }
+
+    private void header(String text) {
+        a.column.removeAllViews();
+        a.label(text, 22, Color.WHITE);
+    }
+
+    void buttons() {
+        if (StartupSession.running) return;
+        buttons(a.row());
+    }
+
+    void buttons(LinearLayout row) {
+        a.button(row, "画质与帧率", false, v -> { if (a.canUpdate()) graphics(); });
+        a.button(row, "存档管理", false, v -> { if (a.canUpdate()) saves(""); });
+    }
+
+    void home(String message) {
+        header("游戏设置");
+        if (!message.isEmpty()) a.label(message, 15, GOLD);
+        if (StartupSession.running) a.label("请存档并退出游戏后再修改设置", 16, LIGHT);
+        else {
+            buttons();
+            locationButton();
+            a.updates.runtimeEntry(false);
+        }
+        a.button(a.row(), "返回启动页", true, v -> a.returnToLauncher());
+    }
+
+    void locationButton() { locationButton(a.row(),false); }
+
+    void locationButton(LinearLayout line,boolean compact) {
+        boolean media = GameLocation.media(a);
+        a.button(line, compact ? "数据位置" : "数据位置  ·  " + (media ? "Android/media" : "默认目录"), false, v -> {
+            if (!a.canUpdate()) return;
+            File target = media ? root : GameLocation.shared(a);
+            if (target == null) { home("目标存储不可用，请检查空间或切回默认目录"); return; }
+            String change = GameArchive.ready(target) ? "目标目录已有游戏数据。" :
+                    a.getString(R.string.local_game_archive).isEmpty()
+                    ? "此位置暂无完整数据，请手动传输 guest_image.bin 和 app0 目录（含原始 sce_sys/param.sfo）。"
+                    : "此位置暂无完整数据，切换后需要重新导入 GameData.zip。";
+            confirm("切换游戏数据位置？", target.getPath() + "\n\n" + change
+                    + "原目录保持不变，两个目录共用存档。Android/media 中的资源可能对其他应用可见。", () -> {
+                if (!a.canUpdate()) return;
+                if (!prefs.edit().putBoolean("mediaRoot", !media).commit()) home("无法保存位置");
+                else a.returnToLauncher();
+            });
+        });
+    }
+
+    private void graphics() {
+        try {
+            GraphicsProfile profile = new GraphicsProfile(GameLocation.current(a));
+            for (int i = 3; i <= 4; i++) {
+                String value = prefs.getString(i == 3 ? "warmupOption" : "asyncOption", "");
+                if (profile.selected[i] == 0 && !value.isEmpty())
+                    profile.selected[i] = "1".equals(value) ? 1 : 2;
+            }
+            frameLimit = DisplayPacing.valid(prefs.getInt("presentLimit", 0));
+            renderMode = RenderPolicy.mode(prefs.getInt("renderMode",0));
+            render(profile, prefs.getBoolean("showFps", false));
+        } catch (IOException e) { home("无法读取画质配置，请检查存储空间"); }
+    }
+
+    private void render(GraphicsProfile profile, boolean showFps) {
+        header("画质与帧率");
+        a.label("保存后下次启动生效  ·  兼容模式暂停限帧、调优、预热和异步呈现", 13, LIGHT);
+        LinearLayout presets = a.row();
+        String[] names = {"自动","性能","均衡","高清"};
+        int[][] choices = {{0,0,0},{1,2,1},{2,3,2},{3,4,1}};
+        for (int i=0; i<names.length; i++) {
+            final int n=i;
+            boolean chosen = profile.selected[0] == choices[n][0] && profile.selected[1] == choices[n][1]
+                    && profile.selected[2] == choices[n][2];
+            a.button(presets, names[i], chosen, v -> {
+                System.arraycopy(choices[n],0,profile.selected,0,3);
+                render(profile,showFps);
+            });
+        }
+        LinearLayout details = a.row();
+        a.button(details,"画质细项  ·  " + LABELS[0][profile.selected[0]],false,v -> advanced(profile,showFps));
+        a.button(details,"帧率显示  " + (showFps ? "开" : "关"),showFps,v -> render(profile,!showFps));
+        LinearLayout modes = a.row();
+        for (int i=0; i<RenderPolicy.LABELS.length; i++) {
+            final int n=i;
+            a.button(modes, RenderPolicy.LABELS[n], renderMode == n, v -> {
+                renderMode = n;
+                render(profile,showFps);
+            });
+        }
+        a.label(RenderPolicy.NOTES[renderMode] + (profile.selected[4]==0 ? "" : " 异步呈现以手动设置为准。"),13,LIGHT);
+        a.label("送显上限  ·  不改变游戏速度。限帧可能增加合成开销，卡顿时可选原帧率。",13,GOLD);
+        LinearLayout limits = a.row();
+        for (int limit : new int[]{0, 30, 45, 60}) {
+            a.button(limits, limit == 0 ? "原帧率" : limit + " FPS", limit == frameLimit, v -> {
+                frameLimit = limit;
+                render(profile, showFps);
+            });
+        }
+        LinearLayout actions = a.row();
+        a.button(actions, "取消", false, v -> home(""));
+        a.button(actions, "保存设置", true, v -> {
+            if (!a.canUpdate()) return;
+            try {
+                profile.save();
+                if (!prefs.edit().putBoolean("showFps", showFps).putInt("presentLimit", frameLimit)
+                        .putInt("renderMode",renderMode)
+                        .putString("warmupOption", GraphicsProfile.OPTIONS[3][profile.selected[3]])
+                        .putString("asyncOption", GraphicsProfile.OPTIONS[4][profile.selected[4]]).commit())
+                    throw new IOException();
+                home("设置已保存，下次启动游戏生效");
+            } catch (IOException e) { home("设置保存失败，请检查存储并重试"); }
+        });
+    }
+
+    private void advanced(GraphicsProfile profile, boolean showFps) {
+        String[] items = new String[ROWS.length];
+        for (int i=0; i<items.length; ++i) items[i] = ROWS[i] + "  ·  " + LABELS[i][profile.selected[i]];
+        new AlertDialog.Builder(a,android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("画质细项").setItems(items,(dialog,k) ->
+                    new AlertDialog.Builder(a,android.R.style.Theme_Material_Dialog_Alert)
+                            .setTitle(ROWS[k])
+                            .setSingleChoiceItems(LABELS[k],profile.selected[k],(box,index) -> {
+                                profile.selected[k] = index;
+                                box.dismiss();
+                                render(profile,showFps);
+                            }).setNegativeButton("取消",null).show())
+                .setNegativeButton("返回",null).show();
+    }
+
+    void funds() {
+        if (!a.canUpdate()) return;
+        header("资金修改器   /   关卡存档");
+        a.label("选择已过关的存档，修改后从 LOAD 读取。中途档与系统档不参与修改。",14,LIGHT);
+        a.label("保留最近一次修改或导入前的备份，建议先导出全部存档。",14,GOLD);
+        a.button(a.row(),"存档管理与备份",false,v -> saves(""));
+        a.button(a.row(),"返回首页",false,v -> a.returnToLauncher());
+        try {
+            SaveArchive.recover(root);
+            SaveArchive archive=new SaveArchive(root);
+            int count=0;
+            for (String name : archive.slots()) {
+                if (!name.startsWith("SAVEDATA-OMI-SCN")) continue;
+                String d=name.substring(name.length()-14);
+                String stamp=d.substring(0,2)+"-"+d.substring(2,4)+"-"+d.substring(4,6)
+                        +"   "+d.substring(6,8)+":"+d.substring(8,10)+":"+d.substring(10,12);
+                String title=SaveFunds.title(new File(archive.current,name));
+                a.button(a.row(),stamp+"    ·    "+title,false,v -> editFunds(archive,name));
+                count++;
+            }
+            if (count==0) a.label("尚无关卡存档，请先在整备界面保存。",15,LIGHT);
+        } catch (IOException e) { a.label("无法读取存档目录",15,GOLD); }
+    }
+
+    private void editFunds(SaveArchive archive,String name) {
+        if (!a.canUpdate()) return;
+        try {
+            String revision=archive.reviewFunds(name);
+            int old=SaveFunds.read(new File(archive.current,name));
+            EditText field=new EditText(a);
+            field.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(8)});
+            field.setText(Integer.toString(old));
+            field.selectAll();
+            new AlertDialog.Builder(a,android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("调整资金  ·  当前 "+old).setMessage("输入 0 至 99999999").setView(field)
+                .setNegativeButton("取消",null).setPositiveButton("下一步",(box,index)-> {
+                    String value=field.getText().toString();
+                    if (!value.matches("[0-9]{1,8}") || Integer.parseInt(value)==old) {
+                        Toast.makeText(a,"资金未改变",Toast.LENGTH_SHORT).show(); return;
+                    }
+                    int amount=Integer.parseInt(value);
+                    confirm("备份并修改资金？",name+"\n"+old+"  →  "+amount+
+                            "\n将轮换上次备份。修改后请通过 LOAD 核对。",()->task("正在备份并修改…",()->{
+                        archive.changeFunds(name,revision,old,amount);
+                        return "已保存资金 "+amount+"，请从 LOAD 读取。可恢复上次备份。";
+                    }));
+                }).show();
+        } catch (IOException invalid) {
+            Toast.makeText(a,"此存档格式或资金记录不匹配，未修改",Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void saves(String message) {
+        header("存档管理");
+        a.label("独立备份  ·  "+(backups.enabled()?"已开启":"未开启")+"    "+backups.status(),15,GOLD);
+        a.label("请选择 Download 下新建的专用子目录。重装后重新授权原目录即可找回备份。",13,LIGHT);
+        LinearLayout backupRow=a.row();
+        a.button(backupRow,backups.configured()?"重新选择目录":"选择目录并开启自动备份",true,v->chooseFolder());
+        if (backups.configured()) {
+            a.button(backupRow,backups.enabled()?"关闭自动备份":"开启自动备份",false,v->{
+                if (!a.canUpdate()) return;
+                backups.enable(!backups.enabled());
+                saves(backups.enabled()?"已开启，游戏中存档稳定后自动备份":"已关闭，已有备份保留");
+            });
+            a.label("本次安装保留最近 "+backups.keep()+" 份，手动导出及重装前的文件不轮换。",13,LIGHT);
+            LinearLayout actions=a.row();
+            a.button(actions,"立即备份",false,v->task("正在校验并备份…",()->{
+                if (new SaveArchive(root).slots().isEmpty()) return "尚无完整存档可备份";
+                backups.backupNow();
+                return "已写入独立目录并校验";
+            }));
+            a.button(actions,"查看与恢复备份",false,v->backupList(null));
+        }
+        try {
+            SaveArchive.recover(root);
+            SaveArchive saves = new SaveArchive(root);
+            List<String> slots = saves.slots();
+            a.label("本机共 " + slots.size() + " 个存档  ·  支持月之民 Android 存档 ZIP", 14, LIGHT);
+            a.label("可直接导入本应用导出的 ZIP，或包含完整 SAVEDATA-OMI 目录的同版本存档。\n暂不转换 PS3 存档，不要选择单个 .SAV 或 GameData.zip。",13,LIGHT);
+            if (!message.isEmpty()) a.label(message,15,GOLD);
+            LinearLayout line = a.row();
+            a.button(line, "导入存档 ZIP", true, v -> pick(IMPORT,null));
+            if (!slots.isEmpty()) {
+                a.button(line, "导出全部", false, v -> pick(EXPORT,null));
+                a.button(a.row(), "选择单个存档导出", false, v ->
+                    new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert).setTitle("选择存档").setItems(slots.toArray(new String[0]),
+                        (box,index) -> pick(EXPORT,slots.get(index))).setNegativeButton("取消",null).show());
+            }
+            if (saves.backup.isDirectory()) a.button(a.row(), "恢复上次备份", false, v ->
+                    confirm("恢复上次备份？", "将恢复到上次导入或修改前的状态，当前存档会转为备份。", () ->
+                        task("正在恢复备份…", () -> {
+                            SaveArchive s = new SaveArchive(root);
+                            s.commit(true,true);
+                            return "已恢复备份";
+                        })));
+        } catch (IOException e) { a.label("存档目录不可用",15,GOLD); }
+        a.button(a.row(), "返回首页", false, v -> a.returnToLauncher());
+    }
+
+    private void chooseFolder() {
+        if (!a.canUpdate()) return;
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .putExtra(Intent.EXTRA_LOCAL_ONLY,true)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        try { a.startActivityForResult(intent,TREE); }
+        catch (ActivityNotFoundException e) { saves("系统目录选择器不可用"); }
+    }
+
+    private void backupList(Uri tree) {
+        if (!a.canUpdate()) return;
+        header("正在检查独立备份目录…");
+        transferring=true;
+        a.worker.execute(()->{
+            List<BackupFolder.Entry> result;
+            String first=null;
+            try {
+                result=tree==null ? backups.list() : backups.connect(tree);
+                if (tree!=null && result.isEmpty() && !new SaveArchive(root).slots().isEmpty()) {
+                    try {
+                        backups.backupNow();
+                        first="已在独立目录创建并校验首份备份";
+                    } catch (IOException | RuntimeException failure) {
+                        first="首份备份未完成，请检查存档、权限和空间后点「立即备份」。请勿卸载。";
+                    }
+                }
+            }
+            catch (IOException | RuntimeException failure) { result=null; }
+            finally { transferring=false; }
+            List<BackupFolder.Entry> entries=result;
+            String message=first;
+            a.runOnUiThread(()->{
+                if (a.isDestroyed() || a.isFinishing() || !a.canUpdate()) return;
+                if (entries==null) { saves("目录不可用，请重新授权可读写的独立子目录"); return; }
+                if (entries.isEmpty()) {
+                    saves(message!=null ? message : "目录内尚无备份。卸载前请先检查「最近备份」时间。");
+                    return;
+                }
+                header("独立备份   /   选择版本预览");
+                a.label("按备份时间从新到旧排列，确认导入前不会修改当前存档。",14,GOLD);
+                java.text.SimpleDateFormat date=new java.text.SimpleDateFormat("yyyy-MM-dd  HH:mm:ss",Locale.ROOT);
+                for (BackupFolder.Entry entry:entries) {
+                    String label=date.format(new Date(entry.timestamp()))+"    ·    "+entry.hash().substring(0,8);
+                    a.button(a.row(),label,false,v->task("正在核对备份…",()->{
+                        SaveArchive candidate=new SaveArchive(root);
+                        try { backups.preview(entry,candidate); pending.offer(candidate); }
+                        catch (IOException | RuntimeException e) {
+                            candidate.discard();
+                            return "备份读取或校验失败，当前存档未改动。请重新授权目录或选择其他备份。";
+                        }
+                        return null;
+                    }));
+                }
+                a.button(a.row(),"返回存档管理",false,v->saves(""));
+            });
+        });
+    }
+
+    private void pick(int type, String slot) {
+        if (!a.canUpdate()) return;
+        choosingExport = type == EXPORT;
+        exportSlot = slot;
+        Intent intent = new Intent(type == EXPORT ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(type == EXPORT ? "application/zip" : "*/*");
+        if (type == EXPORT) intent.putExtra(Intent.EXTRA_TITLE,
+                (slot == null ? "MoonDwellers-" + System.currentTimeMillis() : slot) + ".zip");
+        try { a.startActivityForResult(intent,type); }
+        catch (ActivityNotFoundException e) { saves("系统文件选择器不可用"); }
+    }
+
+    private interface Operation { String run() throws IOException; }
+
+    private void task(String title, Operation operation) {
+        if (!a.canUpdate()) return;
+        transferring = true;
+        header(title);
+        a.worker.execute(() -> {
+            String result;
+            try { result = operation.run(); }
+            catch (SaveArchive.Changed error) {
+                result = "存档已变化，未覆盖。请重新选择存档并核对内容。";
+            }
+            catch (IOException | RuntimeException error) {
+                result = error instanceof SaveFunds.Unsupported ? "资金记录不匹配，未修改存档"
+                        : "操作未完成，请检查压缩包目录、存档版本、可用空间和文件权限";
+            } finally { transferring = false; }
+            String message = result;
+            a.runOnUiThread(() -> {
+                if (a.isDestroyed() || a.isFinishing()) return;
+                if (message == null) preview();
+                else saves(message);
+            });
+        });
+    }
+
+    void result(int request, int code, Intent data) {
+        if (request==TREE) {
+            if (code==Activity.RESULT_OK && data!=null && data.getData()!=null) backupList(data.getData());
+            else if (a.canUpdate()) saves("已取消选择，原备份设置未改变");
+            return;
+        }
+        if (request != EXPORT && request != IMPORT) return;
+        if (code != Activity.RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (!"content".equals(uri.getScheme())) return;
+        if (request == EXPORT) {
+            if (!choosingExport) { saves("请重新选择要导出的存档"); return; }
+            choosingExport = false;
+            String slot = exportSlot;
+            task("正在导出存档…", () -> {
+                try (OutputStream out = a.getContentResolver().openOutputStream(uri,"wt")) {
+                    if (out == null) throw new IOException();
+                    new SaveArchive(root).exportZip(out,slot);
+                }
+                return "存档已导出";
+            });
+        } else task("正在检查存档…", () -> {
+            SaveArchive candidate = new SaveArchive(root);
+            try (InputStream in = a.getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException();
+                candidate.preview(in);
+            } catch (IOException | RuntimeException e) { candidate.discard(); throw e; }
+            pending.offer(candidate);
+            return null;
+        });
+    }
+
+    private void confirm(String title, String message, Runnable yes) {
+        new AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert).setTitle(title).setMessage(message)
+                .setNegativeButton("取消", null).setPositiveButton("确认", (box,which) -> yes.run()).show();
+    }
+
+    private void preview() {
+        SaveArchive s = pending.get();
+        if (s == null) return;
+        header("确认导入");
+        int add = s.count() - s.conflicts;
+        a.label("新存档 " + add + " 个  ·  同名 " + s.conflicts + " 个" +
+                (s.hasSystem() ? "  ·  包含系统档" : ""),16,LIGHT);
+        if (s.conflicts > 0) a.label("将覆盖的同名存档（选择覆盖时）\n" + s.conflictNames(), 13, LIGHT);
+        a.label("导入前保留一份本机回退备份，独立目录的备份不受影响",14,GOLD);
+        if (add > 0) a.button(a.row(), "仅导入新存档", true, v -> apply(s,false));
+        if (s.conflicts > 0) a.button(a.row(), "导入并覆盖同名存档", false, v ->
+                confirm("确认覆盖？","将替换 " + s.conflicts + " 个同名存档，其他存档保留。", () -> apply(s,true)));
+        a.button(a.row(),"取消",false, v -> cancel(s));
+    }
+
+    private void apply(SaveArchive s, boolean overwrite) {
+        if (!a.canUpdate() || !pending.take(s)) return;
+        task("正在导入存档…", () -> {
+            s.commit(false,overwrite);
+            return "存档已导入";
+        });
+    }
+}

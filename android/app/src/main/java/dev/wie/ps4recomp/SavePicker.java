@@ -71,12 +71,19 @@ final class SavePicker extends FrameLayout {
     private final TextView heading, counter, cancel, accept, warning;
     private long generation;
     private Slot[] slots;
-    private boolean saving, confirming, overwrite;
+    private boolean saving;
     private int selected, direction;
     private final Runnable enter, leave;
+    interface Selection { boolean choose(long generation, int index, boolean overwrite); }
+    private final Selection selection;
 
     SavePicker(Context context, Runnable enter, Runnable leave) {
+        this(context, enter, leave, SavePicker::choose);
+    }
+
+    SavePicker(Context context, Runnable enter, Runnable leave, Selection selection) {
         super(context);
+        this.selection = selection;
         this.enter = enter;
         this.leave = leave;
         setVisibility(GONE);
@@ -113,7 +120,7 @@ final class SavePicker extends FrameLayout {
         cancel.setGravity(Gravity.CENTER);
         accept.setGravity(Gravity.CENTER);
         cancel.setOnClickListener(v -> back());
-        accept.setOnClickListener(v -> activate(true));
+        accept.setOnClickListener(v -> activate());
         footer.addView(cancel, dp(116), dp(46));
         footer.addView(new View(context), dp(12), 1);
         footer.addView(accept, dp(140), dp(46));
@@ -124,7 +131,7 @@ final class SavePicker extends FrameLayout {
         LayoutParams lp = (LayoutParams)panel.getLayoutParams();
         lp.width = Math.min(dp(744), MeasureSpec.getSize(width) - dp(32));
         int count = slots == null ? 0 : slots.length;
-        int heightDp = confirming || count == 0 ? 326 : 146 + Math.min(5, count) * 80;
+        int heightDp = count == 0 ? 326 : 146 + Math.min(5, count) * 80;
         lp.height = Math.min(dp(heightDp), MeasureSpec.getSize(height) - dp(24));
         super.onMeasure(width, height);
     }
@@ -166,13 +173,15 @@ final class SavePicker extends FrameLayout {
         if (active()) hide();
         if (id == 0) return;
         byte[][] rows = snapshot(id);
-        if (rows == null) return;
+        if (rows != null) showSlots(id, rows);
+    }
+
+    void showSlots(long id, byte[][] rows) {
         enter.run();
         generation = id;
         saving = rows[0][0] == 1;
         slots = sorted(rows);
         selected = 0;
-        confirming = overwrite = false;
         for (int i = 0; i < slots.length; i++) {
             if (!saving && slots[i].index == (rows[0][1] & 255)) selected = i;
             addSlot(i);
@@ -207,8 +216,8 @@ final class SavePicker extends FrameLayout {
         row.addView(note, MATCH, WRAP);
         row.setMinimumHeight(dp(73));
         row.setOnClickListener(v -> {
-            if (confirming || !active()) return;
-            if (selected == i) activate(false);
+            if (!active()) return;
+            if (selected == i) activate();
             else select(i);
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -234,7 +243,7 @@ final class SavePicker extends FrameLayout {
     }
 
     private void reveal() {
-        if (!active() || confirming || slots.length == 0) return;
+        if (!active() || slots.length == 0) return;
         View row = list.getChildAt(selected);
         int offset = scroll.getScrollY();
         if (row.getTop() < offset) scroll.scrollTo(0, row.getTop());
@@ -243,63 +252,45 @@ final class SavePicker extends FrameLayout {
     }
 
     private void refresh() {
-        heading.setText(confirming ? "覆盖存档" : saving ? "保存游戏" : "读取存档");
+        heading.setText(saving ? "保存游戏" : "读取存档");
         int count = slots.length - (slots.length > 0 && slots[0].fresh ? 1 : 0);
-        counter.setText(confirming ? "" : count + " 条存档");
-        boolean showList = !confirming && slots.length > 0;
-        scroll.setVisibility(showList ? VISIBLE : GONE);
-        warning.setVisibility(showList ? GONE : VISIBLE);
-        if (confirming) {
-            Slot slot = slots[selected];
-            warning.setText(slot.title + "     " + timestamp(slot) + "\n\n确定覆盖这条存档？原来的进度将无法恢复。");
-        } else if (slots.length == 0) {
-            warning.setText(saving ? "没有可用的保存位置" : "暂无可读取的存档");
-        }
+        counter.setText(count + " 条存档");
+        scroll.setVisibility(slots.length > 0 ? VISIBLE : GONE);
+        warning.setVisibility(slots.length > 0 ? GONE : VISIBLE);
+        warning.setText(saving ? "没有可用的保存位置" : "暂无可读取的存档");
         for (int i = 0; i < slots.length; i++) styleRow(i);
         updateActions();
         requestLayout();
     }
 
     private void updateActions() {
-        cancel.setText(confirming ? "取消" : "返回");
-        cancel.setBackground(confirming && !overwrite
-                ? plate(HudTheme.PLATE_TOP, HudTheme.PLATE_MID, HudTheme.PLATE_BOTTOM,
-                        CYAN, true)
-                : plate(HudTheme.PLATE_SOFT_TOP, HudTheme.PLATE_SOFT_MID,
-                        HudTheme.PLATE_SOFT_BOTTOM, HudTheme.BORDER_SOFT, false));
+        cancel.setBackground(plate(HudTheme.PLATE_SOFT_TOP, HudTheme.PLATE_SOFT_MID,
+                HudTheme.PLATE_SOFT_BOTTOM, HudTheme.BORDER_SOFT, false));
         accept.setVisibility(slots.length == 0 ? GONE : VISIBLE);
         if (slots.length == 0) return;
-        accept.setText(!saving ? "读取" : confirming ? "确认覆盖" : slots[selected].fresh ? "新建存档" : "覆盖…");
-        accept.setBackground(!confirming
-                ? plate(HudTheme.PLATE_TOP, HudTheme.PLATE_MID, HudTheme.PLATE_BOTTOM,
-                        CYAN, false)
-                : plate(HudTheme.DANGER_TOP, HudTheme.DANGER_MID, HudTheme.DANGER_BOTTOM,
-                        overwrite ? GOLD : HudTheme.DANGER, overwrite));
+        boolean replacing = saving && !slots[selected].fresh;
+        heading.setText(replacing ? "再点高亮行即覆盖" : saving ? "保存游戏" : "读取存档");
+        accept.setText(replacing ? "覆盖保存" : saving ? "新建存档" : "读取");
+        accept.setBackground(replacing
+                ? plate(HudTheme.DANGER_TOP, HudTheme.DANGER_MID, HudTheme.DANGER_BOTTOM,
+                        GOLD, true)
+                : plate(HudTheme.PLATE_TOP, HudTheme.PLATE_MID, HudTheme.PLATE_BOTTOM,
+                        CYAN, false));
     }
 
-    private void activate(boolean tappedButton) {
+    private void activate() {
         if (!active()) return;
-        if (slots.length == 0 || (confirming && !overwrite && !tappedButton)) {
-            back();
-        } else if (saving && !slots[selected].fresh && !confirming) {
-            confirming = true;
-            overwrite = false;
-            refresh();
-        } else {
-            finish(slots[selected].index, confirming);
-        }
+        if (slots.length == 0) { back(); return; }
+        Slot slot = slots[selected];
+        // Activation of the highlighted row is the overwrite decision. Preserve
+        // the runtime's generation guard and original index after sorting.
+        finish(slot.index, saving && !slot.fresh);
     }
 
-    void back() {
-        if (confirming) {
-            confirming = false;
-            refresh();
-            scroll.post(this::reveal);
-        } else finish(-1, false);
-    }
+    void back() { finish(-1, false); }
 
     private void finish(int index, boolean confirmed) {
-        if (active() && choose(generation, index, confirmed)) hide();
+        if (active() && selection.choose(generation, index, confirmed)) hide();
     }
 
     private void hide() {
@@ -313,10 +304,7 @@ final class SavePicker extends FrameLayout {
     }
 
     private void move(int delta) {
-        if (confirming) {
-            overwrite = delta > 0;
-            updateActions();
-        } else if (slots.length > 0) {
+        if (slots.length > 0) {
             select(Math.max(0, Math.min(slots.length - 1, selected + delta)));
         }
     }
@@ -334,7 +322,7 @@ final class SavePicker extends FrameLayout {
             case KeyEvent.KEYCODE_BUTTON_B:
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
-                if (event.getRepeatCount() == 0) activate(false);
+                if (event.getRepeatCount() == 0) activate();
                 break;
             case KeyEvent.KEYCODE_BUTTON_A:
             case KeyEvent.KEYCODE_BACK:
@@ -347,8 +335,8 @@ final class SavePicker extends FrameLayout {
 
     void motion(MotionEvent e) {
         if (!e.isFromSource(InputDevice.SOURCE_JOYSTICK)) return;
-        float value = e.getAxisValue(confirming ? MotionEvent.AXIS_HAT_X : MotionEvent.AXIS_HAT_Y);
-        if (Math.abs(value) < .5f) value = e.getAxisValue(confirming ? MotionEvent.AXIS_X : MotionEvent.AXIS_Y);
+        float value = e.getAxisValue(MotionEvent.AXIS_HAT_Y);
+        if (Math.abs(value) < .5f) value = e.getAxisValue(MotionEvent.AXIS_Y);
         int next = value < -.55f ? -1 : value > .55f ? 1 : 0;
         if (next != 0 && next != direction) move(next);
         direction = next;
