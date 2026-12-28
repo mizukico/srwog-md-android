@@ -6,6 +6,7 @@
 #import "OGMDTouchOverlayView.h"
 #import "OGMDGamepadBridge.h"
 #import "OGMDTouchStyle.h"
+#import "OGMDTouchManualView.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -38,6 +39,7 @@ static NSString *const OGMDKeyLearnedMask = @"moon_touch_guide_v1.learned_mask";
 static NSString *const OGMDKeyAutoSkip = @"moon_touch_guide_v1.auto_skip_battle";
 static NSString *const OGMDKeyDisplayScale = @"moon_touch_guide_v1.display_scale_mode";
 static NSString *const OGMDKeyPadTransparency = @"moon_touch_guide_v1.pad_transparency";
+static NSString *const OGMDKeyPadLayout = @"moon_touch_guide_v1.pad_layout";
 static NSString *const OGMDKeyPresentLimit = @"moon_present_limit_fps";
 
 enum {
@@ -118,6 +120,7 @@ typedef NS_ENUM(NSInteger, OGMDRoute) {
     OGMDRouteSpeedBadge,
     OGMDRouteSkipBadge,
     OGMDRoutePicker,
+    OGMDRoutePadEditor,
     OGMDRouteIgnore
 };
 
@@ -206,6 +209,18 @@ enum { kOGMDMaxTouches = 8, kOGMDWingCount = OGMD_WHEEL_WING_COUNT };
     CGFloat _pickerDownOffset;
     BOOL _pickerDragging;
     CFTimeInterval _pickerDownMs;
+
+    // --- W3301: editable virtual pad / offline manual ---
+    BOOL _padEditorVisible;
+    BOOL _padWasEnabled;
+    OgmdVirtualPad _padEditorBackup;
+    int _padEditorKey;
+    int _padEditorButton;
+    UITouch *_padEditorTouch;
+    BOOL _padEditorDragging;
+    float _padEditorOffsetX, _padEditorOffsetY;
+    BOOL _manualVisible;
+    OGMDTouchManualView *_manualPanel;
 
     // --- touch routing ---
     NSMapTable<UITouch *, NSNumber *> *_routes;
@@ -351,6 +366,13 @@ static void ogmd_h_diag(void *user, const char *line) {
     _target = (OgmdTouchTarget *)calloc(1, sizeof(OgmdTouchTarget));
     if (_target) ogmd_touch_target_init(_target);
     ogmd_vpad_init(&_vpad);
+    // W3301: restore the saved editable layout (same syntax as Android
+    // VirtualPad.encode/restore: "1;x,y,size,hidden;...").  Geometry is
+    // applied later by ogmd_vpad_layout; defaults are untouched when absent.
+    {
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:OGMDKeyPadLayout];
+        if (saved.length > 0) (void)ogmd_vpad_restore(&_vpad, saved.UTF8String);
+    }
     ogmd_stick_init(&_stick, 1.0f);
     ogmd_tap_sequence_init(&_taps, 1.0f);
     ogmd_wheel_layout(&_wheelFrame, (float)MAX(self.bounds.size.width, 1.0),
@@ -521,7 +543,8 @@ static void ogmd_h_diag(void *user, const char *line) {
 
 - (void)updateDirectTouchSuppression {
     const BOOL wheelActive = _wheelVisible && (_wheelOpening || _wheelOpenProgress > 0.05f);
-    const BOOL suppress = _pickerVisible || _gamepadAttached || _virtualPadEnabled || wheelActive ||
+    const BOOL suppress = _pickerVisible || _padEditorVisible || _manualVisible ||
+                          _gamepadAttached || _virtualPadEnabled || wheelActive ||
                           _handleTouch != nil || _background || _wheelFallback || _wheelConfirmExit;
     ogmd_direct_touch_set_suppressed(suppress);
 }
@@ -1317,6 +1340,16 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
         OGMDHapticKey();
         [self toggleVirtualPad];
         return;
+    case 10: // W3301: edit the virtual-pad layout
+        OGMDHapticKey();
+        [self closeAllPanelsImmediate];
+        [self openPadEditor];
+        return;
+    case 11: // W3301: offline seven-chapter operation manual
+        OGMDHapticKey();
+        [self closeAllPanelsImmediate];
+        [self openManual];
+        return;
     default:
         return;
     }
@@ -1345,6 +1378,256 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     [self updateCoachBar:[self wheelShowingOrOpening]];
     [self updateDirectTouchSuppression];
     [self ensureDisplayLink];
+    [self redraw];
+}
+
+// ---------------------------------------------------------------------------
+// W3301: editable virtual-pad layout (Android 1.6 PadEditor) and the offline
+// seven-chapter operation manual (Android 1.8 ControlsHelp, iOS rewrite).
+// ---------------------------------------------------------------------------
+- (int)padEditorKeyIndex {
+    for (int i = 0; i < OGMD_VPAD_CONTROL_COUNT; ++i)
+        if (ogmd_vpad_control_at(i) == _padEditorKey) return i;
+    return 0;
+}
+
+- (NSString *)padEditorKeyName {
+    static NSString *const names[OGMD_VPAD_CONTROL_COUNT] = {
+        @"方向键", @"左摇杆", @"右摇杆", @"△", @"○", @"×",
+        @"□", @"L2", @"L1", @"R1", @"R2", @"OPTIONS",
+    };
+    const int i = [self padEditorKeyIndex];
+    return names[i >= 0 && i < OGMD_VPAD_CONTROL_COUNT ? i : 0];
+}
+
+- (CGRect)padEditorTopRect {
+    const CGSize size = self.bounds.size;
+    return CGRectMake(12.0, 8.0, MAX(1.0, size.width - 24.0), 46.0);
+}
+
+- (CGRect)padEditorBottomRect {
+    const CGSize size = self.bounds.size;
+    return CGRectMake(12.0, MAX(8.0, size.height - 8.0 - 46.0), MAX(1.0, size.width - 24.0), 46.0);
+}
+
+- (CGRect)padEditorTopCell:(int)i {
+    const CGRect r = [self padEditorTopRect];
+    const CGFloat gap = 4.0;
+    const CGFloat w = (r.size.width - gap * 4.0) / 5.0;
+    return CGRectMake(r.origin.x + (CGFloat)i * (w + gap), r.origin.y, w, r.size.height);
+}
+
+- (CGRect)padEditorBottomCell:(int)i {
+    const CGRect r = [self padEditorBottomRect];
+    const CGFloat gap = 4.0;
+    const CGFloat w = (r.size.width - gap * 2.0) / 3.0;
+    return CGRectMake(r.origin.x + (CGFloat)i * (w + gap), r.origin.y, w, r.size.height);
+}
+
+- (int)padEditorButtonAtPoint:(CGPoint)p {
+    for (int i = 0; i < 5; ++i)
+        if (CGRectContainsPoint([self padEditorTopCell:i], p)) return i;
+    for (int i = 0; i < 3; ++i)
+        if (CGRectContainsPoint([self padEditorBottomCell:i], p)) return 5 + i;
+    return -1;
+}
+
+- (void)openPadEditor {
+    if (_pickerVisible || _padEditorVisible) return;
+    [self cancelTacticalInput];
+    if ([self wheelShowingOrOpening]) [self closeAllPanelsImmediate];
+    _padEditorBackup = _vpad;
+    _padWasEnabled = _virtualPadEnabled;
+    _virtualPadEnabled = YES;
+    ogmd_vpad_clear(&_vpad);
+    ogmd_vpad_layout(&_vpad, (float)MAX(self.bounds.size.width, 1.0),
+                     (float)MAX(self.bounds.size.height, 1.0), 1.0f);
+    _padEditorVisible = YES;
+    _padEditorKey = OGMD_VPAD_CIRCLE;
+    _padEditorButton = -1;
+    _padEditorTouch = nil;
+    _padEditorDragging = NO;
+    self.gamepad.pickerActive = YES;
+    [self.gamepad clearAllInputs];
+    [self updateDirectTouchSuppression];
+    [self redraw];
+}
+
+- (void)closePadEditor:(BOOL)save {
+    if (!_padEditorVisible) return;
+    if (save) {
+        char encoded[1024];
+        if (ogmd_vpad_encode(&_vpad, encoded, sizeof(encoded)) == 0) return;
+        [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithUTF8String:encoded]
+                                                 forKey:OGMDKeyPadLayout];
+    } else {
+        _vpad = _padEditorBackup;
+    }
+    _padEditorVisible = NO;
+    _padEditorButton = -1;
+    _padEditorTouch = nil;
+    _padEditorDragging = NO;
+    _virtualPadEnabled = _padWasEnabled;
+    ogmd_vpad_clear(&_vpad);
+    ogmd_vpad_layout(&_vpad, (float)MAX(self.bounds.size.width, 1.0),
+                     (float)MAX(self.bounds.size.height, 1.0), 1.0f);
+    self.gamepad.pickerActive = _pickerVisible;
+    [self publishVirtualPad];
+    [self updateDirectTouchSuppression];
+    [self redraw];
+}
+
+- (void)padEditorActivate:(int)button {
+    const float scale = ogmd_vpad_scale(&_vpad, _padEditorKey);
+    switch (button) {
+    case 0: { // cycle through all controls, including hidden ones
+        const int next = ([self padEditorKeyIndex] + 1) % OGMD_VPAD_CONTROL_COUNT;
+        _padEditorKey = ogmd_vpad_control_at(next);
+        break;
+    }
+    case 1:
+        ogmd_vpad_set_scale(&_vpad, _padEditorKey,
+                            (float)((int)lroundf(scale * 100.0f) - 10) / 100.0f);
+        break;
+    case 2:
+        ogmd_vpad_set_scale(&_vpad, _padEditorKey, 1.0f);
+        break;
+    case 3:
+        ogmd_vpad_set_scale(&_vpad, _padEditorKey,
+                            (float)((int)lroundf(scale * 100.0f) + 10) / 100.0f);
+        break;
+    case 4:
+        ogmd_vpad_set_visible(&_vpad, _padEditorKey,
+                              !ogmd_vpad_visible(&_vpad, _padEditorKey));
+        break;
+    case 5:
+        [self closePadEditor:NO];
+        return;
+    case 6:
+        ogmd_vpad_clear(&_vpad);
+        ogmd_vpad_reset_layout(&_vpad);
+        break;
+    case 7:
+        [self closePadEditor:YES];
+        return;
+    default:
+        return;
+    }
+    [self redraw];
+}
+
+- (void)padEditorTouchBegan:(UITouch *)touch {
+    if (!_padEditorVisible) return;
+    const CGPoint p = [touch locationInView:self];
+    _padEditorButton = [self padEditorButtonAtPoint:p];
+    _padEditorTouch = nil;
+    _padEditorDragging = NO;
+    if (_padEditorButton >= 0) {
+        [self redraw];
+        return;
+    }
+    const int key = ogmd_vpad_hit(&_vpad, (float)p.x, (float)p.y);
+    if (key != 0) {
+        _padEditorKey = key;
+        _padEditorTouch = touch;
+        _padEditorDragging = YES;
+        _padEditorOffsetX = ogmd_vpad_x(&_vpad, key) * _vpad.unit - (float)p.x;
+        _padEditorOffsetY = ogmd_vpad_y(&_vpad, key) * _vpad.unit - (float)p.y;
+    }
+    [self redraw];
+}
+
+- (void)padEditorTouchMoved:(UITouch *)touch {
+    if (!_padEditorVisible || !_padEditorDragging || touch != _padEditorTouch) return;
+    const CGPoint p = [touch locationInView:self];
+    ogmd_vpad_place(&_vpad, _padEditorKey, (float)p.x + _padEditorOffsetX,
+                    (float)p.y + _padEditorOffsetY);
+    [self redraw];
+}
+
+- (void)padEditorTouchEnded:(UITouch *)touch cancelled:(BOOL)cancelled {
+    if (!_padEditorVisible) return;
+    const CGPoint p = [touch locationInView:self];
+    const int pressed = _padEditorButton;
+    _padEditorButton = -1;
+    _padEditorTouch = nil;
+    _padEditorDragging = NO;
+    if (!cancelled && pressed >= 0 && [self padEditorButtonAtPoint:p] == pressed)
+        [self padEditorActivate:pressed];
+    else
+        [self redraw];
+}
+
+- (void)drawPadEditorInContext:(CGContextRef)ctx {
+    CGContextSetFillColorWithColor(ctx, OGMDColor(0xf2091226).CGColor);
+    CGContextFillRect(ctx, self.bounds);
+    [self drawVirtualPadLayer:ctx];
+
+    NSString *topText[5] = {
+        [NSString stringWithFormat:@"%@ ▾", [self padEditorKeyName]], @"−",
+        [NSString stringWithFormat:@"%ld%%", (long)lroundf(ogmd_vpad_scale(&_vpad, _padEditorKey) * 100.0f)],
+        @"＋", ogmd_vpad_visible(&_vpad, _padEditorKey) ? @"隐藏" : @"显示",
+    };
+    NSString *bottomText[3] = {@"取消", @"恢复默认", @"保存布局"};
+    for (int i = 0; i < 5; ++i) {
+        const CGRect r = [self padEditorTopCell:i];
+        const BOOL pressed = _padEditorButton == i;
+        OGMDDrawPlate(ctx, r, 8.0, OGMD_PLATE_TOP, OGMD_PLATE_MID, OGMD_PLATE_BOTTOM,
+                      pressed ? OGMD_CYAN : OGMD_BORDER, OGMD_ICE, 0.0);
+        OGMDDrawCenteredText(topText[i], CGRectGetMidX(r), CGRectGetMidY(r), 15.0,
+                             r.size.width - 14.0, OGMDColor(OGMD_TEXT), YES);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const CGRect r = [self padEditorBottomCell:i];
+        const BOOL pressed = _padEditorButton == 5 + i;
+        const BOOL save = i == 2;
+        OGMDDrawPlate(ctx, r, 8.0, OGMD_PLATE_TOP, OGMD_PLATE_MID, OGMD_PLATE_BOTTOM,
+                      save ? OGMD_CYAN : (pressed ? OGMD_GOLD : OGMD_BORDER),
+                      save ? OGMD_CYAN : OGMD_ICE, 0.0);
+        OGMDDrawCenteredText(bottomText[i], CGRectGetMidX(r), CGRectGetMidY(r), 15.0,
+                             r.size.width - 14.0, OGMDColor(save ? OGMD_CYAN : OGMD_TEXT), YES);
+    }
+    if (ogmd_vpad_visible(&_vpad, _padEditorKey)) {
+        const float ux = ogmd_vpad_x(&_vpad, _padEditorKey) * _vpad.unit;
+        const float uy = ogmd_vpad_y(&_vpad, _padEditorKey) * _vpad.unit;
+        float extent = 54.0f;
+        if (_padEditorKey == OGMD_VPAD_PAD) extent = 83.0f;
+        else if (_padEditorKey < 0) extent = 68.0f;
+        else if (_padEditorKey >= OGMD_VPAD_TRIANGLE) extent = 36.0f;
+        const CGFloat radius = (CGFloat)(extent * _vpad.unit *
+                                         ogmd_vpad_scale(&_vpad, _padEditorKey));
+        CGContextSaveGState(ctx);
+        CGContextSetStrokeColorWithColor(ctx, OGMDColor(0xffffcc63).CGColor);
+        CGContextSetLineWidth(ctx, 2.0);
+        CGContextStrokeEllipseInRect(ctx, CGRectMake(ux - radius, uy - radius, radius * 2.0,
+                                                     radius * 2.0));
+        CGContextRestoreGState(ctx);
+    }
+}
+
+- (void)openManual {
+    if (_manualVisible || _pickerVisible) return;
+    [self cancelTacticalInput];
+    if ([self wheelShowingOrOpening]) [self closeAllPanelsImmediate];
+    OGMDTouchManualView *panel = [[OGMDTouchManualView alloc] initWithFrame:self.bounds];
+    panel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    __weak typeof(self) weakSelf = self;
+    panel.onClose = ^{ [weakSelf closeManual]; };
+    [self addSubview:panel];
+    _manualPanel = panel;
+    _manualVisible = YES;
+    self.gamepad.pickerActive = YES;
+    [self updateDirectTouchSuppression];
+    [self redraw];
+}
+
+- (void)closeManual {
+    if (!_manualVisible) return;
+    [_manualPanel removeFromSuperview];
+    _manualPanel = nil;
+    _manualVisible = NO;
+    self.gamepad.pickerActive = _pickerVisible;
+    [self updateDirectTouchSuppression];
     [self redraw];
 }
 
@@ -1422,6 +1705,8 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
 }
 
 - (void)pickerEnterWithSnapshot:(const OgmdSaveSnapshot *)snapshot generation:(uint64_t)generation {
+    if (_manualVisible) [self closeManual];
+    if (_padEditorVisible) [self closePadEditor:NO];
     [self cancelTacticalInput];
     [self.gamepad clearAllInputs];
     [self closeAllPanelsImmediate];
@@ -1567,6 +1852,8 @@ static CGFloat OGMDWorkshopLayout(CGFloat width, CGFloat lefts[7], CGFloat right
     _gamepadAttached = active;
     _trackGameplayTouch = NO;
     if (active) {
+        if (_manualVisible) [self closeManual];
+        if (_padEditorVisible) [self closePadEditor:NO];
         [self cancelTacticalInput];
         [self closeAllPanelsImmediate];
         for (UITouch *touch in _routes.keyEnumerator.allObjects) {
@@ -2609,6 +2896,8 @@ static int OGMDNoRadarMapFallbackOn(void) {
 
 - (OGMDRoute)routeForNewTouchAtPoint:(CGPoint)p {
     if (_pickerVisible) return OGMDRoutePicker;
+    if (_manualVisible) return OGMDRouteIgnore;
+    if (_padEditorVisible) return OGMDRoutePadEditor;
     if (_handleTouch != nil) return OGMDRouteHandle; // same gesture's extra fingers
     if (_gaugeTouch != nil) return OGMDRouteGauge;
     if (_gaugeVisible && CGRectContainsPoint([self gaugeRect], p)) return OGMDRouteGauge;
@@ -2659,6 +2948,9 @@ static int OGMDNoRadarMapFallbackOn(void) {
         switch (route) {
         case OGMDRoutePicker:
             [self pickerTouchBegan:touch];
+            break;
+        case OGMDRoutePadEditor:
+            [self padEditorTouchBegan:touch];
             break;
         case OGMDRouteGauge:
             if (_gaugeTouch == nil) {
@@ -2763,6 +3055,9 @@ static int OGMDNoRadarMapFallbackOn(void) {
         case OGMDRoutePicker:
             [self pickerTouchMoved:touch];
             break;
+        case OGMDRoutePadEditor:
+            [self padEditorTouchMoved:touch];
+            break;
         case OGMDRouteGauge:
             if (touch == _gaugeTouch) [self setPadTransparencyValue:[self gaugeValueAtPoint:p]];
             break;
@@ -2834,6 +3129,9 @@ static int OGMDNoRadarMapFallbackOn(void) {
         switch (route) {
         case OGMDRoutePicker:
             [self pickerTouchEnded:touch cancelled:NO];
+            break;
+        case OGMDRoutePadEditor:
+            [self padEditorTouchEnded:touch cancelled:NO];
             break;
         case OGMDRouteGauge:
             if (touch == _gaugeTouch) {
@@ -2964,6 +3262,9 @@ static int OGMDNoRadarMapFallbackOn(void) {
         case OGMDRoutePad:
             if (pidNumber != nil) ogmd_vpad_up(&_vpad, pidNumber.intValue);
             [self publishVirtualPad];
+            break;
+        case OGMDRoutePadEditor:
+            [self padEditorTouchEnded:touch cancelled:YES];
             break;
         case OGMDRouteGauge:
             if (touch == _gaugeTouch) _gaugeTouch = nil;
@@ -3097,6 +3398,8 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
     const BOOL active = ogmd_vpad_active(&_vpad, key);
     CGContextSaveGState(ctx);
     CGContextTranslateCTM(ctx, x, y);
+    const float vscale = ogmd_vpad_scale(&_vpad, key);
+    if (vscale != 1.0f) CGContextScaleCTM(ctx, (CGFloat)vscale, (CGFloat)vscale);
     if (key == OGMD_VPAD_PAD) {
         og_setFill(ctx, OGMD_PAD_WELL);
         og_circleFill(ctx, 0, 0, 75);
@@ -3202,10 +3505,11 @@ static void og_text_in_rect(NSString *text, CGRect rect, UIFont *font, UIColor *
     const BOOL wheelOpen = _padWheelOpen;
     const float optionsX = ogmd_vpad_x(&_vpad, OGMD_VPAD_OPTIONS);
     CGContextSaveGState(ctx);
-    CGContextSetAlpha(ctx, 1.0 - (CGFloat)_padTransparency / 100.0);
+    CGContextSetAlpha(ctx, _padEditorVisible ? 1.0 : 1.0 - (CGFloat)_padTransparency / 100.0);
     CGContextScaleCTM(ctx, (CGFloat)_vpad.unit, (CGFloat)_vpad.unit);
     for (int i = 0; i < 12; ++i) {
         const int key = order[i];
+        if (!ogmd_vpad_visible(&_vpad, key)) continue;
         if (wheelOpen && ogmd_vpad_x(&_vpad, key) > optionsX) continue;
         [self drawVpadControl:key inContext:ctx];
     }
@@ -3664,6 +3968,8 @@ static void og_text_centered_block(NSString *text, CGRect rect, UIFont *font, UI
     case 7: return [NSString stringWithUTF8String:ogmd_present_limit_label((int)_presentLimitFPS)];
     case 8: return _workshopVisible ? @"收起整備" : @"整備操作";
     case 9: return _virtualPadEnabled ? @"虛擬按鍵 開" : @"虛擬按鍵 關";
+    case 10: return @"按鍵佈局";
+    case 11: return @"操作指南";
     default: return @"";
     }
 }
@@ -3758,6 +4064,30 @@ static void og_text_centered_block(NSString *text, CGRect rect, UIFont *font, UI
         og_circleFill(ctx, 6, -1.5, 1.1);
         break;
     }
+    case 10: // W3301: editable layout - four moveable key frames
+        CGContextStrokeRect(ctx, CGRectMake(-9, -8, 7, 7));
+        CGContextStrokeRect(ctx, CGRectMake(2, -8, 7, 7));
+        CGContextStrokeRect(ctx, CGRectMake(-9, 1, 7, 7));
+        CGContextStrokeRect(ctx, CGRectMake(2, 1, 7, 7));
+        og_circleFill(ctx, 5.5, -4.5, 1.1);
+        break;
+    case 11: // W3301: operation manual - open book
+        CGContextMoveToPoint(ctx, 0, -7);
+        CGContextAddLineToPoint(ctx, 0, 8);
+        CGContextMoveToPoint(ctx, 0, -7);
+        CGContextAddQuadCurveToPoint(ctx, -5, -9, -9, -6);
+        CGContextAddLineToPoint(ctx, -9, 6);
+        CGContextAddQuadCurveToPoint(ctx, -5, 4, 0, 8);
+        CGContextMoveToPoint(ctx, 0, -7);
+        CGContextAddQuadCurveToPoint(ctx, 5, -9, 9, -6);
+        CGContextAddLineToPoint(ctx, 9, 6);
+        CGContextAddQuadCurveToPoint(ctx, 5, 4, 0, 8);
+        CGContextStrokePath(ctx);
+        og_line(ctx, -6, -3, -3, -3);
+        og_line(ctx, 3, -3, 6, -3);
+        og_line(ctx, -6, 1, -3, 1);
+        og_line(ctx, 3, 1, 6, 1);
+        break;
     default:
         break;
     }
@@ -4008,6 +4338,11 @@ static void og_text_centered_block(NSString *text, CGRect rect, UIFont *font, UI
     if (ctx == NULL) return;
     if (_pickerVisible) {
         [self drawPickerInContext:ctx];
+        return;
+    }
+    if (_manualVisible) return; // OGMDTouchManualView is an opaque subview above us
+    if (_padEditorVisible) {
+        [self drawPadEditorInContext:ctx];
         return;
     }
     if (_gamepadAttached) return; // overlayRoot is GONE while the pad drives

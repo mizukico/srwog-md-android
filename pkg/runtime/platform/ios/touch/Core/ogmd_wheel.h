@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // iOS port of the RadialCommandView geometry inside MainActivity.java
-// (the "Mecha Iris" radial command wheel): 10 wings, 5 visible slots, scroll
-// 0..5 with rubber-band overscroll.  Drawing and animations stay in UIKit;
+// (the "Mecha Iris" radial command wheel): 12 wings, 5 visible slots, scroll
+// 0..7 with rubber-band overscroll.  Drawing and animations stay in UIKit;
 // this file owns the exact numbers so hit targets and tests share one source.
 #ifndef OGMD_WHEEL_H
 #define OGMD_WHEEL_H
@@ -14,15 +14,18 @@ extern "C" {
 #endif
 
 enum {
-    OGMD_WHEEL_WING_COUNT = 10,
+    OGMD_WHEEL_WING_COUNT = 12,
     OGMD_WHEEL_VISIBLE_SLOTS = 5
 };
-#define OGMD_WHEEL_MAX_SCROLL 5.0f
+#define OGMD_WHEEL_MAX_SCROLL 7.0f
 
 // Wing indices, in the Android fireNode() order with the iOS-only FPS cap
 // wing inserted directly after the display scale wing (index 7).  The
 // Android original order is otherwise preserved: speed, skip, command,
 // details, cycle unit, auto-skip, display scale, workshop, virtual pad.
+// W3301 appends the Android 1.9 editable-layout and offline-manual wings;
+// Android's quick-load (save shortcut) and return-to-launcher have no iOS
+// counterpart and are intentionally not present.
 typedef enum OgmdWheelAction {
     OGMD_WHEEL_SPEED = 0,       // 3-state speed: 1x -> smart -> 2x
     OGMD_WHEEL_SKIP_SCENE = 1,  // pulse R1|OPTIONS
@@ -33,7 +36,9 @@ typedef enum OgmdWheelAction {
     OGMD_WHEEL_DISPLAY_SCALE = 6, // cycle full -> smart -> 16:9, panel stays open
     OGMD_WHEEL_PRESENT_LIMIT = 7, // iOS: cycle original -> 60 -> 30, panel stays open
     OGMD_WHEEL_WORKSHOP = 8,    // toggle bottom dock, panel stays open
-    OGMD_WHEEL_VIRTUAL_PAD = 9  // toggle optional pad, panel stays open
+    OGMD_WHEEL_VIRTUAL_PAD = 9, // toggle optional pad, panel stays open
+    OGMD_WHEEL_PAD_LAYOUT = 10, // W3301: editable virtual-pad layout
+    OGMD_WHEEL_MANUAL = 11       // W3301: seven-chapter offline operation manual
 } OgmdWheelAction;
 
 typedef struct OgmdWheelFrame {

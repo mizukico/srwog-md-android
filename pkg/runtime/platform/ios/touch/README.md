@@ -21,7 +21,8 @@ Layout:
 - `UI/` — UIKit/CoreGraphics/GameController overlay: `OGMDTouchOverlayView`
   (single full-screen touch target: gesture routing, implicit left stick,
   double-tap confirm, two-finger cancel/pinch/swipe, long-press fast-forward,
-  10-wing command wheel (wing 7 = FPS cap), optional virtual pad, speed badges, save/load panel,
+  12-wing command wheel (wing 7 = FPS cap, 10 = pad layout, 11 = manual), optional editable
+  virtual pad, speed badges, offline manual, save/load panel,
   haptics, left-edge back), `OGMDGamepadBridge` (GCController poller feeding the
   same ScePad snapshot) and `OGMDTouchStyle` (CG plate material).
 - `Assets/` — two optional decoration sprites copied from the Android port
@@ -2159,3 +2160,121 @@ show whether a command menu opened after the pulse).  A dialogue overlay that
 does not change host `scene_state` and is not a resolver menu cannot be seen
 by the C core; it would consume the Circle as an ordinary dialogue advance.
 The new timing is not yet run on a device.
+
+## W3301 - Android 1.9 touch audit, editable virtual pad and offline manual
+
+W3301 compares the Android 1.9 touch stack with the iOS layer and fills the
+two real iOS gaps: an editable/persistent virtual-pad layout and the offline
+operation manual.  The normalized map direct-touch path (W3256 state chain ->
+W3260 per-cell height + safe-zone -> W3272 real camera VP -> W3284 arrival
+Circle + default-on) is untouched and remains the primary map path.
+
+### Android 1.9 semantics kept/ported
+
+| Behaviour | Android 1.9 (CUSA04712) | iOS implementation |
+| --- | --- | --- |
+| Single tap | contact locked on DOWN; tap requires <500 ms and <=16 dp travel (FloatingStick.java); otherwise drag | `ogmd_gesture.c` + `OGMDTouchOverlayView` use the same 16 dp / 500 ms constants |
+| Double tap | TapSequence pairs at the second DOWN: gap <260 ms and within 28 dp of the previous down; emits one immediate CIRCLE without frame sampling; after a real first confirm the next tap is CONSUME; first single action is deferred until first_up+260 ms so the pair cancels it | identical `ogmd_tap_sequence_*` (260 ms / 28 dp, `sent_circle`/CONSUME); host tests pin the boundaries |
+| Long press fast-forward | 500 ms hold; battle or detected dialogue frame starts R1+CIRCLE; renew every 100 ms; native touch command expires after 350 ms; release/drag/second finger ends it without a late tap | already present in `checkHold`/`renewHold`/`endHold` and `ogmd_ios_input.c` (`kTouchFastForward`, 350 ms); no change needed |
+| Touch targets | 01b512b/99357a4: expanded menu/battle rows, support/counter action layouts, map cursor vs terrain/unit cards, dialogue frame, 1.15x selected-cell confirmation | `ogmd_touch_target.c` already has the same rows/cards/dialogue logic plus the W3108 capture-tuned colour gates and W3164 radar-less probe; kept (do not regress iOS capture tuning) |
+| Map tap | classifier/d-pad based (steps the cursor, then an arrival recheck sends Circle) | normalized direct touch is the default and first-path on iOS; a move commits SetCursor and W3284 sends one Circle only after the landed cell stays stable; double-tap never moves |
+| Two-finger | Android 1.9 `TwoFinger` for non-battle: cancel tap >10 dp, pinch lock 12 dp, horizontal lock 38 dp, 115 ms cadence, 165 ms zoom hold, two-finger tap <350 ms -> CROSS; battle forwards raw touches | iOS keeps its existing forward group: two-finger tap -> CROSS, pinch steps -> L2/R2, horizontal pan -> L1/R1, one-finger drag -> D-pad; tuned to 250 ms tap / 46 px pinch / 60 px pan.  Semantics match; this iOS engine is the validated one and is not replaced by Android thresholds |
+| Virtual pad | Android 1.6 PadEditor: drag, pick from hidden list, +-10%, hide/show, reset/default, save to prefs; 60..160%; transparency slider | W3301 adds the same model/editor and persistence (below); transparency already existed |
+| Command wheel | Android 1.9 has 13 wings incl. quick-load, pad layout, manual, return to launcher | iOS had 10; W3301 adds `10 = 按鍵佈局`, `11 = 操作指南` -> 12 wings (FPS wing 7 already iOS-specific).  Quick-load is a save shortcut with a discard-progress confirmation (out of this touch/manual scope) and return-to-launcher has no iOS equivalent |
+
+### Editable virtual pad
+
+`Core/ogmd_virtual_pad.h/.c` now carries the Android 1.6 `VirtualPad` editable
+fields after the original layout: `pos_x[12]`, `pos_y[12]`, `sizes[12]`,
+`hidden[12]`, plus `dp` and `revision`.  Defaults are `pos = -1`, `size = 1`,
+`visible = true`; when a control is untouched the old exact geometry is
+returned without the edited-layout edge clamp.  New C API (all host-tested):
+
+- `ogmd_vpad_control_at(index)`: Android `CONTROLS` order
+  `PAD, LS, RS, TRIANGLE, CIRCLE, CROSS, SQUARE, L2, L1, R1, R2, OPTIONS`.
+- `ogmd_vpad_place(pad, control, px, py)`: store normalised position.
+- `ogmd_vpad_set_scale` / `ogmd_vpad_scale`: clamp **0.6..1.6** (steps are
+  done by the UI as +-10%, the percentage button resets exactly to 1.0).
+- `ogmd_vpad_set_visible` / `ogmd_vpad_visible`.
+- `ogmd_vpad_hit(pad, px, py)`: nearest visible control at the edited
+  position/scale (same containment radii as Android: pad 82, sticks 64,
+  shoulders/OPTIONS 50x28, face 36).  `ogmd_vpad_down` uses it too.
+- `x()`/`y()`: edited positions are clamped with Android's `extent` values
+  (pad 82, sticks 66, face 36; shoulders/OPTIONS 50 horizontal / 28 vertical)
+  to the safe rectangle (`width - 72dp`, `52dp .. height - 54dp`).  A resize
+  or orientation change calls `ogmd_vpad_layout` again; the normalised edits
+  survive (clear() only resets finger state).
+- `ogmd_vpad_reset_layout`: all defaults.
+- `ogmd_vpad_encode` / `ogmd_vpad_restore`: Android-compatible layout string
+  syntax `1;x,y,size,hidden;...` (12 fields; `-1,-1` = default).  Invalid
+  strings, extra fields, out-of-range sizes/positions or hidden flags are
+  rejected and reset to defaults, exactly like Android's `restore` catch.
+
+The overlay stores the string in `NSUserDefaults` under
+`moon_touch_guide_v1.pad_layout` (no new files); `commonInit` restores it and
+`ogmd_vpad_layout` applies geometry later.  The editor is reached from the
+wheel's `按鍵佈局` wing (index 10): it is a modal overlay mode
+(`OGMDRoutePadEditor`) that dims the game and draws the real pad through the
+normal `drawVpadControl` (now applying per-control scale and skipping hidden
+controls; scale is also applied for normal play).  Top bar: selector cycles
+all 12 controls (including hidden ones), `−` / percentage (reset 100%) / `＋`,
+`隐藏`/`显示`.  Bottom bar: `取消` restores the saved copy, `恢复默认` clears
+the working layout, `保存布局` persists it.  Dragging uses `ogmd_vpad_hit` +
+`ogmd_vpad_place`.  Opening the editor cancels tactical input, blocks the
+gamepad/picker bridge, suppresses map direct touch; closing restores the
+previous virtual-pad enabled flag and input state.  If the game save picker
+opens while the editor is active it closes the editor without saving.
+
+### Offline seven-chapter manual
+
+`Core/ogmd_manual.h/.c` compiles the Chinese manual into the binary (no
+network, no resource file): `ogmd_manual_chapter(i)` returns one of seven
+chapters, each an alternating heading/body UTF-8 pair list.  The iOS-specific
+content covers: 触摸操作, 指令轮盘, 虚拟按键与手柄, 存档与读档, 画面与帧率,
+后台与恢复, 常见问题.  It describes the actual iOS controls (normalized map
+direct tap with auto-Circle, double tap, 500 ms hold fast-forward, two-finger
+gestures, editable virtual pad, GameController, wheel FPS cap 30/60, display
+scale, save picker); it contains no Android-only steps, launcher, APK/Download
+or diagnostics, and no internal addresses.
+
+`UI/OGMDTouchManualView.h/.m` is an opaque UIKit subview above the overlay:
+header `操作指南` + chapter title + `关闭`; seven chapter buttons in a left
+column; a `UIScrollView` with attributed headings (gold) and body (light
+blue) built from the C table; chapter selection resets the scroll to top.
+It autoresizes with the overlay and is opened from wheel wing index 11
+(`操作指南`): the wheel closes, tactical/direct input is cancelled and
+suppressed, gamepad bridge input is held; closing removes the subview and
+restores normal touch.  The game keeps running while it is open; only
+gameplay input is paused (same as the save picker).
+
+The wheel now has **12** wings / `OGMD_WHEEL_MAX_SCROLL 7.0`:
+0 speed, 1 skip, 2 command, 3 details, 4 cycle unit, 5 auto-skip, 6 display
+scale, 7 FPS cap (iOS-only), 8 workshop, 9 virtual pad, 10 pad layout,
+11 manual.  Labels and `drawWingSymbol` icons were added for 10/11.
+
+### Tests
+
+Host (Windows C11, `iOS-touch\TouchLayer\Tests\run_host_tests.ps1`; runner
+compiles the new `ogmd_manual.c`): **5206 checks, 0 failures** (W3284 4327 +
+879 new).  New sections: `virtual-pad/editable-layout` (default encode/restore,
+move+hit, layout survives relayout, 0.6/1.6 clamps, hide/show hit, full
+round-trip, small buffer, invalid-string rejection, reset), and
+`manual/seven-chapters-offline` (exactly 7 chapters, alternating heading/body,
+size limits, all chapters contain the expected iOS topics, forbidden
+Android/launcher/network strings absent, full text >3000 bytes); wheel tests
+updated for 12 wings / scroll 7 and both new wings; and
+`touch-target/w3301-action-popup` + `touch-target/w3301-action-layouts`
+(Android 1.9 01b512b support/counter rows, hidden-boundary BLOCK, footer,
+ambiguous-pulse retry, ported from TouchTargetTest).  Existing gesture,
+touch-target, direct-touch (W3256/W3260/W3272/W3284), save, vpad and state
+diff tests all remain green.
+
+Real iPhoneOS 27.1 SDK / clang 23.1.4 (`-target arm64-apple-ios27.0 -O2`,
+worktree sources): **compiled=7 fails=0 warnings=0** - direct touch, map grid,
+manual, virtual pad, iOS input, overlay, manual view.  Object hashes are in
+`_i1_selftest\w3301_touch_manual\sdk_compile.log`.
+
+Not yet run on a device: the new overlay editor/manual views and persistence
+were compile-checked against the real SDK and their C logic is host-tested,
+but touch ergonomics/visual acceptance (tap targets in landscape, manual
+scrolling, iPhone notch margins) need a real-device pass.
