@@ -1783,3 +1783,78 @@ B.  W3251 keeps the map-direct path (still default OFF) and adds:
   but plan-failing tap, nor a one-tap gap when readiness flips between sample
   and consume.  W3227's view-projection/plane_y/H/in-shim SetCursor risks
   remain; flag still defaults OFF.
+
+## W3256 - allow map-state reads from the write-only direct_mem Global Heap
+
+The r015 `error=b` is explained by the game's own allocator chain, not by a
+bad P address:
+
+- `_fn_0x4d2760` (`code_068.s:53530`, allocation at `:53559`, call at
+  `:53567`) allocates `0x3a810` bytes through `_fn_0xb94a90` (operator new,
+  NID `fJnpuVVBbKk`, export `0x143c4d0`).  `_new_setup` (`0x143c380`, called
+  from `_malloc_init` at `0x14002a0` for the `new_replace=0xe6a5b8` table)
+  points the new GOT slot at `new_replace[0x10]=0x233ae0`; that replacement
+  calls the game's malloc at `0x2339b0`, installed from
+  `malloc_replace[0x20]` into GOT slot `0x14a1988`.
+- The malloc replacement initializer at `0x2338d0` allocates
+  `0x7fffc000` bytes of direct memory and maps it with `prot=0x2`; it creates
+  the arena named `"Global Heap"` (string at `0xbc13d8`) and stores it at
+  `0xf9b6d8`.  This is the 2047.98 MiB allocation at runtime.log:265 and the
+  extent `[8] addr=0xfa00000 size=0x80000000 prot=0x2 name=direct_mem` at
+  runtime.log:4650.  The 100 MiB extent at `0x1600000` is the game's
+  `"TLS Heap"` and is not B's pool.
+- Therefore B and P (=B+0xb20, stored at `0xfa4130`) live in the write-only
+  `direct_mem` extent; W/Q/R/V/H are reached from pointers inside that
+  heap-allocated B family.  The strict `guest_range()` rejects the very first
+  read of B (`P+0x8038`, or `B+0x8b58`) with `prot ... want=0x1
+  ext_prot=0x2 ... name=direct_mem`.  r016's W3251 diagnostics should
+  confirm this as `reason=b_read_fail` (not `p_zero` / `b_zero`) and a
+  `MAP_STATE range: prot ...` line.
+
+W3256 fixes only that read gate:
+
+- `guest_range_impl()` (`ogmd_direct_touch.c:197`) gains an explicit
+  `map_state_read` mode.  It keeps the arena bounds check, the one-extent
+  range check, the free/reserved rejection and the `mincore` host residency
+  check.  The relaxation is allowed only when the requested access is exactly
+  `PROT_READ`, the extent is exactly `PROT_WRITE`, and its name is
+  `"direct_mem"` (`writeonly_direct_map_read_allowed`, `:188`).  A different
+  name, extra protection bits, a free/reserved extent, a cross-extent range
+  or a nonresident page still fails.
+- Only `ogmd_map_direct_read_state()` uses the new `guest_read_map_state()`
+  (`:311`); every P/B/W/Q/R/V/H/geometry/VP read in that function goes
+  through it.  The legacy `guest_read()`, `guest_write()` and the cursor CAS
+  keep the old strict `guest_range()` wrapper.  No guest mapping or
+  protection is changed, no guest write is added, and no cursor/CAS path is
+  relaxed.  All pointer, vtable, backlink, geometry and VP validations of
+  W3227/W3251 remain in place.
+- `OgmdMapDirectState.writeonly_direct_read` records whether a read crossed
+  the write-only direct_mem extent.  `observe_scene()` includes it in the
+  state signature and emits `MAP_STATE writeonly_direct_read=1 (W3256:
+  read-only map-state path; no guest write)` on a changed state.  A
+  successful write-only-heap read publishes `ready=true`; a failure still
+  publishes its W3251 reason and keeps the W3251 colour fallback, the W3244
+  direct-only priority, and the W3245 card DROP.
+- The feature flag is unchanged (default OFF, only `PS4_GNM_TOUCH_MAP_DIRECT=1`).
+  With it on, a r016-style chain failure becomes readable and the normal
+  W3227 raycast/SetCursor path can run on the next tap.  If r016 instead
+  reports `p_zero`, `b_zero`, `nonresident` or a post-read failure, this
+  change does not hide it: the same reason is logged and W3251's fallback
+  still applies.  No device run has confirmed this yet.
+
+### W3256 verification (local)
+
+- Host: **PASS 4113 checks, 0 failures** (W3251 4060 + 53 new), including
+  `map-direct/w3256-writeonly-direct-mem`: a full P/B/W/Q/R/V/H chain inside
+  a 0xfa00000-sized `direct_mem` extent with `prot=PROT_WRITE` reads `ok`
+  with `writeonly_direct_read=1`, plans and commits `(1,2)` with the flag on;
+  the same chain in a readable heap reports the flag false; `anon`,
+  `WRITE|EXEC`, free, reserved and nonresident-page variants still fail at
+  `b_read_fail` with the original detail; a later `geometry_invalid` keeps the
+  flag.  All W3227/W3244/W3245/W3251 sections still pass.
+- Real iPhoneOS 27.1 SDK / clang 23.1.4 `-c -O2` on
+  `Core/ogmd_direct_touch.c`: compiled=1 fails=0 warnings=0,
+  `ogmd_direct_touch.c.o` 33,712 B sha256
+  `F798BBA4EE01A70D77FF549312D84CB50440B0BE7C88FAC793EFD48ED308CF13`
+  (source sha256 `2E6FEB783C6D60D51528B9155A9CD27BE0FD6EE6D1389535FBC9F7DFF5C0010D`).
+  `go build ./...` / `go vet ./...` pass.

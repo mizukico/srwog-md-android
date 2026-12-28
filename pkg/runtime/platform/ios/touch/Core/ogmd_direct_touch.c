@@ -169,6 +169,7 @@ _Static_assert(sizeof(CursorPoint) == 3 * sizeof(float), "cursor is three floats
 
 typedef struct GuestAccess {
     GuestContext *context;
+    bool *writeonly_direct_read; // map-state reader only; NULL everywhere else
 } GuestAccess;
 
 // W3093 diagnostics: why the last guest_range() returned NULL.  resolve_tap()
@@ -176,10 +177,26 @@ typedef struct GuestAccess {
 // The detail is printed once per tap with MAP_CURSOR_READ_FAIL (not per read).
 static char g_gr_detail[400];
 
+// W3256: the game's SceLibcParam malloc replacement maps its 2 GB "Global Heap"
+// as direct_mem with CPU_WRITE only (prot=0x2).  The arena, operator new and the
+// map-logic objects allocated from it are live, but a guest PROT_READ request
+// fails the bookkeeping check.  Only map-state reads may cross that protection
+// bit, and only for a non-free/non-reserved "direct_mem" extent whose exact
+// protection is PROT_WRITE.  The host arena itself is RW; this changes no guest
+// mapping or protection and grants no write access.  Cursor/CAS reads and all
+// guest_write callers keep the strict gate below.
+static bool writeonly_direct_map_read_allowed(const GuestVMExtent *extent, int prot) {
+    return prot == PROT_READ && extent->prot == PROT_WRITE &&
+           strcmp(extent->name, "direct_mem") == 0;
+}
+
 // Returns a host pointer for [addr, addr+len) only when the range is inside one
 // tracked mapping (or the initial heap) with the requested protection and every
-// touched host page is resident.  Never faults in a page.
-static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, int prot) {
+// touched host page is resident.  Never faults in a page.  `map_state_read`
+// enables only the narrow write-only direct_mem exception described above.
+static uint8_t *guest_range_impl(const GuestContext *ctx, uint64_t addr, size_t len, int prot,
+                                 bool map_state_read, bool *used_writeonly_direct) {
+    if (used_writeonly_direct) *used_writeonly_direct = false;
     g_gr_detail[0] = '\0';
     if (!ctx->mem_base || ctx->mem_size < 0x20000000ULL || addr < 0x100000ULL ||
         addr >= ctx->mem_size || len > ctx->mem_size - addr) {
@@ -219,7 +236,8 @@ static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, 
                      extent->prot, extent->name);
             return NULL;
         }
-        if ((extent->prot & prot) != prot) {
+        if ((extent->prot & prot) != prot &&
+            !(map_state_read && writeonly_direct_map_read_allowed(extent, prot))) {
             snprintf(g_gr_detail, sizeof(g_gr_detail),
                      "prot addr=0x%llx len=%zu want=0x%x ext=0x%llx ext_size=0x%zx ext_prot=0x%x flags=0x%x "
                      "name=%s",
@@ -227,6 +245,8 @@ static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, 
                      extent->prot, extent->flags, extent->name);
             return NULL;
         }
+        if ((extent->prot & prot) != prot && used_writeonly_direct)
+            *used_writeonly_direct = true;
         break;
     }
     if (!tracked && !(addr < ctx->heap_ptr && len <= ctx->heap_ptr - addr)) {
@@ -275,9 +295,24 @@ static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, 
     return ctx->mem_base + addr;
 }
 
+static uint8_t *guest_range(const GuestContext *ctx, uint64_t addr, size_t len, int prot) {
+    return guest_range_impl(ctx, addr, len, prot, false, NULL);
+}
+
 static bool guest_read(const GuestAccess *guest, uint64_t addr, void *out, size_t len) {
     uint8_t *src = guest_range(guest->context, addr, len, PROT_READ);
     if (!src) return false;
+    memcpy(out, src, len);
+    return true;
+}
+
+// W3256: read-state-only read.  The exception is confined to this function;
+// every other guest_read() caller still uses the strict guest_range() above.
+static bool guest_read_map_state(GuestAccess *guest, uint64_t addr, void *out, size_t len) {
+    bool used = false;
+    uint8_t *src = guest_range_impl(guest->context, addr, len, PROT_READ, true, &used);
+    if (!src) return false;
+    if (used && guest->writeonly_direct_read) *guest->writeonly_direct_read = true;
     memcpy(out, src, len);
     return true;
 }
@@ -336,57 +371,57 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     out->reason = "null_context";
     if (context == NULL || context->mem_base == NULL)
         return map_state_fail(out, "null_context", context == NULL ? "null_context" : "no_mem_base");
-    const GuestAccess guest = {context};
+    GuestAccess guest = {context, &out->writeonly_direct_read};
     uint64_t p = 0, b = 0, w = 0, q = 0, mlr = 0, r = 0;
-    if (!guest_read(&guest, OGMD_ADDR_MAP_ROOT_HOLDER, &p, sizeof(p))) {
+    if (!guest_read_map_state(&guest, OGMD_ADDR_MAP_ROOT_HOLDER, &p, sizeof(p))) {
         return map_state_fail_read(out, "p", "p_read_fail", OGMD_ADDR_MAP_ROOT_HOLDER);
     }
     out->p = p;
     if (p == 0) return map_state_fail(out, "p", "p_zero");
     const uint64_t b_addr = p + 0x8038ULL;
     out->p_b_addr = b_addr;
-    if (!guest_read(&guest, b_addr, &b, sizeof(b))) {
+    if (!guest_read_map_state(&guest, b_addr, &b, sizeof(b))) {
         return map_state_fail_read(out, "b", "b_read_fail", b_addr);
     }
     out->b = b;
     if (b == 0) return map_state_fail(out, "b", "b_zero");
-    if (!guest_read(&guest, b + 0x678ULL, &w, sizeof(w))) {
+    if (!guest_read_map_state(&guest, b + 0x678ULL, &w, sizeof(w))) {
         return map_state_fail_read(out, "w", "w_read_fail", b + 0x678ULL);
     }
     out->w = w;
     if (w == 0) return map_state_fail(out, "w", "w_zero");
-    if (!guest_read(&guest, w + 0x10ULL, &q, sizeof(q))) {
+    if (!guest_read_map_state(&guest, w + 0x10ULL, &q, sizeof(q))) {
         return map_state_fail_read(out, "q", "q_read_fail", w + 0x10ULL);
     }
     out->q = q;
     if (q == 0) return map_state_fail(out, "q", "q_zero");
     mlr = q + 0x1700ULL;
     out->mlr = mlr;
-    if (!guest_read(&guest, mlr, &r, sizeof(r))) {
+    if (!guest_read_map_state(&guest, mlr, &r, sizeof(r))) {
         return map_state_fail_read(out, "r", "r_read_fail", mlr);
     }
     out->r = r;
     if (r == 0) return map_state_fail(out, "r", "r_zero");
     if (r != b + 0x5e0ULL) return map_state_fail(out, "r_mismatch", "r_mismatch");
     uint32_t vtable = 0;
-    if (!guest_read(&guest, r, &vtable, sizeof(vtable))) {
+    if (!guest_read_map_state(&guest, r, &vtable, sizeof(vtable))) {
         return map_state_fail_read(out, "r_vtable_read", "r_vtable_read", r);
     }
     out->r_vtable = vtable;
     if (vtable != (uint32_t)OGMD_MAP_R_VTABLE)
         return map_state_fail(out, "r_vtable", "r_vtable");
     uint64_t backlink = 0;
-    if (!guest_read(&guest, r + 8ULL, &backlink, sizeof(backlink))) {
+    if (!guest_read_map_state(&guest, r + 8ULL, &backlink, sizeof(backlink))) {
         return map_state_fail_read(out, "r_backlink", "r_backlink_read", r + 8ULL);
     }
     if (backlink != b) return map_state_fail(out, "r_backlink", "r_backlink");
     uint64_t visual = 0, h = 0;
-    if (!guest_read(&guest, b + 0x8b50ULL, &visual, sizeof(visual))) {
+    if (!guest_read_map_state(&guest, b + 0x8b50ULL, &visual, sizeof(visual))) {
         return map_state_fail_read(out, "visual", "visual_read", b + 0x8b50ULL);
     }
     out->visual = visual;
     if (visual == 0) return map_state_fail(out, "visual", "visual_zero");
-    if (!guest_read(&guest, visual + 0x1e0ULL, &h, sizeof(h))) {
+    if (!guest_read_map_state(&guest, visual + 0x1e0ULL, &h, sizeof(h))) {
         return map_state_fail_read(out, "h", "h_read", visual + 0x1e0ULL);
     }
     out->geometry_obj = h;
@@ -394,31 +429,31 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
 
     OgmdMapGeometry g;
     memset(&g, 0, sizeof(g));
-    if (!guest_read(&guest, h + 0xe8ULL, &g.width, sizeof(g.width)) ||
-        !guest_read(&guest, h + 0xecULL, &g.height, sizeof(g.height)) ||
-        !guest_read(&guest, h + 0x310ULL, &g.min_x, sizeof(g.min_x)) ||
-        !guest_read(&guest, h + 0x314ULL, &g.min_y, sizeof(g.min_y)) ||
-        !guest_read(&guest, h + 0x318ULL, &g.max_x, sizeof(g.max_x)) ||
-        !guest_read(&guest, h + 0x31cULL, &g.max_y, sizeof(g.max_y)) ||
-        !guest_read(&guest, h + 0x320ULL, &g.origin_x, sizeof(g.origin_x)) ||
-        !guest_read(&guest, h + 0x324ULL, &g.origin_z, sizeof(g.origin_z))) {
+    if (!guest_read_map_state(&guest, h + 0xe8ULL, &g.width, sizeof(g.width)) ||
+        !guest_read_map_state(&guest, h + 0xecULL, &g.height, sizeof(g.height)) ||
+        !guest_read_map_state(&guest, h + 0x310ULL, &g.min_x, sizeof(g.min_x)) ||
+        !guest_read_map_state(&guest, h + 0x314ULL, &g.min_y, sizeof(g.min_y)) ||
+        !guest_read_map_state(&guest, h + 0x318ULL, &g.max_x, sizeof(g.max_x)) ||
+        !guest_read_map_state(&guest, h + 0x31cULL, &g.max_y, sizeof(g.max_y)) ||
+        !guest_read_map_state(&guest, h + 0x320ULL, &g.origin_x, sizeof(g.origin_x)) ||
+        !guest_read_map_state(&guest, h + 0x324ULL, &g.origin_z, sizeof(g.origin_z))) {
         return map_state_fail_read(out, "geometry_read", "geometry_read", h);
     }
     out->geometry = g;
     if (!ogmd_map_geometry_valid(&g)) return map_state_fail(out, "geometry_invalid", "geometry_invalid");
 
     float plane_y = 0.0f, cursor_x = 0.0f, cursor_z = 0.0f;
-    if (!guest_read(&guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
+    if (!guest_read_map_state(&guest, b + 0x385c4ULL, &plane_y, sizeof(plane_y))) {
         return map_state_fail_read(out, "plane_read", "plane_read", b + 0x385c4ULL);
     }
     out->plane_y = plane_y;
     if (!isfinite(plane_y) || fabsf(plane_y) > 128.0f)
         return map_state_fail(out, "plane_invalid", "plane_invalid");
-    (void)guest_read(&guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
-    (void)guest_read(&guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
+    (void)guest_read_map_state(&guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
+    (void)guest_read_map_state(&guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
 
     float vp[16];
-    if (!guest_read(&guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
+    if (!guest_read_map_state(&guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
         return map_state_fail_read(out, "vp_read", "vp_read", OGMD_ADDR_VIEW_PROJ);
     }
     if (!ogmd_map_floats_finite(vp, 16)) return map_state_fail(out, "vp_nonfinite", "vp_nonfinite");
@@ -851,7 +886,7 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
         context->mem_size < 0x20000000ULL)
         return;
     if (pthread_mutex_lock(&context->vm_mutex) != 0) return;
-    const GuestAccess guest = {context};
+    const GuestAccess guest = {context, NULL};
     int hint = 0;
 
     // W3227/W3251: default-on, read-only map-state observation.  It runs from
@@ -869,18 +904,19 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
         map_engine_publish(ok != 0, st.reason ? st.reason : "unknown");
         char sig[512];
         if (ok) {
-            snprintf(sig, sizeof sig, "1|%s|%llx|%llx|%llx|%llx|%d|%d|%d|%d|%d|%d|%.6g|%.6g|%x",
+            snprintf(sig, sizeof sig, "1|%s|%llx|%llx|%llx|%llx|%d|%d|%d|%d|%d|%d|%.6g|%.6g|%x|%d",
                      st.reason ? st.reason : "?", (unsigned long long)st.p, (unsigned long long)st.b,
                      (unsigned long long)st.r, (unsigned long long)st.geometry_obj,
                      st.geometry.width, st.geometry.height, st.geometry.min_x, st.geometry.min_y,
                      st.geometry.max_x, st.geometry.max_y, (double)st.geometry.origin_x,
-                     (double)st.geometry.origin_z, (unsigned)st.r_vtable);
+                     (double)st.geometry.origin_z, (unsigned)st.r_vtable,
+                     st.writeonly_direct_read ? 1 : 0);
         } else {
-            snprintf(sig, sizeof sig, "0|%s|%s|%llx|%llx|%llx|%llx|%llx|%s",
+            snprintf(sig, sizeof sig, "0|%s|%s|%llx|%llx|%llx|%llx|%llx|%d|%s",
                      st.error ? st.error : "?", st.reason ? st.reason : "?",
                      (unsigned long long)st.p, (unsigned long long)st.p_b_addr,
                      (unsigned long long)st.b, (unsigned long long)st.failed_addr,
-                     (unsigned long long)st.w, st.range_detail);
+                     (unsigned long long)st.w, st.writeonly_direct_read ? 1 : 0, st.range_detail);
         }
         if (!s_map_state_logged || strcmp(sig, s_map_state_sig) != 0) {
             s_map_state_logged = true;
@@ -900,6 +936,8 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
                        st.geometry.origin_x, st.geometry.origin_z, st.plane_y, st.cursor_x,
                        st.cursor_z, st.view_proj[0], st.view_proj[1], st.view_proj[2],
                        st.view_proj[3]);
+            if (st.writeonly_direct_read)
+                touch_diag("MAP_STATE writeonly_direct_read=1 (W3256: read-only map-state path; no guest write)");
             if (st.range_detail[0]) touch_diag("MAP_STATE range: %s", st.range_detail);
         }
     }
@@ -1028,7 +1066,7 @@ void ogmd_direct_touch_consume(GuestContext *context, uint64_t now_us) {
         touch_diag("consume reject=vm_mutex gx=%.4f gy=%.4f", tap.gx, tap.gy);
         return;
     }
-    const GuestAccess guest = {context};
+    const GuestAccess guest = {context, NULL};
     const TapResolution resolution = resolve_tap(&guest, tap.gx, tap.gy, now_us);
     // W3102: a map tap whose cursor/projection could not be resolved (2604:
     // every cursor read was rejected by prot=0x2) is dropped without Circle.

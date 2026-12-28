@@ -138,6 +138,7 @@ typedef struct OgmdMapDirectState {
     const char *reason;       // W3251 fine-grained reason (static literal)
     uint64_t p, b, w, q, mlr, r;
     uint32_t r_vtable;
+    bool writeonly_direct_read; // W3256: a read crossed a write-only direct_mem extent
     uint64_t visual;       // *(u64*)(B+0x8b50)
     uint64_t geometry_obj; // H = *(u64*)(visual+0x1e0)
     uint64_t p_b_addr;     // p+0x8038 when p != 0 (where B is read)
