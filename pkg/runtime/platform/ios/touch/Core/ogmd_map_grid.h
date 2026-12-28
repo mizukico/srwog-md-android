@@ -74,10 +74,10 @@ bool ogmd_map_view_cell_from_world(const OgmdMapGeometry *geometry, float world_
 // True when the four-byte float words are finite (not NaN/Inf).
 bool ogmd_map_floats_finite(const float *values, int count);
 
-// Invertible column-major view-projection (OGMD_ADDR_VIEW_PROJ) plausibility:
-// finite, not all zero, and a non-degenerate x/z ray-plane solve.  This is a
-// cheap sanity gate, not a substitute for the on-device validation in the
-// report.
+// W3272: finite, non-zero, and non-singular 4x4.  The old x/z 2x2 determinant
+// belonged to the W3227 column-major cache-slot guess and is not valid for the
+// real row-major/row-vector camera VP (C+0x1d0).  Raycast still rejects a
+// singular ground-plane solve.
 bool ogmd_map_view_proj_plausible(const float vp[16]);
 
 // Ground-plane ray cast used by the legacy direct-touch resolver, extracted so

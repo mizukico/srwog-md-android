@@ -31,7 +31,6 @@ struct GuestContext;
 
 // Verified CUSA04712 (The Moon Dwellers) AOT guest addresses.
 enum {
-    OGMD_ADDR_VIEW_PROJ        = 0x01047090, // float[16], column-major (static ELF .bss)
     OGMD_ADDR_MAP_CURSOR_X     = 0x1037b320, // float, tile N + 0.5f
     OGMD_ADDR_MAP_CURSOR_Y     = 0x1037b324, // float, ground elevation
     OGMD_ADDR_MAP_CURSOR_Z     = 0x1037b328, // float, tile M + 0.5f
@@ -114,7 +113,9 @@ void ogmd_direct_touch_observe_scene(struct GuestContext *context);
 //   R+0x60 -> _fn_0x314a60   world -> clamped grid  (_fn_0x35c430)
 //   R+0x68 -> _fn_0x314ab0   grid  -> world         (_fn_0x35c500)
 //   _fn_0x19de20             SetCursor(MapLogicRoot, MapPoint*, flag)
-//   OGMD_ADDR_VIEW_PROJ      column-major view-projection at 0x01047090
+//   P=*(0x00fa4130), Rm=*(P+0x8030), C=*(Rm+0x20)
+//   C+0x1d0                  real map view-projection (row-major, row-vector)
+//   C+0x2b0                  same-frame PCamera snapshot of C+0x1d0
 //
 // The feature gate is the exact environment value "1"
 // (PS4_GNM_TOUCH_MAP_DIRECT=1); any other value keeps the old pixel/D-pad
@@ -140,19 +141,27 @@ typedef struct OgmdMapDirectState {
     uint32_t r_vtable;
     bool writeonly_direct_read; // W3256: a read crossed a write-only direct_mem extent
     uint64_t cell_table;   // W3260: *(u64*)(H+0x300), array of 0x1c0-byte cells
-    // W3266: the adjacent 16-float block at 0x01046fa0, which r014 state
-    // differencing saw changing during normal map-cursor movement.  It is
-    // read only for the next-log comparison; the functional plan still uses
-    // view_proj above until the real cursor projection is proven.
-    bool alt_vp_valid;
-    float alt_view_proj[16];
+    uint64_t rm;           // W3272: *(u64*)(P+0x8030), map render object
+    uint64_t camera;       // W3272: C = *(u64*)(Rm+0x20), camera state object
     uint64_t visual;       // *(u64*)(B+0x8b50)
     uint64_t geometry_obj; // H = *(u64*)(visual+0x1e0)
     uint64_t p_b_addr;     // p+0x8038 when p != 0 (where B is read)
     uint64_t failed_addr;  // address of the guest_range read that failed
     char range_detail[192]; // copy of the guest_range diagnostic for failed_addr
     OgmdMapGeometry geometry;
-    float view_proj[16];   // OGMD_ADDR_VIEW_PROJ
+    float view_proj_source[16]; // W3272: C+0x1d0 source VP
+    // W3272/W3271: authoritative C+0x2b0 PCamera snapshot after it has been
+    // verified equal to the source in two consecutive reads.
+    float view_proj[16];
+    float projection[16];  // W3272: C+0x190
+    float world_matrix[16]; // W3272: C+0x100
+    float near_plane;      // W3272: C+0x218
+    float far_plane;       // W3272: C+0x21c
+    float aspect;          // optional W3271 probe: C+0x220
+    float fov;             // optional W3271 probe: C+0x224
+    bool aspect_fov_valid;
+    float vp_max_diff;     // W3272: max |C+0x1d0 - C+0x2b0| at read time
+    bool vp_snapshot_match; // W3272: both 16-float matrices matched
     float plane_y;         // B+0x385c4 (current cursor world elevation)
     float cursor_x;        // B+0x385c0 (diagnostic only)
     float cursor_z;        // B+0x385c8 (diagnostic only)

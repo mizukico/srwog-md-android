@@ -82,14 +82,49 @@ bool ogmd_map_view_cell_from_world(const OgmdMapGeometry *g, float world_x, floa
 
 bool ogmd_map_view_proj_plausible(const float vp[16]) {
     if (vp == NULL || !ogmd_map_floats_finite(vp, 16)) return false;
-    bool any = false;
-    for (int i = 0; i < 16; ++i)
-        if (vp[i] != 0.0f) any = true;
-    if (!any) return false;
-    // A perspective ground-plane solve must not have a singular x/z block.
-    // This is only a cheap gate; the ray cast below reports the real det.
-    const float det = vp[0] * vp[9] - vp[1] * vp[8];
-    return isfinite(det) && fabsf(det) >= 1e-8f;
+    // W3272: generic 4x4 non-singularity.  The old vp[0]*vp[9]-vp[1]*vp[8]
+    // test belonged to the W3227 column-major cache-slot guess.  The real
+    // camera VP is row-major/row-vector (C+0x1d0); the ground-plane solve
+    // below still has its own x/z determinant and range checks.
+    double a[4][4];
+    double scale = 0.0;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            const double v = fabs((double)vp[r * 4 + c]);
+            if (v > scale) scale = v;
+        }
+    }
+    if (!(scale > 0.0) || !isfinite(scale)) return false;
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) a[r][c] = (double)vp[r * 4 + c] / scale;
+    double det = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        int pivot = i;
+        double best = fabs(a[i][i]);
+        for (int r = i + 1; r < 4; ++r) {
+            const double v = fabs(a[r][i]);
+            if (v > best) {
+                best = v;
+                pivot = r;
+            }
+        }
+        if (!(best > 1e-9)) return false;
+        if (pivot != i) {
+            for (int c = i; c < 4; ++c) {
+                const double t = a[i][c];
+                a[i][c] = a[pivot][c];
+                a[pivot][c] = t;
+            }
+            det = -det;
+        }
+        det *= a[i][i];
+        if (det == 0.0 || !isfinite(det)) return false;
+        for (int r = i + 1; r < 4; ++r) {
+            const double f = a[r][i] / a[i][i];
+            for (int c = i + 1; c < 4; ++c) a[r][c] -= f * a[i][c];
+        }
+    }
+    return isfinite(det) && fabs(det) > 1e-12;
 }
 
 bool ogmd_map_raycast_content_w(const float vp[16], float gx, float gy, float plane_y,

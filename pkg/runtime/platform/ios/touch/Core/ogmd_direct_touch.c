@@ -343,8 +343,79 @@ enum {
     OGMD_ADDR_MAP_ROOT_HOLDER = 0x00fa4130, // P = *(u64*)P, then B = *(u64*)(P+0x8038)
     OGMD_MAP_R_VTABLE = 0x00e5d690,
     OGMD_ADDR_MAP_CURSOR_FIELDS = 0x01037b320, // legacy Android cursor (kept, unused below)
-    OGMD_ADDR_MAP_ALT_MATRIX = 0x01046fa0,     // W3266: r014 normal-map matrix candidate
+    // W3272: real map camera chain: P -> Rm=*(P+0x8030) -> C=*(Rm+0x20).
+    // The old 0x01047090/0x01046fa0 addresses are per-draw cache slots and
+    // are intentionally not referenced anywhere in the touch code now.
+    OGMD_ADDR_MAP_RM_OFFSET = 0x8030,
+    OGMD_ADDR_MAP_C_OFFSET = 0x20,
+    OGMD_ADDR_MAP_C_WORLD_OFFSET = 0x100,
+    OGMD_ADDR_MAP_C_PROJ_OFFSET = 0x190,
+    OGMD_ADDR_MAP_C_VP_OFFSET = 0x1d0,
+    OGMD_ADDR_MAP_C_NEAR_OFFSET = 0x218,
+    OGMD_ADDR_MAP_C_FAR_OFFSET = 0x21c,
+    OGMD_ADDR_MAP_C_VP_SNAP_OFFSET = 0x2b0,
+    OGMD_ADDR_MAP_C_ASPECT_OFFSET = 0x220, // W3271 optional PCamera probe
+    OGMD_ADDR_MAP_C_FOV_OFFSET = 0x224,
 };
+
+// W3272: source VP and PCamera snapshot should be a same-frame copy.  Retry
+// once if a read raced the map camera setup, then fail closed; never mix a
+// source matrix with a snapshot from another camera update.
+#define OGMD_MAP_VP_MATCH_EPS 1e-5f
+
+static float map_vp_max_rel_diff(const float a[16], const float b[16]) {
+    float worst = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float d = fabsf(a[i] - b[i]);
+        float scale = fmaxf(fabsf(a[i]), fabsf(b[i]));
+        if (scale < 1.0f) scale = 1.0f;
+        const float rel = d / scale;
+        if (rel > worst) worst = rel;
+    }
+    return worst;
+}
+
+// W3271 §4.2: PCameraPerspective projection (C+0x190) has the build shape
+// [Fx 0 0 0; 0 Fy 0 0; cx cy cz -1; 0 0 cw 0].  The combined row-major VP
+// (C+0x1d0 / C+0x2b0) does not: only projection gets this structural gate.
+static bool map_projection_shape_ok(const float p[16], float near_plane, float far_plane) {
+    static const int zero_idx[] = {1, 2, 3, 4, 6, 7, 12, 13, 15};
+    const float eps = 1e-5f;
+    if (!(near_plane > 0.0f) || !(far_plane > near_plane)) return false;
+    if (!(p[0] > 0.0f) || !(p[5] > 0.0f)) return false;
+    if (!(p[10] < 0.0f) || !(p[14] < 0.0f)) return false;
+    if (fabsf(p[11] + 1.0f) > eps) return false;
+    for (size_t i = 0; i < sizeof(zero_idx) / sizeof(zero_idx[0]); ++i)
+        if (fabsf(p[zero_idx[i]]) > eps) return false;
+    return true;
+}
+
+// W3272: minimal same-chain camera read used by the flag-OFF legacy colour
+// path and the provisional scene hint.  It uses the same map-state read
+// validation, never the old per-draw cache slots.
+static bool map_read_camera_source(GuestContext *context, uint64_t p, uint64_t *rm_out,
+                                   uint64_t *c_out, float vp[16]) {
+    if (context == NULL || context->mem_base == NULL || p == 0) return false;
+    bool relaxed = false;
+    GuestAccess guest = {context, &relaxed};
+    uint64_t rm = 0, cam = 0;
+    if (!guest_read_map_state(&guest, p + OGMD_ADDR_MAP_RM_OFFSET, &rm, sizeof(rm)) || rm == 0 ||
+        (rm & 7ULL) != 0ULL)
+        return false;
+    if (!guest_read_map_state(&guest, rm + OGMD_ADDR_MAP_C_OFFSET, &cam, sizeof(cam)) || cam == 0 ||
+        (cam & 15ULL) != 0ULL)
+        return false;
+    if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_VP_OFFSET, vp, 16 * sizeof(float)))
+        return false;
+    // The legacy colour path uses a synthetic 3-term diagonal fixture in the
+    // host tests; its raycast has its own ground-plane determinant.  Only
+    // finite values are required here.  The new map-state path applies the
+    // full generic 4x4 non-singularity gate separately.
+    if (!ogmd_map_floats_finite(vp, 16)) return false;
+    if (rm_out) *rm_out = rm;
+    if (c_out) *c_out = cam;
+    return true;
+}
 
 // W3251: record a read failure with the guest_range explanation.  The two
 // helpers keep the legacy coarse `error` strings (so old call sites and tests
@@ -442,14 +513,6 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     }
     out->geometry = g;
     if (!ogmd_map_geometry_valid(&g)) return map_state_fail(out, "geometry_invalid", "geometry_invalid");
-    {
-        float alt[16];
-        if (guest_read_map_state(&guest, OGMD_ADDR_MAP_ALT_MATRIX, alt, sizeof(alt)) &&
-            ogmd_map_floats_finite(alt, 16)) {
-            memcpy(out->alt_view_proj, alt, sizeof(alt));
-            out->alt_vp_valid = true;
-        }
-    }
     // W3260: H+0x300 is the per-cell array.  _fn_0x32ef80 indexes it as
     // (row * width + col) * 0x1c0 and _fn_0x4be980 returns the average of the
     // four corner heights at +0x14/+0x24/+0x34/+0x44 when byte +0xa0 has bit
@@ -471,12 +534,112 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     (void)guest_read_map_state(&guest, b + 0x385c0ULL, &cursor_x, sizeof(cursor_x));
     (void)guest_read_map_state(&guest, b + 0x385c8ULL, &cursor_z, sizeof(cursor_z));
 
-    float vp[16];
-    if (!guest_read_map_state(&guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
-        return map_state_fail_read(out, "vp_read", "vp_read", OGMD_ADDR_VIEW_PROJ);
+    // W3272: the real camera chain (W3267): P -> Rm=*(P+0x8030) ->
+    // C=*(Rm+0x20); source VP= C+0x1d0, PCamera snapshot C+0x2b0 (the
+    // authoritative screen VP per W3271 after both are verified stable and
+    // equal), projection C+0x190, world C+0x100, near/far C+0x218/+21c.
+    // The old 0x01047090 / 0x01046fa0 draw-cache slots are never read here.
+    float vp[16], vp_snap[16], prev_src[16], prev_snap[16], proj[16], world_m[16];
+    uint64_t rm = 0, cam = 0;
+    float near_plane = 0.0f, far_plane = 0.0f;
+    int stable_pairs = 0;
+    bool saw_mismatch = false;
+    // W3271: source C+0x1d0 and the PCamera snapshot C+0x2b0 must match and
+    // both pairs must be unchanged across two consecutive reads.  The screen
+    // uses the snapshot, so out->view_proj is C+0x2b0 (equal to source when
+    // accepted).  Retry a few times to pass a camera-update window; otherwise
+    // fail closed and never mix matrices from different frames.
+    for (int attempt = 0; attempt < 5 && stable_pairs < 2; ++attempt) {
+        if (!guest_read_map_state(&guest, p + OGMD_ADDR_MAP_RM_OFFSET, &rm, sizeof(rm))) {
+            return map_state_fail_read(out, "camera_rm_read", "camera_rm_read",
+                                       p + OGMD_ADDR_MAP_RM_OFFSET);
+        }
+        out->rm = rm;
+        if (rm == 0) return map_state_fail(out, "camera_rm", "rm_zero");
+        if ((rm & 7ULL) != 0ULL) return map_state_fail(out, "camera_rm", "rm_unaligned");
+        if (!guest_read_map_state(&guest, rm + OGMD_ADDR_MAP_C_OFFSET, &cam, sizeof(cam))) {
+            return map_state_fail_read(out, "camera_c_read", "camera_c_read",
+                                       rm + OGMD_ADDR_MAP_C_OFFSET);
+        }
+        out->camera = cam;
+        if (cam == 0) return map_state_fail(out, "camera_c", "c_zero");
+        if ((cam & 15ULL) != 0ULL) return map_state_fail(out, "camera_c", "c_unaligned");
+        if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_VP_OFFSET, vp, sizeof(vp))) {
+            return map_state_fail_read(out, "vp_read", "vp_read", cam + OGMD_ADDR_MAP_C_VP_OFFSET);
+        }
+        if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_VP_SNAP_OFFSET, vp_snap,
+                                  sizeof(vp_snap))) {
+            return map_state_fail_read(out, "vp_snapshot_read", "vp_snapshot_read",
+                                       cam + OGMD_ADDR_MAP_C_VP_SNAP_OFFSET);
+        }
+        memcpy(out->view_proj_source, vp, sizeof(vp));
+        memcpy(out->view_proj, vp_snap, sizeof(vp_snap));
+        out->vp_max_diff = map_vp_max_rel_diff(vp, vp_snap);
+        if (!ogmd_map_floats_finite(vp, 16))
+            return map_state_fail(out, "vp_nonfinite", "vp_nonfinite");
+        if (!ogmd_map_floats_finite(vp_snap, 16))
+            return map_state_fail(out, "vp_snapshot_nonfinite", "vp_snapshot_nonfinite");
+        if (out->vp_max_diff > OGMD_MAP_VP_MATCH_EPS) {
+            saw_mismatch = true;
+            stable_pairs = 0;
+            continue;
+        }
+        if (stable_pairs == 1 &&
+            map_vp_max_rel_diff(prev_src, vp) <= OGMD_MAP_VP_MATCH_EPS &&
+            map_vp_max_rel_diff(prev_snap, vp_snap) <= OGMD_MAP_VP_MATCH_EPS) {
+            stable_pairs = 2;
+            break;
+        }
+        memcpy(prev_src, vp, sizeof(prev_src));
+        memcpy(prev_snap, vp_snap, sizeof(prev_snap));
+        stable_pairs = 1;
     }
-    if (!ogmd_map_floats_finite(vp, 16)) return map_state_fail(out, "vp_nonfinite", "vp_nonfinite");
-    if (!ogmd_map_view_proj_plausible(vp)) return map_state_fail(out, "vp_implausible", "vp_implausible");
+    if (stable_pairs < 2) {
+        return map_state_fail(out, "vp_snapshot",
+                              saw_mismatch ? "vp_snapshot_mismatch" : "vp_snapshot_unstable");
+    }
+    out->vp_snapshot_match = true;
+    // W3271: screen-visible camera is the verified PCamera snapshot C+0x2b0.
+    // It equals source C+0x1d0 here, so ogmd_map_project_content() and
+    // ogmd_map_raycast_content_w() keep their row-major/row-vector indexing.
+    if (!ogmd_map_view_proj_plausible(out->view_proj))
+        return map_state_fail(out, "vp_implausible", "vp_implausible");
+
+    if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_PROJ_OFFSET, proj, sizeof(proj))) {
+        return map_state_fail_read(out, "proj_read", "proj_read", cam + OGMD_ADDR_MAP_C_PROJ_OFFSET);
+    }
+    if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_WORLD_OFFSET, world_m, sizeof(world_m))) {
+        return map_state_fail_read(out, "world_read", "world_read", cam + OGMD_ADDR_MAP_C_WORLD_OFFSET);
+    }
+    if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_NEAR_OFFSET, &near_plane, sizeof(near_plane))) {
+        return map_state_fail_read(out, "nearfar_read", "nearfar_read", cam + OGMD_ADDR_MAP_C_NEAR_OFFSET);
+    }
+    if (!guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_FAR_OFFSET, &far_plane, sizeof(far_plane))) {
+        return map_state_fail_read(out, "nearfar_read", "nearfar_read", cam + OGMD_ADDR_MAP_C_FAR_OFFSET);
+    }
+    if (!ogmd_map_floats_finite(proj, 16)) return map_state_fail(out, "proj_nonfinite", "proj_nonfinite");
+    if (!ogmd_map_floats_finite(world_m, 16)) return map_state_fail(out, "world_nonfinite", "world_nonfinite");
+    if (!isfinite(near_plane) || !isfinite(far_plane) || !(near_plane > 0.0f) ||
+        !(far_plane > near_plane))
+        return map_state_fail(out, "nearfar_invalid", "nearfar_invalid");
+    if (!ogmd_map_view_proj_plausible(proj)) return map_state_fail(out, "proj_implausible", "proj_implausible");
+    if (!ogmd_map_view_proj_plausible(world_m)) return map_state_fail(out, "world_implausible", "world_implausible");
+    if (!map_projection_shape_ok(proj, near_plane, far_plane))
+        return map_state_fail(out, "proj_shape", "proj_shape");
+    memcpy(out->projection, proj, sizeof(proj));
+    memcpy(out->world_matrix, world_m, sizeof(world_m));
+    out->near_plane = near_plane;
+    out->far_plane = far_plane;
+    // W3271 optional PCameraPerspective fields; medium confidence, logged for
+    // r018 validation but not used in the plan.
+    float aspect = 0.0f, fov = 0.0f;
+    if (guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_ASPECT_OFFSET, &aspect, sizeof(aspect)) &&
+        guest_read_map_state(&guest, cam + OGMD_ADDR_MAP_C_FOV_OFFSET, &fov, sizeof(fov)) &&
+        isfinite(aspect) && isfinite(fov)) {
+        out->aspect = aspect;
+        out->fov = fov;
+        out->aspect_fov_valid = true;
+    }
 
     out->valid = true;
     out->error = "ok";
@@ -491,11 +654,52 @@ bool ogmd_map_direct_read_state(GuestContext *context, OgmdMapDirectState *out) 
     out->visual = visual;
     out->geometry_obj = h;
     out->geometry = g;
-    memcpy(out->view_proj, vp, sizeof(vp));
     out->plane_y = plane_y;
     out->cursor_x = cursor_x;
     out->cursor_z = cursor_z;
     return true;
+}
+
+static void map_log_matrix16(const char *tag, const float m[16]) {
+    touch_diag("%s=[%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g | "
+               "%.7g,%.7g,%.7g,%.7g]",
+               tag, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
+               m[12], m[13], m[14], m[15]);
+}
+
+// W3272 verification log: P/Rm/C, near/far, C+0x1d0 source and C+0x2b0
+// snapshot (plus C+0x190 projection and C+0x100 world) and the current
+// cursor world->screen projection.  Pure read-only diagnostics.
+static void log_map_projection_diag(const OgmdMapDirectState *s) {
+    if (s == NULL) return;
+    if (s->camera == 0) {
+        if (s->p != 0)
+            touch_diag("MAP_DIRECT camera P=0x%llx Rm=0x%llx C=0x%llx unavailable reason=%s",
+                       (unsigned long long)s->p, (unsigned long long)s->rm,
+                       (unsigned long long)s->camera, s->reason ? s->reason : "?");
+        return;
+    }
+    touch_diag("MAP_DIRECT camera P=0x%llx Rm=0x%llx C=0x%llx near=%.7g far=%.7g "
+               "aspect=%.5g fov=%.5g aspect_fov_valid=%d vp_diff=%.7g snapshot_match=%d valid=%d",
+               (unsigned long long)s->p, (unsigned long long)s->rm, (unsigned long long)s->camera,
+               s->near_plane, s->far_plane, s->aspect, s->fov, s->aspect_fov_valid ? 1 : 0,
+               s->vp_max_diff, s->vp_snapshot_match ? 1 : 0, s->valid ? 1 : 0);
+    // vp16 is the authoritative PCamera snapshot (C+0x2b0, equal to source
+    // when accepted); vp16_src is the kept C+0x1d0 source for the comparison.
+    map_log_matrix16("MAP_DIRECT vp16", s->view_proj);
+    map_log_matrix16("MAP_DIRECT vp16_src", s->view_proj_source);
+    map_log_matrix16("MAP_DIRECT vp16_proj", s->projection);
+    map_log_matrix16("MAP_DIRECT vp16_world", s->world_matrix);
+    float cgx = 0.0f, cgy = 0.0f, ccw = 0.0f;
+    if (ogmd_map_project_content(s->view_proj, s->cursor_x, s->plane_y, s->cursor_z, &cgx,
+                                 &cgy, &ccw)) {
+        touch_diag("MAP_DIRECT cursor_proj gx=%.4f gy=%.4f sample=(%.1f,%.1f) "
+                   "world=(%.3f,%.3f,%.3f) cw=%.4f",
+                   cgx, cgy, cgx * 384.0f, cgy * 216.0f, s->cursor_x, s->plane_y, s->cursor_z, ccw);
+    } else {
+        touch_diag("MAP_DIRECT cursor_proj FAILED world=(%.3f,%.3f,%.3f)", s->cursor_x,
+                   s->plane_y, s->cursor_z);
+    }
 }
 
 bool ogmd_map_direct_plan(const OgmdMapDirectState *state, float gx, float gy, OgmdMapCell *cell) {
@@ -848,68 +1052,7 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         OgmdMapCell cell;
         const bool state_ok = ogmd_map_direct_read_state(guest->context, &state);
         map_engine_publish(state_ok, state.reason ? state.reason : "unknown");
-        if (state_ok) {
-            touch_diag("MAP_DIRECT vp16=[%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g | "
-                       "%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g]",
-                       state.view_proj[0], state.view_proj[1], state.view_proj[2],
-                       state.view_proj[3], state.view_proj[4], state.view_proj[5],
-                       state.view_proj[6], state.view_proj[7], state.view_proj[8],
-                       state.view_proj[9], state.view_proj[10], state.view_proj[11],
-                       state.view_proj[12], state.view_proj[13], state.view_proj[14],
-                       state.view_proj[15]);
-            float cgx = 0.0f, cgy = 0.0f, ccw = 0.0f;
-            if (ogmd_map_project_content(state.view_proj, state.cursor_x, state.plane_y,
-                                         state.cursor_z, &cgx, &cgy, &ccw)) {
-                touch_diag("MAP_DIRECT cursor_proj gx=%.4f gy=%.4f sample=(%.1f,%.1f) "
-                           "world=(%.3f,%.3f,%.3f) cw=%.4f",
-                           cgx, cgy, cgx * 384.0f, cgy * 216.0f, state.cursor_x,
-                           state.plane_y, state.cursor_z, ccw);
-            } else {
-                touch_diag("MAP_DIRECT cursor_proj FAILED world=(%.3f,%.3f,%.3f)",
-                           state.cursor_x, state.plane_y, state.cursor_z);
-            }
-            // W3266: list both matrix candidates in both memory layouts so
-            // the next log can compare each predicted cursor pixel with the
-            // same tap's colour cand.  No candidate is selected here.
-            float vpt[16];
-            for (int r = 0; r < 4; ++r)
-                for (int c = 0; c < 4; ++c) vpt[r * 4 + c] = state.view_proj[c * 4 + r];
-            if (ogmd_map_project_content(vpt, state.cursor_x, state.plane_y, state.cursor_z,
-                                         &cgx, &cgy, &ccw)) {
-                touch_diag("MAP_DIRECT cursor_proj_alt name=primary_transposed gx=%.4f gy=%.4f "
-                           "sample=(%.1f,%.1f) cw=%.4f", cgx, cgy, cgx * 384.0f, cgy * 216.0f, ccw);
-            } else {
-                touch_diag("MAP_DIRECT cursor_proj_alt name=primary_transposed FAILED");
-            }
-            if (state.alt_vp_valid) {
-                touch_diag("MAP_DIRECT vp16_alt=[%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g | "
-                           "%.7g,%.7g,%.7g,%.7g | %.7g,%.7g,%.7g,%.7g]",
-                           state.alt_view_proj[0], state.alt_view_proj[1], state.alt_view_proj[2],
-                           state.alt_view_proj[3], state.alt_view_proj[4], state.alt_view_proj[5],
-                           state.alt_view_proj[6], state.alt_view_proj[7], state.alt_view_proj[8],
-                           state.alt_view_proj[9], state.alt_view_proj[10], state.alt_view_proj[11],
-                           state.alt_view_proj[12], state.alt_view_proj[13], state.alt_view_proj[14],
-                           state.alt_view_proj[15]);
-                if (ogmd_map_project_content(state.alt_view_proj, state.cursor_x, state.plane_y,
-                                             state.cursor_z, &cgx, &cgy, &ccw)) {
-                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt gx=%.4f gy=%.4f sample=(%.1f,%.1f) cw=%.4f",
-                               cgx, cgy, cgx * 384.0f, cgy * 216.0f, ccw);
-                } else {
-                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt FAILED");
-                }
-                for (int r = 0; r < 4; ++r)
-                    for (int c = 0; c < 4; ++c) vpt[r * 4 + c] = state.alt_view_proj[c * 4 + r];
-                if (ogmd_map_project_content(vpt, state.cursor_x, state.plane_y, state.cursor_z,
-                                             &cgx, &cgy, &ccw)) {
-                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt_transposed gx=%.4f gy=%.4f "
-                               "sample=(%.1f,%.1f) cw=%.4f", cgx, cgy, cgx * 384.0f, cgy * 216.0f, ccw);
-                } else {
-                    touch_diag("MAP_DIRECT cursor_proj_alt name=alt_transposed FAILED");
-                }
-            } else {
-                touch_diag("MAP_DIRECT vp16_alt=unavailable");
-            }
-        }
+        log_map_projection_diag(&state);
         float ground_y = state.plane_y;
         int ground_hits = 0;
         if (state_ok && ogmd_map_direct_plan_ground(guest->context, &state, gx, gy, &cell,
@@ -976,21 +1119,19 @@ static TapResolution resolve_tap(const GuestAccess *guest, float gx, float gy, u
         return TAP_RESOLVE_PASS_CIRCLE;
     }
 
+    uint64_t cam_p = 0, cam_rm = 0, cam_c = 0;
     float vp[16];
-    if (!guest_read(guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
+    if (!guest_read(guest, OGMD_ADDR_MAP_ROOT_HOLDER, &cam_p, sizeof(cam_p)) || cam_p == 0 ||
+        !map_read_camera_source(guest->context, cam_p, &cam_rm, &cam_c, vp)) {
         touch_diag("MAP_VP_READ_FAIL gx=%.3f gy=%.3f", gx, gy);
         return TAP_RESOLVE_REJECT;
     }
-    for (int i = 0; i < 16; ++i)
-        if (!isfinite(vp[i])) {
-            touch_diag("MAP_VP_NONFINITE i=%d gx=%.3f gy=%.3f", i, gx, gy);
-            return TAP_RESOLVE_REJECT;
-        }
 
     const float ndc_x = gx * 2.0f - 1.0f;
     const float ndc_y = 1.0f - gy * 2.0f;
 
-    // Column-major VP: clip = col0*wx + col1*cy + col2*wz + col3.
+    // W3272 real camera VP (row-major/row-vector; same coefficient order of
+    // the existing flat array): clip = col0*wx + col1*cy + col2*wz + col3.
     const float a00 = vp[0] - ndc_x * vp[3];
     const float a01 = vp[8] - ndc_x * vp[11];
     const float b0 = ndc_x * (vp[7] * cy + vp[15]) - (vp[4] * cy + vp[12]);
@@ -1073,19 +1214,23 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
         map_engine_publish(ok != 0, st.reason ? st.reason : "unknown");
         char sig[512];
         if (ok) {
-            snprintf(sig, sizeof sig, "1|%s|%llx|%llx|%llx|%llx|%d|%d|%d|%d|%d|%d|%.6g|%.6g|%x|%d",
+            snprintf(sig, sizeof sig, "1|%s|%llx|%llx|%llx|%llx|%d|%d|%d|%d|%d|%d|%.6g|%.6g|%x|%d|%llx|%llx|%.6g|%d",
                      st.reason ? st.reason : "?", (unsigned long long)st.p, (unsigned long long)st.b,
                      (unsigned long long)st.r, (unsigned long long)st.geometry_obj,
                      st.geometry.width, st.geometry.height, st.geometry.min_x, st.geometry.min_y,
                      st.geometry.max_x, st.geometry.max_y, (double)st.geometry.origin_x,
                      (double)st.geometry.origin_z, (unsigned)st.r_vtable,
-                     st.writeonly_direct_read ? 1 : 0);
+                     st.writeonly_direct_read ? 1 : 0, (unsigned long long)st.rm,
+                     (unsigned long long)st.camera, (double)st.vp_max_diff,
+                     st.vp_snapshot_match ? 1 : 0);
         } else {
-            snprintf(sig, sizeof sig, "0|%s|%s|%llx|%llx|%llx|%llx|%llx|%d|%s",
+            snprintf(sig, sizeof sig, "0|%s|%s|%llx|%llx|%llx|%llx|%llx|%d|%llx|%llx|%.6g|%d|%s",
                      st.error ? st.error : "?", st.reason ? st.reason : "?",
                      (unsigned long long)st.p, (unsigned long long)st.p_b_addr,
                      (unsigned long long)st.b, (unsigned long long)st.failed_addr,
-                     (unsigned long long)st.w, st.writeonly_direct_read ? 1 : 0, st.range_detail);
+                     (unsigned long long)st.w, st.writeonly_direct_read ? 1 : 0,
+                     (unsigned long long)st.rm, (unsigned long long)st.camera,
+                     (double)st.vp_max_diff, st.vp_snapshot_match ? 1 : 0, st.range_detail);
         }
         if (!s_map_state_logged || strcmp(sig, s_map_state_sig) != 0) {
             s_map_state_logged = true;
@@ -1093,7 +1238,9 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
             touch_diag("MAP_STATE ok=%d reason=%s error=%s P=0x%llx B=0x%llx W=0x%llx Q=0x%llx "
                        "MLR=0x%llx R=0x%llx vtable=0x%x V=0x%llx H=0x%llx p_b_addr=0x%llx "
                        "failed_addr=0x%llx size=%dx%d view=[%d..%d,%d..%d] origin=(%.4f,%.4f) "
-                       "plane_y=%.4f cursor=(%.4f,%.4f) vp0=(%.6g,%.6g,%.6g,%.6g)",
+                       "plane_y=%.4f cursor=(%.4f,%.4f) vp0=(%.6g,%.6g,%.6g,%.6g) "
+                       "Rm=0x%llx C=0x%llx near=%.5g far=%.5g aspect=%.5g fov=%.5g "
+                       "vp_diff=%.4g snap=%d",
                        ok, st.reason ? st.reason : "?", st.error ? st.error : "?",
                        (unsigned long long)st.p, (unsigned long long)st.b,
                        (unsigned long long)st.w, (unsigned long long)st.q,
@@ -1104,7 +1251,9 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
                        st.geometry.min_x, st.geometry.max_x, st.geometry.min_y, st.geometry.max_y,
                        st.geometry.origin_x, st.geometry.origin_z, st.plane_y, st.cursor_x,
                        st.cursor_z, st.view_proj[0], st.view_proj[1], st.view_proj[2],
-                       st.view_proj[3]);
+                       st.view_proj[3], (unsigned long long)st.rm, (unsigned long long)st.camera,
+                       st.near_plane, st.far_plane, st.aspect, st.fov, st.vp_max_diff,
+                       st.vp_snapshot_match ? 1 : 0);
             if (st.writeonly_direct_read)
                 touch_diag("MAP_STATE writeonly_direct_read=1 (W3256: read-only map-state path; no guest write)");
             if (st.range_detail[0]) touch_diag("MAP_STATE range: %s", st.range_detail);
@@ -1150,20 +1299,15 @@ void ogmd_direct_touch_observe_scene(GuestContext *context) {
 
     if (!hint) {
         CursorPoint cursor;
+        uint64_t cam_p = 0, cam_rm = 0, cam_c = 0;
         float vp[16];
         memset(&cursor, 0, sizeof(cursor));
         if (guest_read(&guest, OGMD_ADDR_MAP_CURSOR_X, &cursor, sizeof(cursor)) &&
             is_half_tile(cursor.x) && is_half_tile(cursor.z) && isfinite(cursor.y) &&
             fabsf(cursor.y) <= 128.0f &&
-            guest_read(&guest, OGMD_ADDR_VIEW_PROJ, vp, sizeof(vp))) {
-            bool finite = true;
-            for (int i = 0; i < 16; ++i)
-                if (!isfinite(vp[i])) finite = false;
-            if (finite) {
-                const float det = vp[0] * vp[9] - vp[1] * vp[8];
-                if (fabsf(det) >= 1e-4f) hint = 1;
-            }
-        }
+            guest_read(&guest, OGMD_ADDR_MAP_ROOT_HOLDER, &cam_p, sizeof(cam_p)) && cam_p != 0 &&
+            map_read_camera_source(guest.context, cam_p, &cam_rm, &cam_c, vp))
+            hint = 1;
     }
 
     atomic_store_explicit(&g_scene_hint, hint, memory_order_relaxed);

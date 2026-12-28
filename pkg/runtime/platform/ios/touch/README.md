@@ -1987,3 +1987,66 @@ data only:
 - No functional selection between the matrices is made in W3266.  The
   ground-height plan and safe-zone fix from W3260 remain the only behavior
   changes; the projection question is a declared blocker pending this data.
+
+## W3272 - replace the cache-slot guess with the real camera chain
+
+W3267 proved that `0x01047090` and `0x01046fa0` are per-draw cache slots in
+the global object `0x01046eb0` (slot1+0x40 / slot0+0x70, rotated by
+`0x86fac0`), not map camera matrices.  W3272 deletes the old
+`OGMD_ADDR_VIEW_PROJ` / `OGMD_ADDR_MAP_ALT_MATRIX` constants and every read
+of them.  The flag-OFF legacy colour path and the provisional scene hint use
+the same new camera reader rather than the removed slots.
+
+The real map camera is read from the W3267 chain with the existing
+`GuestAccess` / `guest_read_map_state()` path (no raw dereference, no
+permission change):
+
+```
+P  = *(u64*)0x00FA4130                 // already validated by the R/B chain
+Rm = *(u64*)(P + 0x8030)               // map render object
+C  = *(u64*)(Rm + 0x20)                 // camera state object
+   vp_source    = C + 0x1d0             // 16 float, row-major, row-vector
+   vp_snapshot  = C + 0x2b0             // PCamera copy; W3271 authoritative
+   projection   = C + 0x190
+   world_matrix = C + 0x100
+   near / far   = C + 0x218 / 0x21c
+```
+
+- `ogmd_map_direct_read_state()` checks `Rm != 0` / 8-byte aligned and
+  `C != 0` / 16-byte aligned, reads both `C+0x1d0` and `C+0x2b0` on every map
+  state read.  Per W3271 the renderer receives the snapshot, so the accepted
+  `state.view_proj` is **`C+0x2b0`** only after `source == snapshot` within
+  `1e-5` relative and **two consecutive reads** are unchanged.  A mismatch or
+  instability is retried from the full `P -> Rm -> C` chain (up to five
+  attempts) and still failing closes the state with
+  `vp_snapshot_mismatch` / `vp_snapshot_unstable`; there is no fallback to an
+  old slot or a mix of two frames.
+- Reads of `projection`, `world_matrix`, `near` and `far` are mandatory and
+  finite; near/far must satisfy finite, near>0, far>near.  All four 16-float
+  matrices use the generic finite + 4x4 non-singular check
+  (`ogmd_map_view_proj_plausible`, determinant with partial pivoting).  The
+  old `vp[0]*vp[9]-vp[1]*vp[8]` 2x2 gate is gone because it belonged to the
+  column-major cache-slot guess.  `C+0x190` projection additionally passes
+  the W3271 builder shape `[Fx 0 0 0; 0 Fy 0 0; cx cy cz -1; 0 0 cw 0]`
+  (`proj_shape` fail-closed); it is a projection, not the combined VP.  The
+  ground-plane solve still checks its own determinant and range.
+- `state.view_proj` is a direct copy of the verified `C+0x2b0` snapshot
+  (equals `C+0x1d0` source); no transpose or unit conversion.  W3271's
+  `0x934410` PCameraPerspective builder proves row-major storage and row-
+  vector multiplication, `clip.w=-z_view`, NDC x right / y up, OpenGL
+  [-1,+1] depth; `gy=(1-ndc.y)/2` is therefore the builder-implied content
+  y-down mapping (still to be confirmed against `cand` in r018).
+  `ogmd_map_project_content` / `ogmd_map_raycast_content_w` use
+  the W3267 row-major/row-vector indexing (`clipX=vp[0]*x+vp[4]*y+vp[8]*z+
+  vp[12]`, etc.).  NDC y uses `gy=(1-ndc.y)/2`; this sign is still an
+  on-device validation item, not a proven fact.
+- W3260's PS3-aligned `cell_centre_xz` / `raw_cell_from_world` / 0x1c0
+  four-corner ground height and the W3260 safe-zone gate are unchanged.
+- New per-tap logs: `MAP_DIRECT camera P=... Rm=... C=... near=... far=...
+  aspect=... fov=... vp_diff=... snapshot_match=... valid=...`, full
+  `MAP_DIRECT vp16=[...]` (authoritative snapshot), `vp16_src=[...]`
+  (source), `vp16_proj=[...]`, `vp16_world=[...]`, and
+  `MAP_DIRECT cursor_proj ... world=...`.  `MAP_STATE` includes Rm/C,
+  near/far, vp_diff/snapshot_match.  `ground_y/hits`, `cursor_proj` and
+  `MAP_DIRECT landed ...` from W3260 are retained.  These are verification
+  logs; the functional change is the new VP source and validation.
