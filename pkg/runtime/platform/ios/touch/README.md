@@ -2278,3 +2278,68 @@ Not yet run on a device: the new overlay editor/manual views and persistence
 were compile-checked against the real SDK and their C logic is host-tested,
 but touch ergonomics/visual acceptance (tap targets in landscape, manual
 scrolling, iPhone notch margins) need a real-device pass.
+## Scenario-save funds modifier (W3300)
+
+Open the command wheel, choose `整備操作`, then tap the `资金修改器` chip
+above the dock.  The panel lists the complete CUSA04712 scenario saves under
+`PS4_SAVEDATA_DIR`, else `PS4RECOMP_DATA_DIR/saves`, else
+`<Documents>/PS4Recomp/saves` (W3303 adds the last fallback through
+`ogmd_funds_saves_root`) with their current funds.
+Pick a slot, enter `0`..`99999999`, confirm, then return to the game and load
+that slot from LOAD.  The modifier writes files; it does not change the value
+already held in the running game.
+
+The edit matches Android 1.9 `SaveFunds.java`: `SYSDATA.SAV` must be 26164
+bytes with magic `0x40900000`, equal big-endian funds ints at 640 and 644,
+and the eight-field CUSA04712 `sce_sys/param.sfo` must validate, with the
+same `資金：N` text in `param.sfo` and `param.bin`.  It updates the two
+ints and both DETAIL copies.  Before writing, the three changed files are
+saved as a one-level backup under the user directory's
+`.moon-funds-backup/<slot>/`; the amount prompt can restore it later.
+
+Host tests: `go test ./pkg/hosttest -run TestSaveFunds`.  They cover a valid
+1234->99,999,999 write, shorter replacement, wrong expected amount, unchanged
+amount, out-of-range/negative values, bad magic/equal-field mismatch, bad
+detail text (missing/duplicated/9-digit), slot-name validation, null
+arguments, an unwritable slot and backup/restore.
+
+## W3303 - r021 integration of W3301 + W3300
+
+The integration branch `w3303-r021-integration` merges W3300 onto W3301.
+The only textual conflict was this README (both added a section at the same
+place); both sections are kept.  `OGMDTouchOverlayView.m` auto-merged: W3300
+adds the funds chip (`fundsChipRect`, dock hit index 7, `workshopFireCell:7`
+-> `OGMDFundsUI presentFromView:`) and W3301 keeps the 12-wing wheel, text
+pad editor, offline manual, editable virtual pad and all existing gesture
+code.  `pkg/cli/ios_test.go` auto-merged with both sets of iOS source entries.
+
+Integration changes on top of the two branches:
+
+- The funds UI (`OGMDFundsUI.m/.h` plus the overlay chip label) is now natural
+  Simplified Chinese, matching the user's zh-Hans-CN environment and the
+  W3301 manual/editor strings: e.g. `资金修改器`, `备份并修改资金？`,
+  `还原上次备份`.  No function or workflow changed; only display strings.
+- `ogmd_funds_saves_root(savedata_dir, data_dir, documents_dir, ...)` is a new
+  pure C helper in `ogmd_save_funds.c/.h`; the UI calls it after reading
+  `PS4_SAVEDATA_DIR` and `PS4RECOMP_DATA_DIR` and the app's Documents path.
+  Priority: explicit `PS4_SAVEDATA_DIR` -> `PS4RECOMP_DATA_DIR/saves` ->
+  `<Documents>/PS4Recomp/saves`.  This is the same directory the iOS runtime
+  uses (`Documents/PS4Recomp/saves/<title> [CUSA04712]/user_10000000/...`),
+  so a Home-screen launch with no environment variables still finds saves.
+  The Go save-funds fixture asserts all three branches plus empty/short/null
+  buffers.
+- The W3301 manual's chapter 4 (`存档与读档`) gains two paragraphs for the
+  funds modifier: entry `轮盘 → 整備操作 → 资金修改器`, only validated
+  scenario saves (`SAVEDATA-OMI-SCN` + 14 digits), 0..99999999, backup first,
+  fail-closed on backup/change/format errors, LOAD after editing, and the
+  restore entry.  The manual remains seven chapters and still contains no
+  Android-only or internal-address content.
+
+Integration verification: full external host suite **5222 checks, 0 failures**
+(W3301 5206 + manual/funds assertions); `go test ./pkg/hosttest -run
+'^TestSaveFunds$'` PASS including the new root-resolver cases; targeted
+`pkg/cli` source-selection tests PASS; `go build ./...` and `go vet ./...`
+exit 0; iPhoneOS 27.1 SDK compile of every changed unit is in the W3303
+report/evidence.  The normalized map files (`ogmd_direct_touch.*`,
+`ogmd_map_grid.*`, `ogmd_touch_target.*`) remain byte-identical to
+`06c21c0`.
